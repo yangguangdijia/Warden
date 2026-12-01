@@ -1,0 +1,103 @@
+# Warden M0 单机部署：docker compose -f deploy/compose.yml --env-file deploy/.env up -d --build
+name: warden
+x-common: &common
+  image: warden/warden:m0
+  restart: unless-stopped
+  environment: &env
+    WARDEN_DATABASE_URL: postgres://warden:${POSTGRES_PASSWORD}@postgres:5432/warden?sslmode=disable
+  depends_on:
+    postgres: {condition: service_healthy}
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: warden
+      POSTGRES_DB: warden
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U warden"], interval: 5s, retries: 20}
+    networks: [data]
+
+  core:
+    <<: *common
+    build: {context: .., dockerfile: Dockerfile}
+    command: [core]
+    environment:
+      <<: *env
+      WARDEN_GATEWAY_URL: http://gateway:8081
+      WARDEN_GATEWAY_TOKEN: ${WARDEN_GATEWAY_TOKEN:?}
+      WARDEN_MODELS: ${WARDEN_MODELS:-}
+      WARDEN_SECURE_COOKIE: ${WARDEN_SECURE_COOKIE:-false}
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"], interval: 10s}
+    networks: [data, control, egress]
+
+  gateway:
+    <<: *common
+    command: [gateway]
+    environment:
+      <<: *env
+      WARDEN_GATEWAY_TOKEN: ${WARDEN_GATEWAY_TOKEN:?}
+      WARDEN_BROKER_URL: http://broker:8082
+      WARDEN_BROKER_TOKEN: ${WARDEN_BROKER_TOKEN:?}
+      WARDEN_SANDBOXD_URL: http://sandboxd:8083
+      WARDEN_SANDBOXD_TOKEN: ${WARDEN_SANDBOXD_TOKEN:?}
+    depends_on: {core: {condition: service_started}}
+    networks: [data, control]
+
+  broker:
+    <<: *common
+    command: [broker]
+    environment:
+      <<: *env
+      WARDEN_BROKER_TOKEN: ${WARDEN_BROKER_TOKEN:?}
+      WARDEN_BROKER_KEY: ${WARDEN_BROKER_KEY:?}
+    depends_on: {core: {condition: service_started}}
+    networks: [data, control, egress]
+
+  sandboxd:
+    image: warden/warden:m0
+    restart: unless-stopped
+    command: [sandboxd]
+    environment:
+      WARDEN_SANDBOXD_TOKEN: ${WARDEN_SANDBOXD_TOKEN:?}
+      WARDEN_SANDBOX_IMAGES: warden/sandbox-ops:m0,warden/sandbox-dev:m0
+    group_add: ["${DOCKER_GID:-999}"]
+    volumes: [/var/run/docker.sock:/var/run/docker.sock]
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    depends_on: {core: {condition: service_started}}
+    networks: [control]
+
+  # 构建沙箱镜像（只构建，不运行）
+  sandbox-ops:
+    image: warden/sandbox-ops:m0
+    build: {context: sandbox, dockerfile: ops.Dockerfile}
+    profiles: [build]
+  sandbox-dev:
+    image: warden/sandbox-dev:m0
+    build: {context: sandbox, dockerfile: dev.Dockerfile}
+    profiles: [build]
+
+  # 演示用模拟 K8s + Prometheus：--profile lab
+  lab:
+    image: warden/warden:m0
+    command: [lab]
+    environment: {WARDEN_LAB_TOKEN: "${WARDEN_LAB_TOKEN:-}"}
+    profiles: [lab]
+    networks: [egress]
+
+volumes:
+  pgdata:
+
+networks:
+  data: {internal: true}
+  control: {internal: true}
+  egress: {}

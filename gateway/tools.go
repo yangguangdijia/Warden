@@ -141,8 +141,10 @@ func truncate(s string, n int) string {
 const k8sTarget = `"cluster": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$", "description": "集群（连接名）"},
 	"namespace": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$"}`
 
-func k8sTgt(a Args) policy.Target { return policy.Target{Cluster: a.S("cluster"), Namespace: a.S("namespace")} }
-func clusterConn(a Args) string   { return a.S("cluster") }
+func k8sTgt(a Args) policy.Target {
+	return policy.Target{Cluster: a.S("cluster"), Namespace: a.S("namespace")}
+}
+func clusterConn(a Args) string { return a.S("cluster") }
 
 type objMeta struct {
 	Name            string            `json:"name"`
