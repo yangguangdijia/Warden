@@ -173,9 +173,9 @@ func Generate(r *roles.Role, f Form, applicant *User, now time.Time) (*charter.C
 		Metadata: charter.Metadata{Name: f.Name, Owner: applicant.Username, Team: orStr(f.Team, applicant.Team)},
 		Spec: charter.Spec{
 			Role: r.Name, Scope: scope,
-			Autonomy: charter.Autonomy{Level: level, MaxLevel: "L3"},
-			Tools:    charter.Tools{Allow: allow, Deny: r.Deny, AutoApprove: r.AutoApprove},
-			Risk:     charter.Risk{Change: change, High: "require_approval", ProdChangeWindow: f.ProdChangeWindow},
+			Autonomy:     charter.Autonomy{Level: level, MaxLevel: "L3"},
+			Tools:        charter.Tools{Allow: allow, Deny: r.Deny, AutoApprove: r.AutoApprove},
+			Risk:         charter.Risk{Change: change, High: "require_approval", ProdChangeWindow: f.ProdChangeWindow},
 			MustAskHuman: r.MustAskHuman,
 			Sandbox:      charter.Sandbox{MaxLevel: r.Sandbox.MaxLevel},
 			Budget:       charter.Budget{MonthlyTokensCNY: budget, SandboxHours: hours},

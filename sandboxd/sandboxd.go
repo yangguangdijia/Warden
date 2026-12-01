@@ -450,6 +450,8 @@ func (s *Server) Run(ctx context.Context) {
 	}
 }
 
-func urlQuery(s string) string { return strings.NewReplacer(`"`, "%22", "{", "%7B", "}", "%7D", "[", "%5B", "]", "%5D", ":", "%3A", "=", "%3D", ",", "%2C").Replace(s) }
+func urlQuery(s string) string {
+	return strings.NewReplacer(`"`, "%22", "{", "%7B", "}", "%7D", "[", "%5B", "]", "%5D", ":", "%3A", "=", "%3D", ",", "%2C").Replace(s)
+}
 
 var _ = fmt.Sprintf
