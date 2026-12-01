@@ -1,39 +1,66 @@
-# Warden 运维 Agent：LobeHub + OpenBot
+# Warden · AI 数字员工平台（M0）
 
-**0.1.0 预览版** · [发布说明](RELEASE_NOTES.md) · [部署手册](deploy/README.md)
+私有化部署的 AI 数字员工平台：像申请账号一样申请 Bot，平台按角色模板生成 Charter、收窄权限、分配沙箱；Bot 接任务后在隔离环境里工作，所有动作经工具网关做策略判定、审批、预演、按版本写入、失败补偿和哈希链审计；自主等级随评测和线上表现逐级提升。
 
-这套部署把 LobeHub 2.3.4 的运维助手接到 OpenBot v1.1.2。LobeHub 经认证的 MCP 连接器发起任务，桥接服务调用 OpenBot 的会话 API。OpenBot 在后台调用 AG-UI 执行器，执行器采集证据，并在需要时生成待人工审批的变更。LobeHub 可以查询任务状态、运行编号、证据和审批链接。`warden/` 和 `原型/` 是保留的离线练习，不是这条链路的执行入口。
+设计方案见《Warden 方案设计 v1》，实现架构见 [docs/architecture.md](docs/architecture.md)，安全边界见 [docs/security.md](docs/security.md)。
 
-## 部署
+## 组件
 
-从项目目录运行。部署主机需要支持 Linux 容器的 Docker Engine 28+、Compose v2 和 Node 24。接入原生 OpenBot 另外需要 Cosign、Google OAuth、CopilotKit Intelligence 配置，以及专用 OpenBot API 身份。DeepSeek 可作为 LobeHub 的模型，不替代 OpenBot 的会话基础设施。
+| 服务 | 端口 | 职责 |
+|---|---|---|
+| `warden core` | 8080 | Web 工作台 + 管理端、REST API、MCP、Bot 申请/审批/版本/生命周期、任务 Harness、模型网关 |
+| `warden gateway` | 8081 | 工具网关：JSON Schema 校验、策略（L0–L4、read/change/high）、预演、审批摘要绑定、CAS、验证、补偿、审计 |
+| `warden broker` | 8082 | 凭据代理：连接密钥加密保存，按任务签发短期租约，按命名空间/仓库/方法限制，任务结束吊销 |
+| `warden sandboxd` | 8083 | S1 沙箱：只读根、无网络、drop ALL、no-new-privileges、非 root、配额与超时、输出脱敏、asciinema 录像 |
+| `warden lab` | 9090 | 演示用模拟 K8s + Prometheus（order-api CrashLoopBackOff 场景） |
 
-```sh
-node deploy/ops.mjs init admin@your-company.example
-node deploy/ops.mjs check
-node deploy/ops.mjs up-core
-node deploy/ops.mjs probe-core
+内置角色模板：`roles/k8s-troubleshooter`（K8s 排障）、`roles/code-reviewer`（代码评审）。
+
+## 快速开始（Docker Compose）
+
+```bash
+cp deploy/.env.example deploy/.env      # 修改所有 change-me 值
+docker compose -f deploy/compose.yml --env-file deploy/.env --profile build build
+docker compose -f deploy/compose.yml --env-file deploy/.env --profile lab up -d
+
+# 创建账号（scopes 决定该用户能授予 Bot 的最大范围）
+W="docker compose -f deploy/compose.yml --env-file deploy/.env exec core warden"
+$W user add -username admin -password '...' -roles admin -scopes '{"clusters":["*"],"namespaces":["*"],"repos":["*"]}'
+$W user add -username sec -password '...' -roles security,auditor
+$W user add -username alice -password '...' -team sre -scopes '{"clusters":["lab"],"namespaces":["order"],"repos":["org/repo"]}'
+
+# 注册连接（密钥从环境变量读取，只进入 broker）
+docker compose -f deploy/compose.yml --env-file deploy/.env exec -e LAB=... broker warden connection add -name lab -kind k8s -endpoint http://lab:9090 -secret-env LAB
+docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden connection add -name lab-prometheus -kind prometheus -endpoint http://lab:9090
+docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden connection add -name github -kind git -endpoint https://api.github.com
 ```
 
-- `up-core` 仅启动执行器、审批入口、实验服务和 Prometheus；不会伪造 OpenBot 运行。
-- `up-portal` 在没有 OpenBot 凭证时独立启动 LobeHub 及其数据服务。
-- 配置好上游凭证后，使用 `up` 启动门户与 OpenBot，完成 OpenBot 登录，配置 API 身份后依次使用 `organizations`、`register`、`up`、`probe`。准确的 OAuth、密钥配置和 SSH 转发步骤见 [部署手册](deploy/README.md)。
-- 在 LobeHub 注册 MCP 时，从合法账号取得 `mcp:read`、`mcp:write` 权限，把密钥通过安全环境变量 `LOBEHUB_MCP_API_KEY` 注入，再运行 `node ops-bridge/register-lobehub.mjs`。为运维对话启用这个连接器和支持工具调用的模型。不要把凭证放在提示词或提交到源码。
+打开 http://127.0.0.1:8080 。
 
-服务默认不对公网开放。云机上的浏览器入口用 SSH 本地端口转发访问。使用 `node deploy/ops.mjs down` 停止该项目，保留数据卷。在 Windows 上如使用 Docker Desktop，先把镜像和卷放到 D 盘，避免项目数据写回 C 盘。
+## 验收流程（M0）
 
-## 可验收任务
+1. alice「申请 Bot」→ 选择 K8s 排障，集群 `lab`、命名空间 `order`，等级 L2 → 预览草案（超出权限的范围会被自动移除）→ 提交。
+2. admin、sec 在「审批中心」通过 → Bot 以 L2 上线（首次上线最高 L2）。
+3. alice 在「对话」里发：`order 命名空间的 order-api 一直在重启，请重启 order-api`。
+4. Bot 规划 5 步，只读排查后定位根因（依赖数据库曾不可用），重启动作进入「待审批」；alice 作为负责人批准后，网关按 resourceVersion 执行并验证滚动完成。
+5. 在「任务详情」查看步骤、工具调用、预演、审批、审计；在「审计」页校验哈希链。
+6. 代码评审 Bot：仓库代码只在 S1 沙箱中检出和检查，可在任务详情回放沙箱录像。
 
-| 运维操作 | 证据与边界 |
-| --- | --- |
-| `inspect` | 读取登记实验服务的两个 Prometheus 指标及实验服务健康、配置状态。返回原始结构化证据。 |
-| `propose_change` | 根据当前配置版本生成固定重试策略变更。人通过独立审批页核对方案与摘要后，执行器才写入。 |
-| `propose_failed_change` | 在同一个实验服务注入固定失败配置，验证不健康后恢复原预设，复查配置、健康与版本。 |
+## 模型
 
-在 LobeHub 中请助手先调用 `ops_request(operation=inspect)`，再用返回的任务 ID 调用 `ops_status`。看到状态 `completed`、非空的 OpenBot conversation/message/run ID 和 Prometheus 样本，才算原生运行成立。变更则从 `awaiting_approval` 的链接进入审批。任务对话和状态查询不能签发审批、访问生产主机或执行任意命令。批准权限也只覆盖实验服务的固定配置。
+`WARDEN_MODELS` 配置 OpenAI 兼容端点（DeepSeek、通义、vLLM 等），按 small/medium/large 分档路由、记账、限流、缓存、预算控制。未配置时使用内置离线确定性模型（按角色预案执行），便于演示和测试。
 
-## 测试与已知限制
+## MCP
 
-- `node --test`：覆盖 LobeHub/MCP 到 OpenBot API 合约、签名、鉴权、任务去重、审批摘要、版本冲突、数据库审计及重启恢复。Windows 可先将 `WARDEN_TEST_TEMP_DIR` 设置到 D 盘。
-- `node deploy/verify-change.mjs`：在正在运行的核心测试栈内，通过真实实验服务和真实 Prometheus 验证一次故障注入及补偿。它会修改实验服务状态（恢复原预设，但版本前进两次）。这是直接 AG-UI 验收，不是从 LobeHub 驱动 OpenBot。
-- 核心执行控制已在 Linux 云机验收。OpenBot 原生端到端验收仍需要 Intelligence 和 OAuth 配置；没有真实 OpenBot 回调的测试不会计作原生链路通过。当前仅接入实验服务，不建议给这套试用配置提供生产管理员权限。
+`POST /mcp`（Bearer API 令牌：`warden token -username alice`）提供 `list_bots`、`delegate_task`、`get_task`、`list_approvals`。LobeHub 等聊天客户端可以通过它派活和查看结果；审批只能在 Warden 管理端完成。
+
+## 开发
+
+```bash
+go build ./... && go test ./...
+WARDEN_TEST_DATABASE_URL=postgres://... go test ./internal/audit   # 需要可丢弃的数据库
+```
+
+## M0 暂不包含
+
+NATS、MinIO（以 PostgreSQL 和本地卷代替）、OIDC/LDAP（本地账号，接口预留）、出网代理白名单、S2/S3 沙箱、eBPF 审计、终端接管、Watcher、Gym、Critic、技能固化、多 Bot 协作。
