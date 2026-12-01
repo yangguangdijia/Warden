@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -68,13 +69,13 @@ type Entry struct {
 
 type task struct {
 	ID, BotID, BotName, Input, Status, Control, ConvID, Requester, Role string
-	BotVersion                                                         int
-	Trust                                                              int
-	Charter                                                            *charter.Charter
-	Prompt                                                             string
-	RoleSpec                                                           *roles.Role
-	Notes                                                              Notes
-	HasPlan                                                            bool
+	BotVersion                                                          int
+	Trust                                                               int
+	Charter                                                             *charter.Charter
+	Prompt                                                              string
+	RoleSpec                                                            *roles.Role
+	Notes                                                               Notes
+	HasPlan                                                             bool
 }
 
 // Event appends to the task timeline.
@@ -469,7 +470,7 @@ func (h *Harness) offlineCalls(t *task, s *Step) []call {
 		if risk := h.risk(c.Tool); risk != "read" {
 			if t.Notes.Vars["act"] != true {
 				t.Notes.Proposals = append(t.Notes.Proposals, Proposal{Tool: c.Tool, Args: c.Args, Status: "proposed",
-					Summary: fmt.Sprintf("建议执行 %s %v（需发起人明确要求或审批）", c.Tool, c.Args)})
+					Summary: fmt.Sprintf("建议执行 %s（%s），需发起人明确要求后经审批执行", c.Tool, argSummary(c.Args))})
 				continue
 			}
 			if c.Tool == "k8s.restart" && !t.Notes.has("CrashLoopBackOff") && !t.Notes.has("Unhealthy") && t.Notes.Vars["unhealthy_deployment"] == nil {
@@ -697,4 +698,17 @@ func dedupe(ps []Proposal, approval string) []Proposal {
 		out = append(out, p)
 	}
 	return out
+}
+
+func argSummary(a map[string]any) string {
+	keys := make([]string, 0, len(a))
+	for k := range a {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, a[k]))
+	}
+	return strings.Join(parts, " ")
 }

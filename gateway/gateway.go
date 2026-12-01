@@ -558,7 +558,7 @@ func (g *Gateway) execSandbox(ctx context.Context, t *taskCtx, sbx, cmd string, 
 	if err := g.sbx.Do(ctx, "POST", "/v1/sandboxes/"+sbx+"/exec", map[string]any{"command": cmd, "timeoutSec": timeout, "actor": "bot:" + t.BotName}, &res); err != nil {
 		return nil, err
 	}
-	if _, err := g.pool.Exec(ctx, `INSERT INTO sandbox_sessions(sandbox_id, task_id, actor, command, exit_code, duration_ms, cast) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+	if _, err := g.pool.Exec(ctx, `INSERT INTO sandbox_sessions(sandbox_id, task_id, actor, command, exit_code, duration_ms, recording) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 		sbx, t.ID, "bot:"+t.BotName, cmd, res.ExitCode, res.DurationMs, res.Cast); err != nil {
 		slog.Error("record sandbox session", "err", err)
 	}
