@@ -238,7 +238,7 @@ CREATE TABLE sandbox_sessions (
   command     text NOT NULL,
   exit_code   int  NOT NULL,
   duration_ms int  NOT NULL,
-  cast        text NOT NULL,
+  recording   text NOT NULL,
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 

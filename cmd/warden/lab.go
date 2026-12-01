@@ -84,7 +84,7 @@ func (d *labDeploy) pods() []map[string]any {
 }
 
 func (l *lab) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if l.token != "" && r.Header.Get("Authorization") != "Bearer "+l.token && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer lab-short-") {
+	if l.token != "" && !strings.HasPrefix(r.URL.Path, "/api/v1/query") && r.Header.Get("Authorization") != "Bearer "+l.token && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer lab-short-") {
 		httpx.JSON(w, 401, map[string]any{"kind": "Status", "message": "Unauthorized"})
 		return
 	}

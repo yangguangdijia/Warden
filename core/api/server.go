@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"strconv"
@@ -44,6 +45,13 @@ func (s *Server) rows(ctx context.Context, sql string, args ...any) ([]map[strin
 	out, err := pgx.CollectRows(r, pgx.RowToMap)
 	if out == nil {
 		out = []map[string]any{}
+	}
+	for _, m := range out {
+		for k, v := range m {
+			if u, isUUID := v.([16]byte); isUUID {
+				m[k] = fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+			}
+		}
 	}
 	return out, err
 }
@@ -532,7 +540,7 @@ func (s *Server) listSandboxes(w http.ResponseWriter, r *http.Request, u *bots.U
 
 func (s *Server) getCast(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 	var taskID, cast string
-	if err := s.pool.QueryRow(r.Context(), `SELECT task_id, cast FROM sandbox_sessions WHERE id::text=$1`, r.PathValue("id")).Scan(&taskID, &cast); err != nil {
+	if err := s.pool.QueryRow(r.Context(), `SELECT task_id::text, recording FROM sandbox_sessions WHERE id::text=$1`, r.PathValue("id")).Scan(&taskID, &cast); err != nil {
 		return httpx.Errf(http.StatusNotFound, "not_found", "录像不存在")
 	}
 	if err := s.canSeeTask(r.Context(), u, taskID); err != nil {
