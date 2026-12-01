@@ -1,0 +1,14 @@
+#!/bin/bash
+# Usage: warden-diff [base]. Prints a bounded summary and diff of the checked-out repo.
+set -euo pipefail
+cd /workspace/repo
+base="${1:-}"
+if [ -z "$base" ] || ! git rev-parse --verify -q "$base^{commit}" >/dev/null; then
+  base="$(git rev-parse --verify -q origin/HEAD 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1)"
+  if [ "$(git rev-parse HEAD)" = "$(git rev-parse "$base")" ]; then base="HEAD~1"; fi
+fi
+echo "# base: $base"
+echo "# head: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+git diff --stat "$base"...HEAD 2>/dev/null || git diff --stat "$base" HEAD
+echo
+(git diff "$base"...HEAD 2>/dev/null || git diff "$base" HEAD) | head -c 60000
