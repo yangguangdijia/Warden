@@ -1,49 +1,30 @@
-# Warden M1–M3 Roadmap and Agent-Pattern Assessment
+# Warden M1–M3 路线图
 
-This branch implements the M0 foundation described in the design. The items below remain separate milestones so the gateway and sandbox trust boundaries can be validated before autonomy expands.
+本路线图只按《Warden 方案设计 v1》的后续阶段拆分，不引入通用 Agent 平台能力，也不改变 Warden 的 Super Bot 定位。M0 的工具网关、策略、审批、凭据代理、S1 沙箱和审计边界必须先稳定，再扩大 Bot 的自主范围。
 
-## M1: Event-driven operations
+## M1：主动化（Watcher）
 
-- Add a durable event bus abstraction, initially backed by PostgreSQL polling and later NATS.
-- Add Watcher subscriptions for alerts, metric anomalies, log bursts, drift, certificate expiry, CVEs, release events, and cost anomalies.
-- Deduplicate and classify signals before creating tasks.
-- Add morning reports and handoff summaries with evidence links.
-- Add notification connectors with the same approval and audit rules as the web UI.
-- Acceptance: replaying the same source event creates one task; L1 reports only; L2/L3 actions still pass the gateway.
+- 增加持久化事件订阅，覆盖告警、指标异常、日志突增、配置漂移、证书到期、CVE、成本异常和发布事件。
+- 每条信号先去重、分诊，再决定忽略、写入晨报、创建任务或立即通知。
+- 增加晨报和值班交接，内容必须引用 Bot 任务和工具证据。
+- 增加 IM 与通知连接器，审批仍回到 Warden 审批中心，不能由消息连接器绕过网关。
+- 验收：同一来源事件重复投递只创建一个任务；L1 只能汇报；L2/L3 的动作仍经过现有策略、审批和审计链。
 
-## M2: Evidence-based trust growth
+## M2：评测与信任阶梯
 
-- Add evaluation suites and runs for every role and Charter version.
-- Add shadow mode that compares Bot proposals with human outcomes without executing Bot changes.
-- Add an independent Critic that checks scope, rollback, and blast radius before a plan reaches approval.
-- Add trust-change records and automatic downgrade on repeated verification failures.
-- Acceptance: a Bot cannot receive L3/L4 authority without passing the configured suite; a failed shadow or production result produces an auditable downgrade.
+- 为每个角色和 Charter 版本增加评测题集与评测运行记录。
+- 增加影子期：Bot 对真实事件提出方案但不执行，与人工实际处置结果对比评分。
+- 增加独立 Critic，在方案进入审批前检查权限、回滚和影响范围。
+- 增加信任变更记录；连续验证失败时自动降级，并保留降级证据。
+- 验收：没有评测证据不能获得 L3/L4；影子期或线上失败会产生可审计的降级记录。
 
-## M3: Deterministic reuse and collaboration
+## M3：技能固化与多 Bot 协作
 
-- Compile repeated successful trajectories into parameterized, reviewable skills.
-- Add multi-Bot orchestration with explicit task ownership, per-Bot Charters, and a shared evidence timeline.
-- Add model routing and cost controls for classification, planning, diagnosis, and escalation.
-- Add retrieval-backed memories only after data retention, tenant isolation, and deletion semantics are defined.
-- Acceptance: a compiled skill is versioned, evaluated, approved, reversible, and never bypasses the gateway.
+- 把重复成功的任务轨迹编译成参数化、可审查、可回滚的确定性技能。
+- 增加多 Bot 协作，每个 Bot 使用独立 Charter、权限和任务责任，协作过程共享证据时间线。
+- 技能执行和 Bot 间调用都必须经过工具网关，不能因为已经固化就绕过策略、审批、凭据代理或沙箱。
+- 验收：技能有版本、评测、审批和回滚记录；任意一个 Bot 的权限都不能通过协作扩大。
 
-## DeepSeek Super Agent patterns worth borrowing
+## 严格范围
 
-The useful ideas are generic agent-engineering patterns, not a reason to couple Warden to a vendor implementation:
-
-1. **Explicit task decomposition.** Keep the current 3–8 step plan, but make each step’s objective, allowed tools, and verifier visible in the task timeline.
-2. **Working memory rather than full transcript replay.** The existing `facts`, `excluded`, and `todo` task notes are the right boundary. Add compaction and provenance, not an unbounded context window.
-3. **Tool loops with structured errors.** Keep JSON Schema validation and return machine-readable validation errors so the model can repair an intent without gaining new authority.
-4. **Verification before completion.** Let verifiers, not the model, mark a step complete. This is central to Warden’s trust model and should remain outside the model process.
-5. **Model routing and escalation.** Use small models for triage and extraction, medium models for normal planning, and a larger model only after low confidence, repeated failure, or high-risk ambiguity.
-6. **Human escalation.** A super-agent workflow must be able to stop and request a decision. In Warden, this must map to `needs_human`, approval records, and audit evidence.
-
-Patterns that must **not** be copied without adaptation:
-
-- Arbitrary shell or browser access from the model process.
-- Credentials in prompts, environment variables, or sandbox files.
-- A model-controlled permission decision.
-- Automatic execution based only on model confidence.
-- Unbounded recursive planning or autonomous retries.
-
-Warden’s differentiator is the external policy and execution boundary: the model proposes intent, while the gateway, broker, sandbox, verifier, approval center, and audit chain decide whether and how an effect occurs.
+DeepSeek Super Agent 仅作为外部产品进行对照，不作为 Warden 的架构依赖，也不把未经官方资料验证的功能写入本项目。只有当某项能力同时符合方案中的 Super Bot 生命周期、Charter、信任阶梯、工具网关、沙箱和审计约束时，才单独评估是否进入对应阶段；没有明确收益就不引入。

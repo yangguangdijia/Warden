@@ -233,7 +233,7 @@ git add test/compose_smoke.ps1 test/compose_smoke.sh deploy/compose.yml deploy/.
 git commit -m "test: add disposable M0 compose smoke test"
 ```
 
-### Task 6: Final review, DeepSeek comparison, and PR preparation
+### Task 6: Final review, scheme alignment, and PR preparation
 
 **Files:**
 - Modify: `docs/architecture.md`
@@ -242,15 +242,15 @@ git commit -m "test: add disposable M0 compose smoke test"
 
 **Interfaces:**
 - Consumes all verified M0 changes and the design document.
-- Produces an explicit gap register for M1–M3 and a short comparison of reusable agent patterns, without importing vendor-specific or unverified claims into the runtime.
+- Produces an explicit gap register for M1–M3 and verifies that no vendor-specific or generic Agent-platform capability has been added outside the design scheme.
 
 - [ ] **Step 1: Record deferred work**
 
 Document Watcher/event subscriptions, Gym and shadow mode, Critic, skills compilation, multi-Bot orchestration, NATS/MinIO, OIDC/LDAP, egress proxy, S2/S3, eBPF, and human takeover as separate follow-up milestones with acceptance criteria.
 
-- [ ] **Step 2: Add the DeepSeek-inspired pattern assessment**
+- [ ] **Step 2: Verify strict scheme alignment**
 
-Only adopt generic patterns that fit Warden’s trust model: explicit task decomposition, tool-use loops, state/working-memory compression, structured verification, model routing, and human escalation. Keep Warden’s stricter properties: gateway-only side effects, policy decisions outside the model, least privilege, approval binding, audit, and sandboxing.
+Check the final diff against the design document. Do not add generic Agent-platform abstractions or vendor-specific DeepSeek behavior. Record DeepSeek only as an external comparison point, and include a capability only when it directly satisfies a named Warden requirement and preserves the Charter, trust, gateway, sandbox, credential, and audit boundaries.
 
 - [ ] **Step 3: Run the final verification set**
 
