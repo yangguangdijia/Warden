@@ -456,10 +456,16 @@ func (g *Gateway) requestApproval(ctx context.Context, t *taskCtx, req InvokeReq
 // consumeApproval atomically marks an approved request as used. The digest must match the
 // freshly computed plan, so a resource changed after approval invalidates it.
 func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string) (string, error) {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
 	var status, stored string
 	var decisions []map[string]any
 	var exp *time.Time
-	err := g.pool.QueryRow(ctx, `SELECT status, digest, decisions, expires_at FROM approvals WHERE id=$1 AND task_id=$2`, id, taskID).
+	err = tx.QueryRow(ctx, `SELECT status, digest, decisions, expires_at FROM approvals WHERE id=$1 AND task_id=$2 FOR UPDATE`, id, taskID).
 		Scan(&status, &stored, &decisions, &exp)
 	if err != nil {
 		return "", errors.New("审批单不存在")
@@ -471,21 +477,25 @@ func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string
 		return "", errors.New("审批单已过期")
 	}
 	if stored != digest {
-		_, _ = g.pool.Exec(ctx, `UPDATE approvals SET status='stale' WHERE id=$1 AND status='approved'`, id)
+		if _, err := tx.Exec(ctx, `UPDATE approvals SET status='stale' WHERE id=$1 AND status='approved'`, id); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
 		return "", errors.New("计划已失效: 目标状态在审批后发生变化，需要重新审批")
 	}
-	tag, err := g.pool.Exec(ctx, `UPDATE approvals SET status='consumed' WHERE id=$1 AND status='approved' AND digest=$2`, id, digest)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE approvals SET status='consumed' WHERE id=$1 AND status='approved' AND digest=$2`, id, digest); err != nil {
 		return "", err
-	}
-	if tag.RowsAffected() != 1 {
-		return "", errors.New("审批单已被使用")
 	}
 	var who []string
 	for _, d := range decisions {
 		if d["decision"] == "approve" {
 			who = append(who, fmt.Sprint(d["user"]))
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
 	}
 	return strings.Join(who, ","), nil
 }
