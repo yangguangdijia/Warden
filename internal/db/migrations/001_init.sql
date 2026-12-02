@@ -195,7 +195,6 @@ CREATE TABLE approvals (
   decided_at   timestamptz
 );
 CREATE INDEX approvals_status ON approvals(status, created_at DESC);
-CREATE UNIQUE INDEX approvals_pending_digest ON approvals(task_id, digest) WHERE status='pending';
 
 CREATE TABLE tool_calls (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
