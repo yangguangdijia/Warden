@@ -81,6 +81,11 @@ func (s *Service) Decide(ctx context.Context, u *User, id, decision, comment str
 		if role == "" {
 			return forbid("你不具备该审批所需的角色（需要 %s）", strings.Join(required, " + "))
 		}
+		if kind == "charter_change" {
+			if _, err := tx.Exec(ctx, `SELECT id FROM bots WHERE id=$1 FOR UPDATE`, target); err != nil {
+				return err
+			}
+		}
 		decisions = append(decisions, Decision{User: u.Username, Role: role, Decision: decision, Comment: comment, At: time.Now().UTC()})
 		done[role] = decision == "approve"
 		status = "pending"
@@ -103,12 +108,12 @@ func (s *Service) Decide(ctx context.Context, u *User, id, decision, comment str
 		if status == "pending" {
 			return nil
 		}
-		return s.effect(ctx, tx, kind, target, taskID, status, strings.Join(approvers, ","))
+		return s.effect(ctx, tx, id, kind, target, taskID, status, strings.Join(approvers, ","))
 	})
 	return status, err
 }
 
-func (s *Service) effect(ctx context.Context, tx pgx.Tx, kind, target string, taskID *string, status, approvers string) error {
+func (s *Service) effect(ctx context.Context, tx pgx.Tx, approvalID, kind, target string, taskID *string, status, approvers string) error {
 	switch kind {
 	case "bot_application":
 		if status == "approved" {
@@ -119,7 +124,7 @@ func (s *Service) effect(ctx context.Context, tx pgx.Tx, kind, target string, ta
 		return err
 	case "charter_change":
 		var version int
-		if err := tx.QueryRow(ctx, `SELECT version FROM bot_versions WHERE bot_id=$1 AND status='pending' ORDER BY version DESC LIMIT 1`, target).Scan(&version); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT v.version FROM approvals a JOIN bot_versions v ON v.bot_id=a.bot_id AND v.version=(a.summary->>'version')::int JOIN charters c ON c.id=v.charter_id AND c.digest=a.digest WHERE a.id=$1 AND v.bot_id=$2 AND v.status='pending'`, approvalID, target).Scan(&version); err != nil {
 			return errors.New("没有待审批的版本")
 		}
 		if status != "approved" {
@@ -132,7 +137,11 @@ func (s *Service) effect(ctx context.Context, tx pgx.Tx, kind, target string, ta
 		if _, err := tx.Exec(ctx, `UPDATE bot_versions SET status='active', approved_at=now() WHERE bot_id=$1 AND version=$2`, target, version); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bots SET current_version=$2, updated_at=now() WHERE id=$1`, target, version); err != nil {
+		var oldVersion, trust int
+		if err := tx.QueryRow(ctx, `SELECT current_version,trust_level FROM bots WHERE id=$1`, target).Scan(&oldVersion, &trust); err != nil {
+			return err
+		}
+		if err := activateVersion(ctx, tx, target, oldVersion, version, trust, "system:core"); err != nil {
 			return err
 		}
 		return audit.Append(ctx, tx, audit.Entry{Actor: "system:core", ApprovedBy: approvers, Action: "charter.activate", Target: "bot:" + target,

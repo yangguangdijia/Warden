@@ -330,8 +330,8 @@ func (s *Server) getBot(w http.ResponseWriter, r *http.Request, u *bots.User) er
 	versions, _ := s.rows(ctx, `SELECT v.version, v.status, v.change_note, v.created_at, v.approved_at, c.yaml, c.digest, v.prompt FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 ORDER BY v.version DESC`, b.ID)
 	trust, _ := s.rows(ctx, `SELECT from_level, to_level, reason, actor, created_at FROM trust_changes WHERE bot_id=$1 ORDER BY created_at DESC`, b.ID)
 	tasks, _ := s.rows(ctx, `SELECT id, title, status, confidence, created_at, finished_at FROM tasks WHERE bot_id=$1 ORDER BY created_at DESC LIMIT 20`, b.ID)
-	evals, _ := s.rows(ctx, `SELECT s.name, jsonb_array_length(s.cases) AS cases, (SELECT score FROM eval_runs e WHERE e.suite_id=s.id AND e.bot_id=$1 ORDER BY e.created_at DESC LIMIT 1) AS last_score
-		FROM eval_suites s WHERE s.role=$2`, b.ID, b.Role)
+	evals, _ := s.rows(ctx, `SELECT s.name, jsonb_array_length(s.cases) AS cases, (SELECT score FROM eval_runs e WHERE e.suite_id=s.id AND e.bot_id=$1 AND e.version=$3 ORDER BY e.created_at DESC LIMIT 1) AS last_score
+		FROM eval_suites s WHERE s.role=$2`, b.ID, b.Role, b.Version)
 	stats, _ := s.row(ctx, `SELECT
 		(SELECT count(*) FROM tool_calls WHERE bot_id=$1) AS tool_calls,
 		(SELECT count(*) FROM tool_calls WHERE bot_id=$1 AND status='denied') AS denied,
