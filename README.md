@@ -48,6 +48,8 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden c
 5. 在「任务详情」查看步骤、工具调用、预演、审批、审计；在「审计」页校验哈希链。
 6. 代码评审 Bot：仓库代码只在 S1 沙箱中检出和检查，可在任务详情回放沙箱录像。
 
+[`v0.2.0-preview`](https://github.com/yangguangdijia/Warden/releases/tag/v0.2.0-preview) 已在 Linux 云机上用普通账号和独立 PostgreSQL 验证 Bot 审批、模拟集群排障回写、影子期拦截和审计。此次不包括 Docker Compose、S1 沙箱、浏览器实机操作或真实 Kubernetes。详见[验收记录](docs/releases/v0.2.0-preview.md#验收范围)。
+
 ## 模型
 
 `WARDEN_MODELS` 配置 OpenAI 兼容端点（DeepSeek、通义、vLLM 等），按 small/medium/large 分档路由、记账、限流、缓存、预算控制。未配置时使用内置离线确定性模型（按角色预案执行），便于演示和测试。
