@@ -65,6 +65,39 @@ class Console(unittest.TestCase):
     def posts(self, path):
         return [data for method, p, data, _ in self.calls if (method, p) == ('POST', path)]
 
+    def test_schedule_create_pause_resume_delete(self):
+        p, rows = self.page, []
+        def create(body):
+            rows.append(dict(body, id='r1', enabled=True))
+            return {'id': 'r1'}
+        def control(body):
+            if body['action'] == 'delete':
+                rows.clear()
+            else:
+                rows[0]['enabled'] = body['action'] == 'resume'
+            return {'ok': True}
+        self.answers.update({'/api/schedules': lambda _: {'schedules': rows}, ('POST', '/api/schedules'): create,
+                             '/api/schedules/r1/control': control})
+        self.open('/schedules')
+        expect(p.locator('#scheduleList')).to_contain_text('还没有周期任务')
+        p.fill('#instruction', '检查订单队列')
+        p.fill('#interval', '4')
+        p.get_by_role('button', name='创建周期任务').click()
+        self.assertFalse(self.posts('/api/schedules'))
+        p.fill('#interval', '5')
+        p.get_by_role('button', name='创建周期任务').click()
+        expect(p.locator('#scheduleList')).to_contain_text('检查订单队列')
+        self.assertEqual(self.posts('/api/schedules'), [{'instruction': '检查订单队列', 'minutes': 5, 'bot': 'order-sre'}])
+        p.get_by_role('button', name='暂停').click()
+        p.get_by_role('button', name='恢复').click()
+        expect(p.get_by_role('button', name='暂停')).to_be_visible()
+        self.confirm(False)
+        p.get_by_role('button', name='删除').click()
+        expect(p.locator('#scheduleList')).to_contain_text('检查订单队列')
+        self.confirm()
+        p.get_by_role('button', name='删除').click()
+        expect(p.locator('#scheduleList')).to_contain_text('还没有周期任务')
+
     def test_mission_review_relay_stop(self):
         page = self.page
         mission = dict(id='m1', title='复核订单服务', status='running', requester='alice')

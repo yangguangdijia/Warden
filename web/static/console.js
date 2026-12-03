@@ -1,5 +1,6 @@
 // P1 routes share the workbench's API client, router and rendering helpers.
 import { registerWatch } from './watch.js';
+import { registerSchedules } from './schedules.js';
 
 const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]+$/.test(id);
 const detail = (esc, base, id, title) => validId(id) ? `<a href="#/${base}/${esc(id)}">${esc(title)}</a>` : esc(title);
@@ -20,6 +21,7 @@ export function taskRelations(d, {esc, table, tag}) {
 }
 
 export function registerConsole(shared) {
+  registerSchedules(shared);
   const {route, api, esc, fmt, tag, table, toast, act, current, poll, user} = shared;
   const link = (base, id, title) => detail(esc, base, id, title);
   const task = t => link('admin/tasks', t.id, t.title);
