@@ -546,7 +546,7 @@ func (s *Service) SetTrust(ctx context.Context, u *User, botID string, level int
 		}
 		if level >= 3 && level > b.Trust {
 			var score float64
-			err := tx.QueryRow(ctx, `SELECT score FROM eval_runs WHERE bot_id=$1 AND version=$2 ORDER BY created_at DESC LIMIT 1`, b.ID, b.Version).Scan(&score)
+			err := tx.QueryRow(ctx, `SELECT score FROM eval_runs WHERE bot_id=$1 AND version=$2 AND coalesce(results->>'kind','') <> 'offline_replay' ORDER BY created_at DESC LIMIT 1`, b.ID, b.Version).Scan(&score)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
