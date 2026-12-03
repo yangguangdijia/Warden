@@ -1,5 +1,6 @@
 // Warden console: user workbench + admin console. No build step, no external deps.
 import { registerConsole, taskRelations } from './console.js';
+import { renderShadow } from './shadow.js';
 import { registerSkills } from './skills.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,7 +16,7 @@ async function api(path, opts = {}) {
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
   if (r.status === 401 && me && path !== '/api/login') { me = null; render(); throw new Error('请先登录'); }
-  if (!r.ok) throw new Error((data && data.message) || ('HTTP ' + r.status));
+  if (!r.ok) throw Object.assign(new Error(data?.error?.message || data?.message || ('HTTP ' + r.status)), {status: r.status});
   return data;
 }
 
@@ -280,8 +281,20 @@ function lineDiff(a, b) {
 
 route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
   const d = await api('/api/bots/' + id);
+  if (!current(v)) return;
   const b = d.bot, tab = params.tab || 'overview', owner = b.owner_id === me.id;
   $('#title').textContent = `${b.display_name}（${b.name}）`;
+  const botPath = '/api/bots/' + encodeURIComponent(b.id), detailLink = '#/admin/bots/' + encodeURIComponent(b.id);
+  const tabs = [['overview', '概览'], ['versions', 'Charter 与版本'], ['tasks', '任务'], ['evals', '评测'], ['shadow', '影子期'], ['trust', '信任等级']];
+  const tabBar = `<nav class="tabs bot-tabs" aria-label="Bot 详情">${tabs.map(([key, label]) =>
+    `<a href="${detailLink}?tab=${key}" ${key === tab ? 'class="active" aria-current="page"' : ''}>${label}</a>`).join('')}</nav>`;
+  if (tab === 'shadow') {
+    v.innerHTML = tabBar + '<div id="shadowView"></div>';
+    return renderShadow(v.querySelector('#shadowView'), {
+      path: botPath + '/shadow', link: detailLink + '?tab=shadow', page: params.page,
+      api, esc, fmt, current: () => current(v), admin: isAdmin(), reviewer: isAdmin() || me.roles?.includes('security'),
+    });
+  }
   actions([
     b.status === 'running' ? `<button data-l="pause">暂停</button>` : '', ['paused', 'degraded'].includes(b.status) ? `<button data-l="resume">恢复</button>` : '',
     b.status !== 'retired' ? `<button data-l="retire">退役</button>` : '', `<button class="danger" id="estopBot">急停</button>`,
@@ -292,7 +305,6 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
   })));
   $('#estopBot').onclick = act(async () => { const reason = prompt('急停原因'); if (!reason) return; await api('/api/estop', { body: { scope: 'bot', target: b.id, active: true, reason } }); toast('已急停'); render(); });
   const active = d.versions.find((x) => x.version === b.current_version) || d.versions[0] || {};
-  const tabs = [['overview', '概览'], ['versions', 'Charter 与版本'], ['tasks', '任务'], ['evals', '评测'], ['trust', '信任等级']];
   let body = '';
   if (tab === 'overview') {
     body = `<div class="cards">${[['状态', tag(b.status)], ['信任等级', level(b.trust_level)], ['当前版本', 'v' + b.current_version], ['工具调用', d.stats.tool_calls], ['被拒绝调用', d.stats.denied],
@@ -312,7 +324,7 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
     body = `<div class="panel"><h2>信任等级变化</h2>${table([['时间', (t) => fmt.time(t.created_at)], ['变化', (t) => `L${t.from_level} → L${t.to_level}`], ['原因', (t) => esc(t.reason)], ['操作人', (t) => esc(t.actor)]], d.trust)}</div>
       ${isAdmin() ? `<div class="panel"><h2>调整信任等级</h2><div class="row"><select id="lv" style="width:160px">${[0, 1, 2, 3, 4].map((n) => `<option value="${n}" ${n === b.trust_level ? 'selected' : ''}>L${n}</option>`).join('')}</select><input id="reason" placeholder="原因" style="flex:1"><button class="primary" id="setTrust">保存</button></div></div>` : ''}`;
   }
-  v.innerHTML = `<div class="tabs">${tabs.map(([k, t]) => `<a href="#/admin/bots/${b.id}?tab=${k}" class="${k === tab ? 'active' : ''}">${t}</a>`).join('')}</div>${body}`;
+  v.innerHTML = tabBar + body;
   bindRows(v, d.tasks, (t) => go('#/admin/tasks/' + t.id));
   v.querySelectorAll('[data-diff]').forEach((a) => (a.onclick = () => { const x = d.versions.find((y) => y.version === Number(a.dataset.diff)); $('#diff').innerHTML = `<h2 style="margin-top:14px">v${active.version} → v${x.version}</h2>` + lineDiff(active.yaml, x.yaml); }));
   v.querySelectorAll('[data-rb]').forEach((a) => (a.onclick = act(async () => { if (!confirm(`回滚到 v${a.dataset.rb}？`)) return; await api(`/api/bots/${b.id}/rollback`, { body: { version: Number(a.dataset.rb) } }); toast('已回滚'); render(); })));
@@ -326,6 +338,32 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
   if ($('#setTrust')) $('#setTrust').onclick = act(async () => { await api(`/api/bots/${b.id}/trust`, { body: { level: Number($('#lv').value), reason: $('#reason').value } }); toast('已调整'); render(); });
 });
 
+const CRITIC_DECISIONS = new Map([
+  ['annotate', ['未发现阻断项，仍需人工审批', 'info']],
+  ['escalate', ['需要额外审批', 'warn']],
+  ['deny', ['已拦截', 'bad']],
+]);
+const CRITIC_REASONS = new Map([
+  ['invalid plan summary', '缺少有效的变更说明'],
+  ['invalid impact', '缺少有效的影响说明'],
+  ['invalid rollback', '缺少有效的回滚措施'],
+  ['red-line tool', '工具触及红线'],
+  ['red-line arguments', '参数触及红线'],
+  ['scope widening', '参数扩大了目标范围'],
+  ['argument review limit exceeded', '参数超出检查上限'],
+  ['unsupported argument type', '参数类型不受支持'],
+  ['high-risk change requires owner and security review', '高风险变更需负责人和安全人员复核'],
+  ['no critic objection; policy approval still required', '未发现需要拦截的问题，仍按下方角色要求审批。'],
+]);
+
+function criticEvidence(review) {
+  if (!review?.decision) return '<p class="hint">此审批单没有 Critic 记录。</p>';
+  const [label, tone] = CRITIC_DECISIONS.get(review.decision) || [`未识别的判定：${review.decision}`, ''];
+  const reasons = Array.isArray(review.reasons) ? review.reasons : [];
+  return `<section class="critic-result"><h3>Critic 审批前检查 <span class="tag ${tone}">${esc(label)}</span></h3>
+    ${reasons.length ? `<ul>${reasons.map(reason => `<li>${esc(CRITIC_REASONS.get(reason) || reason)}</li>`).join('')}</ul>` : '<p class="hint">未记录检查理由。</p>'}</section>`;
+}
+
 function approvalBody(a) {
   const s = a.summary || {};
   if (a.kind === 'bot_application') {
@@ -334,18 +372,20 @@ function approvalBody(a) {
   }
   if (a.kind === 'charter_change') return `<div class="hint">${esc(s.note || '')}</div><details open><summary>变更对比</summary>${lineDiff(s.before, s.after)}</details>`;
   return `<div class="row">${risk(s.risk)}<span class="tag">${esc(s.tool)}</span><span class="tag">Bot ${esc(s.bot)} v${esc(s.botVersion)}</span><span class="tag">代 ${esc(s.requester)} 执行</span></div>
-    <div style="margin-top:6px"><b>影响：</b>${esc(s.plan?.impact || '—')}<br><b>回滚：</b>${esc(s.plan?.rollback || '—')}<br><b>判定依据：</b>${esc((s.reasons || []).join('；'))}</div>
+    <div style="margin-top:6px"><b>影响：</b>${esc(s.plan?.impact || '—')}<br><b>回滚：</b>${esc(s.plan?.rollback || '—')}<br><b>策略判定依据：</b>${esc((s.reasons || []).join('；') || '—')}</div>
+    ${criticEvidence(s.critic)}
     <details><summary>参数与前置条件（执行时按版本号校验，目标变化则审批失效）</summary><pre>${esc(JSON.stringify({ args: s.args, precondition: s.plan?.precondition }, null, 2))}</pre></details>`;
 }
 
 route('/admin/approvals', '审批中心', async (v, _, params) => {
   const st = params.status ?? 'pending';
   const { approvals } = await api('/api/approvals?status=' + st);
+  if (!current(v)) return;
   const kinds = { bot_application: 'Bot 申请', charter_change: 'Charter 变更', tool: '工具调用' };
   v.innerHTML = `<div class="tabs">${[['pending', '待处理'], ['approved', '已通过'], ['consumed', '已执行'], ['rejected', '已驳回'], ['', '全部']].map(([k, t]) => `<a href="#/admin/approvals?status=${k}" class="${k === st ? 'active' : ''}">${t}</a>`).join('')}</div>
     ${approvals.length ? approvals.map((a) => `<div class="panel"><h2><span>${tag(a.status)} <span class="tag info">${kinds[a.kind] || a.kind}</span> ${esc(a.title)}</span><span class="hint">${fmt.time(a.created_at)}</span></h2>
       ${approvalBody(a)}
-      <div class="hint" style="margin-top:8px">需要：${a.required.map((r) => ({ owner: '负责人', admin: '管理员', security: '安全' }[r] || r)).join(' + ')} · 已处理：${(a.decisions || []).map((x) => `${esc(x.user)}（${esc(x.role)}）${x.decision === 'approve' ? '同意' : '驳回'}${x.comment ? '：' + esc(x.comment) : ''}`).join('，') || '无'}
+      <div class="hint" style="margin-top:8px">需要：${a.required.map((r) => ({ owner: '负责人', admin: '管理员', security: '安全' }[r] || r)).join(' + ') || '无'} · 已处理：${(a.decisions || []).map((x) => `${esc(x.user)}（${esc(x.role)}）${x.decision === 'approve' ? '同意' : '驳回'}${x.comment ? '：' + esc(x.comment) : ''}`).join('，') || '无'}
       ${a.task_id ? ` · <a href="#/admin/tasks/${a.task_id}">查看任务</a>` : ''}</div>
       ${a.status === 'pending' ? `<div class="row" style="margin-top:10px"><input placeholder="意见（可选）" data-c="${a.id}" style="flex:1"><button class="primary" data-ok="${a.id}">同意</button><button data-no="${a.id}">驳回</button></div>` : ''}</div>`).join('') : '<div class="panel muted">暂无审批</div>'}`;
   const decide = (id, decision) => act(async () => { const r = await api(`/api/approvals/${id}/decide`, { body: { decision, comment: v.querySelector(`[data-c="${id}"]`).value } }); toast(r.status === 'pending' ? '已记录，等待其他审批人' : '审批' + (STATUS[r.status]?.[0] || r.status)); render(); });

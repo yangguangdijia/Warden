@@ -1,0 +1,110 @@
+"""Playwright acceptance for the isolated server created by TestLocalGovernanceConsole."""
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+def verify(browser):
+    base = os.environ['WARDEN_CONSOLE_URL']
+    assert urlsplit(base).hostname == '127.0.0.1'
+    bot_id = os.environ['WARDEN_CONSOLE_BOT']
+    shadow_api = f'{base}/api/bots/{bot_id}/shadow'
+    errors = []
+
+    def login(user, viewport=None):
+        page = browser.new_context(viewport=viewport).new_page()
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(base)
+        page.locator('input[name=u]').fill(user)
+        page.locator('input[name=p]').fill(os.environ['WARDEN_CONSOLE_PASSWORD'])
+        page.get_by_role('button', name='登录').click()
+        expect(page.get_by_role('heading', name='我的 Bot')).to_be_visible()
+        page.wait_for_load_state('networkidle')
+        return page
+
+    def open_shadow(page):
+        page.locator('.card').filter(has_text='shadow-qa').get_by_role('link', name='详情').click()
+        page.get_by_role('link', name='影子期').click()
+        expect(page.get_by_role('heading', name='提案与人工处置')).to_be_visible()
+
+    def observe(page, deployment):
+        proposal = page.locator('.shadow-proposal').filter(has_text='模拟处置 ' + deployment)
+        proposal.get_by_text('记录人工处置', exact=True).click()
+        proposal.get_by_label('实际工具').fill('preview.change')
+        proposal.get_by_label('实际参数').fill(json.dumps({'cluster': 'lab', 'namespace': 'order', 'deployment': deployment}))
+        proposal.get_by_label('处置依据').fill('QA 人工处置记录')
+        proposal.get_by_role('button', name='保存观察').click()
+        expect(proposal.get_by_text('匹配', exact=True)).to_be_visible()
+
+    owner = login('qa-owner', viewport={'width': 390, 'height': 844})
+    open_shadow(owner)
+    expect(owner.get_by_text('缺少人工观察')).to_be_visible()
+    expect(owner.get_by_text('记录人工处置', exact=True)).to_have_count(0)
+    expect(owner.get_by_role('button', name='放行本期')).to_have_count(0)
+    assert owner.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+
+    security = login('qa-security')
+    open_shadow(security)
+    own_task = security.locator('.shadow-proposal').filter(has_text='模拟处置 security-task')
+    expect(own_task).to_contain_text('请由不是负责人、版本作者或任务发起人')
+    expect(security.get_by_text('记录人工处置', exact=True)).to_have_count(1)
+    observe(security, 'owner-task')
+    expect(security.get_by_text('还有提案未观察')).to_be_visible()
+    expect(security.get_by_role('button', name='放行本期')).to_have_count(0)
+    state = security.request.get(shadow_api).json()
+    own_call = next(proposal for proposal in state['proposals'] if proposal['args']['deployment'] == 'security-task')
+    period = {'periodId': state['period']['id']}
+    receipt = security.request.post(shadow_api + '/observations', data={
+        **period, 'toolCallId': own_call['toolCallId'], 'actualTool': 'preview.change',
+        'actualArgs': own_call['args'], 'evidence': 'QA 人工处置记录',
+    })
+    assert receipt.status == 403
+    assert security.request.post(shadow_api + '/promote', data=period).status == 403
+    print('Owner can view; security can observe only independent proposals and cannot promote.')
+
+    admin = login('qa-admin')
+    open_shadow(admin)
+    observe(admin, 'security-task')
+    expect(admin.get_by_text('满足放行条件')).to_be_visible()
+    expect(admin.get_by_text('100%（2 条匹配）', exact=True)).to_be_visible()
+    screenshot_dir = os.getenv('WARDEN_CONSOLE_SCREENSHOTS')
+    if screenshot_dir:
+        admin.screenshot(path=Path(screenshot_dir) / 'warden-shadow-desktop.png', full_page=True)
+        owner.screenshot(path=Path(screenshot_dir) / 'warden-shadow-mobile.png', full_page=True)
+    stale = admin.context.new_page()
+    stale.on('pageerror', lambda error: errors.append(str(error)))
+    stale.goto(admin.url)
+    expect(stale.get_by_role('button', name='放行本期')).to_be_enabled()
+    admin.once('dialog', lambda dialog: dialog.accept())
+    admin.get_by_role('button', name='放行本期').click()
+    expect(admin.get_by_text('已放行', exact=True)).to_be_visible()
+    stale.once('dialog', lambda dialog: dialog.accept())
+    stale.get_by_role('button', name='放行本期').click()
+    expect(stale.get_by_role('alert')).to_contain_text('影子期已变更或已放行')
+    expect(stale.get_by_role('button', name='放行本期')).to_have_count(0)
+    bot = admin.request.get(f'{base}/api/bots/{bot_id}').json()['bot']
+    assert bot['trust_level'] == 2 and bot['current_version'] == 1
+    print('Admin promoted after 2/2 matches; stale confirmation was rejected; Bot version and trust did not change.')
+
+    admin.get_by_role('link', name='审批中心').click()
+    expect(admin.locator('.panel').filter(has_text='critic-annotated')).to_contain_text('仍需人工审批')
+    admin.get_by_role('link', name='已驳回').click()
+    rejected = admin.locator('.panel').filter(has_text='critic-blocked')
+    expect(rejected).to_contain_text('缺少有效的回滚措施')
+    expect(rejected.get_by_role('button', name='同意')).to_have_count(0)
+    verified = admin.request.get(f'{base}/api/audit/verify').json()
+    assert verified['ok'] and verified['count'] > 0
+    assert not errors, errors
+    print(f"Gateway Critic rejection and pending record rendered; verified audit chain: {verified['count']} entries.")
+
+
+if __name__ == '__main__':
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch(executable_path=os.getenv('WARDEN_CHROMIUM') or None, headless=True)
+        try:
+            verify(chromium)
+        finally:
+            chromium.close()

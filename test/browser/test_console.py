@@ -65,6 +65,118 @@ class Console(unittest.TestCase):
     def posts(self, path):
         return [data for method, p, data, _ in self.calls if (method, p) == ('POST', path)]
 
+    def shadow_fixture(self, gate='waiting_for_expiry'):
+        path = '/api/bots/shadow-bot'
+        start, end = '2026-01-01T08:00:00Z', '2026-01-08T08:00:00Z'
+        bot = dict(id='shadow-bot', name='shadow-bot', display_name='值班 Bot', owner_id='owner',
+                   status='running', current_version=2, trust_level=2)
+        period = dict(id='window-2', version=2, startedAt=start, endsAt=end,
+                      gate=gate, proposals=1, observations=0, matches=0, score=None)
+        proposal = dict(toolCallId='call-2', taskId='task-2', tool='k8s.restart',
+                        args={'namespace': 'order'}, proposedAt=start, canObserve=True,
+                        plan={'summary': '重启订单服务', 'impact': '滚动替换一个副本', 'rollback': '撤回滚动更新'})
+        shadow = dict(period=period, proposals=[proposal], requiredScore=0.8)
+        self.answers[path] = dict(bot=bot, versions=[], tasks=[], stats={}, trust=[], evals=[])
+        self.answers[path + '/shadow'] = shadow
+        return path + '/shadow', period, proposal, shadow
+
+    def test_shadow_observe_and_promote(self):
+        page = self.page
+        path, period, proposal, _ = self.shadow_fixture()
+
+        def observe(body):
+            proposal.update(observer='alice', observedAt=period['endsAt'], canObserve=False,
+                            evidence=body['evidence'], actualTool=body['actualTool'],
+                            actualArgs=body['actualArgs'], matched=True)
+            period.update(observations=1, matches=1, score=1)
+            return {'matched': True}
+
+        def promote(body):
+            period.update(gate='promoted', promotedAt=period['endsAt'])
+            return {'ok': True}
+
+        self.answers.update({('POST', path + '/observations'): observe, ('POST', path + '/promote'): promote})
+        self.open('/admin/bots/shadow-bot?tab=shadow')
+        expect(page.get_by_text('等待观察期结束')).to_be_visible()
+        expect(page.get_by_role('button', name='放行本期')).to_be_disabled()
+        page.get_by_text('记录人工处置', exact=True).click()
+        page.get_by_label('实际工具').fill('k8s.restart')
+        page.get_by_label('实际参数').fill('[]')
+        page.get_by_label('处置依据').fill('值班记录 <a>样本</a>')
+        page.get_by_role('button', name='保存观察').click()
+        expect(page.get_by_role('alert').filter(has_text='JSON 对象')).to_be_visible()
+        self.assertFalse(self.posts(path + '/observations'))
+        page.get_by_label('实际参数').fill('{"namespace":"order"}')
+        page.get_by_role('button', name='保存观察').click()
+        expect(page.get_by_text('值班记录 <a>样本</a>', exact=True)).to_be_visible()
+        expect(page.get_by_text('记录人工处置', exact=True)).to_have_count(0)
+        self.assertEqual(self.posts(path + '/observations'), [
+            {'periodId': 'window-2', 'toolCallId': 'call-2', 'actualTool': 'k8s.restart',
+             'actualArgs': {'namespace': 'order'}, 'evidence': '值班记录 <a>样本</a>'}])
+        expect(page.get_by_role('button', name='放行本期')).to_be_disabled()
+        period.update(gate='eligible')
+        page.get_by_role('button', name='刷新影子期').click()
+        expect(page.get_by_text('满足放行条件')).to_be_visible()
+        self.confirm(False)
+        page.get_by_role('button', name='放行本期').click()
+        self.assertFalse(self.posts(path + '/promote'))
+        self.confirm()
+        page.get_by_role('button', name='放行本期').click()
+        expect(page.get_by_text('已放行', exact=True)).to_be_visible()
+        self.assertEqual(self.posts(path + '/promote'), [{'periodId': 'window-2'}])
+
+    def test_shadow_visibility_and_paging(self):
+        page = self.page
+        path, period, proposal, shadow = self.shadow_fixture('score_below_threshold')
+        period.update(proposals=21, observations=21, matches=16, score=16 / 21)
+        proposal.update(canObserve=False, observedAt=period['endsAt'], matched=False, observer='reviewer',
+                        actualTool='none', actualArgs={}, evidence='人工未操作')
+
+        def paged(route):
+            offset = parse_qs(urlsplit(route.request.url).query).get('offset')
+            route.fulfill(json={**shadow, 'proposals': [{**proposal, 'tool': '第二页提案'}]
+                                if offset == ['20'] else [proposal]})
+
+        self.answers['/api/me'].update(id='owner', roles=[])
+        self.open('/admin/bots/shadow-bot?tab=shadow')
+        expect(page.get_by_text('未达到匹配率要求')).to_be_visible()
+        expect(page.get_by_text('人工未操作', exact=True)).to_be_visible()
+        expect(page.get_by_role('button', name='放行本期')).to_have_count(0)
+        expect(page.get_by_text('记录人工处置', exact=True)).to_have_count(0)
+        page.route('**/api/bots/shadow-bot/shadow?*', paged)
+        page.get_by_role('link', name='下一页').click()
+        expect(page.get_by_text('第二页提案', exact=True)).to_be_visible()
+        expect(page.get_by_role('link', name='上一页')).to_be_visible()
+        shadow['period'] = None
+        page.get_by_role('button', name='刷新影子期').click()
+        expect(page.get_by_text('没有影子期记录')).to_be_visible()
+
+    def test_critic_approval_decision_and_policy_are_distinct(self):
+        page = self.page
+        def approval(title, decision, reasons, status='pending'):
+            summary = {'tool': 'k8s.restart', 'risk': 'change', 'reasons': ['策略理由'],
+                       'plan': {'impact': '一个副本', 'rollback': '回退'}}
+            if decision:
+                summary['critic'] = {'decision': decision, 'reasons': reasons}
+            return dict(id=title, title=title, kind='tool', status=status, summary=summary,
+                        required=[] if status == 'rejected' else ['admin'], decisions=[])
+        self.answers['/api/approvals'] = {'approvals': [
+            approval('标注单', 'annotate', ['no critic objection; policy approval still required']),
+            approval('升级单', 'escalate', ['high-risk change requires owner and security review']),
+            approval('拦截单', 'deny', ['invalid rollback', '<b>网关依据</b>'], 'rejected'),
+            approval('历史单', None, []),
+        ]}
+        self.open('/admin/approvals?status=')
+        blocked = page.locator('.panel').filter(has_text='拦截单')
+        expect(blocked.get_by_text('已拦截', exact=True)).to_be_visible()
+        expect(blocked.get_by_text('缺少有效的回滚措施', exact=True)).to_be_visible()
+        expect(blocked.get_by_text('<b>网关依据</b>', exact=True)).to_be_visible()
+        expect(blocked.get_by_role('button', name='同意')).to_have_count(0)
+        expect(page.locator('.panel').filter(has_text='标注单')).to_contain_text('仍需人工审批')
+        expect(page.locator('.panel').filter(has_text='升级单')).to_contain_text('需要额外审批')
+        expect(page.locator('.panel').filter(has_text='历史单')).to_contain_text('此审批单没有 Critic 记录')
+        expect(blocked).to_contain_text('策略判定依据：策略理由')
+
     def test_schedule_create_pause_resume_delete(self):
         p, rows = self.page, []
         def create(body):

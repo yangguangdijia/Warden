@@ -67,6 +67,37 @@ func TestShadowObservationGates(t *testing.T) {
 		inspect("unreviewed_proposals")
 		post(reviewer, "/observations", observation, 201)
 	}
+	page := func(query string) []string {
+		t.Helper()
+		var data struct {
+			Proposals []struct {
+				ToolCallID string `json:"toolCallId"`
+				CanObserve bool   `json:"canObserve"`
+			}
+		}
+		if code := e.call(t, reviewer, "GET", path+query, nil, &data); code != 200 {
+			t.Fatalf("list %s: %d", query, code)
+		}
+		ids := []string{}
+		for _, call := range data.Proposals {
+			if call.CanObserve {
+				t.Fatal("an observed proposal was open for another observation")
+			}
+			ids = append(ids, call.ToolCallID)
+		}
+		return ids
+	}
+	first, last := page("?limit=3"), page("?limit=3&offset=3")
+	if len(first) != 3 || len(last) != 2 || len(page("?offset=5")) != 0 {
+		t.Fatalf("unexpected proposal pages: %v, %v", first, last)
+	}
+	for _, toolCallID := range first {
+		for _, nextToolCallID := range last {
+			if toolCallID == nextToolCallID {
+				t.Fatalf("proposal %s was on both pages", toolCallID)
+			}
+		}
+	}
 	inspect("eligible")
 	post(other, "/promote", promotion, 403)
 	post(reviewer, "/promote", promotion, 200)

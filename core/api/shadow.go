@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,12 +89,19 @@ func (s *Server) inspectShadow(w http.ResponseWriter, r *http.Request, u *bots.U
 		return err
 	}
 	var calls = []map[string]any{}
-	if p != nil {
+	offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+	if err != nil || offset < 0 {
+		offset = 0
+	}
+	if p != nil && offset < p.Proposals {
+		reviewer := (u.Has("admin") || u.Has("security")) && u.ID != b.OwnerID && p.PromotedAt == nil
 		// Unreviewed first so there is always a reachable next item, even for a busy Bot.
 		calls, err = s.rows(ctx, `SELECT c.id AS "toolCallId",c.task_id AS "taskId",c.tool,c.args,c.result->'plan' AS plan,c.created_at AS "proposedAt",
-   u.username AS observer,o.actual_tool AS "actualTool",o.actual_args AS "actualArgs",o.evidence,o.matched,o.observed_at AS "observedAt"
-   FROM tool_calls c LEFT JOIN shadow_observations o ON o.tool_call_id=c.id LEFT JOIN users u ON u.id=o.observer_id WHERE c.shadow_period_id=$1
-   ORDER BY (o.tool_call_id IS NOT NULL),c.created_at DESC,c.id LIMIT $2`, p.ID, limit(r, 100))
+   u.username AS observer,o.actual_tool AS "actualTool",o.actual_args AS "actualArgs",o.evidence,o.matched,o.observed_at AS "observedAt",
+   ($4::bool AND o.tool_call_id IS NULL AND v.created_by IS DISTINCT FROM $5::uuid AND t.requested_by<>$5::uuid) AS "canObserve"
+   FROM tool_calls c JOIN tasks t ON t.id=c.task_id JOIN bot_versions v ON v.bot_id=t.bot_id AND v.version=t.bot_version
+   LEFT JOIN shadow_observations o ON o.tool_call_id=c.id LEFT JOIN users u ON u.id=o.observer_id WHERE c.shadow_period_id=$1
+   ORDER BY (o.tool_call_id IS NOT NULL),c.created_at DESC,c.id LIMIT $2 OFFSET $3`, p.ID, limit(r, 100), offset, reviewer, u.ID)
 		if err != nil {
 			return err
 		}
