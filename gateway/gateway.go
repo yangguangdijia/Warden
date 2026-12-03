@@ -22,6 +22,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/critic"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
@@ -136,6 +137,8 @@ type subject struct {
 }
 
 type taskCtx struct {
+	ShadowPeriod                                             *string
+	CurrentVersion                                           int
 	ID, BotID, BotName, Team, Status, BotStatus, Role, Image string
 	MissionID, Input, Title, SignalID                        string
 	Depth                                                    int
@@ -157,13 +160,15 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 	err := g.pool.QueryRow(ctx, `
 		SELECT t.status, t.bot_id, t.bot_version, b.name, b.team, b.status, b.trust_level, b.role, c.yaml,
 		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec, coalesce(t.mission_id::text,''), t.input, t.title, coalesce(t.signal_id::text,''), t.depth, t.trust_cap, t.scope_cap, t.context, t.intent_input
+		       , sp.id, b.current_version
 		FROM tasks t JOIN bots b ON b.id=t.bot_id
+		LEFT JOIN shadow_periods sp ON sp.bot_id=b.id AND sp.superseded_at IS NULL AND sp.promoted_at IS NULL
 		JOIN bot_versions v ON v.bot_id=t.bot_id AND v.version=t.bot_version
 		JOIN charters c ON c.id=v.charter_id
 		JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=t.requested_by
 		JOIN roles r ON r.name=b.role
 		WHERE t.id=$1`, id).Scan(&t.Status, &t.BotID, &t.BotVersion, &t.BotName, &t.Team, &t.BotStatus, &t.Trust, &t.Role, &yaml,
-		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput)
+		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput, &t.ShadowPeriod, &t.CurrentVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "task_not_found", "任务 %s 不存在", id)
 	}
@@ -343,7 +348,8 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		}
 		req.ProposeOnly = req.ProposeOnly || !ChangeRequested(intent, action)
 	}
-	d := decide(in, tool, req.ProposeOnly)
+	evaluate := func() policy.Decision { return shadowDecision(t, tool, decide(in, tool, req.ProposeOnly)) }
+	d := evaluate()
 	setDecision := func() { res.Decision, res.Risk, res.Reasons = d.Decision, d.Risk, d.Reasons }
 	setDecision()
 	if d.Decision == policy.Deny {
@@ -383,7 +389,7 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		}
 		if esc := escalations(tool, args, plan); len(esc) > 0 {
 			in.Escalations = esc
-			d = decide(in, tool, req.ProposeOnly)
+			d = evaluate()
 			setDecision()
 			if d.Decision == policy.Deny {
 				res.Error = strings.Join(d.Reasons, "; ")
@@ -393,14 +399,43 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		}
 	}
 	digest := ""
+	var review critic.Result
+	if plan != nil && (d.Decision == policy.RequireApproval || (d.Decision == policy.Allow && req.ApprovalID != "")) {
+		review = critic.Review(tool.Name, d.Risk, plan.Summary, plan.Impact, plan.Rollback, target, req.Args)
+		if review.Decision == "escalate" && d.Risk != policy.RiskHigh {
+			in.Escalations = append(in.Escalations, review.Reasons...)
+			d = evaluate()
+			setDecision()
+			if d.Decision == policy.Deny {
+				review.Decision = "deny"
+				review.Reasons = append(review.Reasons, d.Reasons...)
+			}
+		}
+		if review.Decision == "deny" {
+			res.Decision, res.Error = policy.Deny, strings.Join(review.Reasons, "; ")
+			res.Reasons = append(res.Reasons, review.Reasons...)
+			digest = Digest(t.ID, t.BotID, t.BotVersion, tool.Name, req.Args, plan.Precondition)
+			id, err := g.requestApproval(ctx, t, req, res, d, digest, review)
+			if err != nil {
+				return nil, err
+			}
+			res.ApprovalID = id
+			rec("denied", id)
+			return res, nil
+		}
+	}
 	switch d.Decision {
 	case policy.Propose:
+		if t.ShadowPeriod != nil {
+			res.Status, res.DurationMs = "proposed", int(time.Since(start).Milliseconds())
+			return res, g.recordShadow(ctx, t, req, res)
+		}
 		rec("proposed", "")
 		return res, nil
 	case policy.RequireApproval:
 		digest = Digest(t.ID, t.BotID, t.BotVersion, tool.Name, req.Args, plan.Precondition)
 		if req.ApprovalID == "" {
-			id, err := g.requestApproval(ctx, t, req, res, d, digest)
+			id, err := g.requestApproval(ctx, t, req, res, d, digest, review)
 			if err != nil {
 				return nil, err
 			}
@@ -535,25 +570,45 @@ func (g *Gateway) auditCall(ctx context.Context, t *taskCtx, tool *Tool, args Ar
 		Action: "tool.execute", Target: "task:" + t.ID, Detail: detail})
 }
 
-func (g *Gateway) requestApproval(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, d policy.Decision, digest string) (string, error) {
-	var existing string
-	err := g.pool.QueryRow(ctx, `SELECT id FROM approvals WHERE task_id=$1 AND digest=$2 AND status='pending'`, t.ID, digest).Scan(&existing)
-	if err == nil {
-		return existing, nil
-	}
-	args, _ := redact.JSON(req.Args)
-	summary := map[string]any{"tool": req.Tool, "args": args, "risk": d.Risk, "plan": res.Plan, "reasons": d.Reasons,
-		"bot": t.BotName, "botVersion": t.BotVersion, "requester": t.Requester.Name, "owner": t.Owner.Name}
-	var id string
-	err = g.pool.QueryRow(ctx, `INSERT INTO approvals(kind, target_id, bot_id, task_id, title, summary, digest, required, status, requested_by, expires_at)
-		VALUES ('tool', $1, $2, $3, $4, $5, $6, $7, 'pending', $8, now() + interval '24 hours') RETURNING id`,
-		res.ToolCallID, t.BotID, t.ID, res.Plan.Summary, summary, digest, d.ApproverRoles, "bot:"+t.BotName).Scan(&id)
+func (g *Gateway) requestApproval(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, d policy.Decision, digest string, review critic.Result) (string, error) {
+	tx, err := g.pool.Begin(ctx)
 	if err != nil {
 		return "", err
 	}
-	_ = audit.Record(ctx, g.pool, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester.Name, Action: "approval.request",
-		Target: "approval:" + id, Detail: map[string]any{"tool": req.Tool, "digest": digest, "required": d.ApproverRoles, "task": t.ID}})
-	return id, nil
+	defer tx.Rollback(ctx)
+	args, _ := redact.JSON(req.Args)
+	summary := map[string]any{"critic": review, "tool": req.Tool, "args": args, "risk": d.Risk, "plan": res.Plan, "reasons": d.Reasons,
+		"bot": t.BotName, "botVersion": t.BotVersion, "requester": t.Requester.Name, "owner": t.Owner.Name}
+	var id string
+	status := "pending"
+	if review.Decision == "deny" {
+		status = "rejected"
+		d.ApproverRoles = []string{}
+	}
+	if status == "pending" {
+		err = tx.QueryRow(ctx, `SELECT id FROM approvals WHERE task_id=$1 AND digest=$2 AND status='pending' AND summary=$3 AND required=$4`, t.ID, digest, summary, d.ApproverRoles).Scan(&id)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE approvals SET status='stale' WHERE task_id=$1 AND digest=$2 AND status='pending'`, t.ID, digest); err != nil {
+		return "", err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO approvals(kind, target_id, bot_id, task_id, title, summary, digest, required, status, requested_by, expires_at)
+		VALUES ('tool', $1, $2, $3, $4, $5, $6, $7, $9, $8, now() + interval '24 hours') RETURNING id`,
+		res.ToolCallID, t.BotID, t.ID, res.Plan.Summary, summary, digest, d.ApproverRoles, "bot:"+t.BotName, status).Scan(&id)
+	if err != nil {
+		return "", err
+	}
+	err = audit.Append(ctx, tx, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester.Name, Action: "approval.request",
+		Target: "approval:" + id, Detail: map[string]any{"critic": review, "status": status, "tool": req.Tool, "digest": digest, "required": d.ApproverRoles, "task": t.ID}})
+	if err != nil {
+		return "", err
+	}
+	return id, tx.Commit(ctx)
 }
 
 // consumeApproval atomically marks an approved request as used. The digest must match the

@@ -341,6 +341,9 @@ func (s *Service) createBot(ctx context.Context, tx pgx.Tx, appID string, approv
 	if err := insertVersion(ctx, tx, botID, 1, c, draft.Prompt, "初始版本", applicant, "active"); err != nil {
 		return "", err
 	}
+	if err := startShadow(ctx, tx, botID, 1, "system:core"); err != nil {
+		return "", err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO trust_changes(bot_id, from_level, to_level, reason, actor) VALUES ($1,0,$2,'申请审批通过',$3)`, botID, draft.TrustLevel, approvers); err != nil {
 		return "", err
 	}
@@ -503,6 +506,9 @@ func activateVersion(ctx context.Context, tx pgx.Tx, id string, oldVersion, vers
 	next := min(trust, limit)
 	if oldVersion != version {
 		next = min(next, 2)
+		if err := startShadow(ctx, tx, id, version, actor); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE bots SET current_version=$2,trust_level=$3,updated_at=now() WHERE id=$1`, id, version, next); err != nil {
 		return err

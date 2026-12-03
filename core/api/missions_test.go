@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/yangguangdijia/warden/core/api"
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/modelgw"
@@ -18,6 +20,7 @@ import (
 )
 
 type apiEnv struct {
+	pool *pgxpool.Pool
 	srv  *httptest.Server
 	core *api.Server
 }
@@ -45,7 +48,7 @@ func newAPI(t *testing.T) (*apiEnv, func(user string) string) {
 		}
 		return tok
 	}
-	return &apiEnv{srv: srv, core: core}, token
+	return &apiEnv{pool: pool, srv: srv, core: core}, token
 }
 
 func (e *apiEnv) call(t *testing.T, token, method, path string, body any, out any) int {
