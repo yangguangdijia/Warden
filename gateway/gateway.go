@@ -456,6 +456,12 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	}
 	rec(status, res.ApprovalID)
 	g.auditCall(ctx, t, tool, args, res, approvedBy)
+	if tool.Verify != nil && tool.Risk != policy.RiskRead {
+		if err := g.recordVerification(ctx, t, res.ToolCallID, status == "ok"); err != nil {
+			slog.Error("记录变更验证结果失败", "toolCall", res.ToolCallID, "err", err)
+			return res, fmt.Errorf("变更已执行，验证结果持久化失败，请人工核查（调用 %s）", res.ToolCallID)
+		}
+	}
 	return res, nil
 }
 
