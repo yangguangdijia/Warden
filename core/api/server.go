@@ -127,6 +127,7 @@ func (s *Server) Handler() http.Handler {
 		httpx.JSON(w, 200, map[string]any{"ok": true})
 	})
 	api := http.NewServeMux()
+	s.shadowRoutes(api)
 	api.Handle("GET /api/me", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error { return ok(w, u) }))
 	api.Handle("GET /api/overview", h(s.overview))
 	api.Handle("GET /api/roles", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
@@ -247,6 +248,7 @@ func (s *Server) Handler() http.Handler {
 		return ok(w, map[string]any{"estops": list})
 	}))
 	s.missionRoutes(api)
+	s.skillRoutes(api)
 	s.inboxRoutes(api)
 	s.scheduleRoutes(api)
 	s.watchRoutes(mux, api)

@@ -186,6 +186,17 @@ func TestEscalationNeedsOwnerAndSecurity(t *testing.T) {
 	task := e.task(t, nil)
 	for _, tool := range []string{"fake.drain", "fake.norollback"} {
 		res := e.invoke(t, task, tool, "order-api", "", false)
+		if tool == "fake.norollback" {
+			if res.Status != "denied" || e.approvalStatus(t, res.ApprovalID) != "rejected" {
+				t.Fatalf("missing rollback: %+v", res)
+			}
+			var recorded bool
+			err := e.pool.QueryRow(context.Background(), `SELECT a.summary->'critic' = l.detail->'critic' AND a.summary->'critic'->>'decision'='deny' AND a.summary->'critic'->'reasons' ? 'invalid rollback' FROM approvals a JOIN audit_log l ON l.target='approval:'||a.id::text AND l.action='approval.request' WHERE a.id=$1`, res.ApprovalID).Scan(&recorded)
+			if err != nil || !recorded {
+				t.Fatalf("critic evidence: recorded=%v err=%v", recorded, err)
+			}
+			continue
+		}
 		if res.Status != "approval_required" || res.Risk != policy.RiskHigh {
 			t.Fatalf("%s: %+v", tool, res)
 		}

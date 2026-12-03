@@ -1,5 +1,6 @@
 // Warden console: user workbench + admin console. No build step, no external deps.
 import { registerConsole, taskRelations } from './console.js';
+import { registerSkills } from './skills.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -59,6 +60,7 @@ function go(h) { location.hash = h; }
 window.addEventListener('hashchange', () => render());
 
 const NAV = [
+  ['技能', [['#/skills', '技能版本与派工']]],
   ['工作台', [['#/bots', '我的 Bot'], ['#/missions', '任务网络'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/schedules', '周期任务'], ['#/digest', '晨报'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
   ['管理', [['#/admin', '总览'], ['#/admin/bots', 'Bot 管理'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/tasks', '任务中心'],
     ['#/admin/missions', '任务网络'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停']]],
@@ -447,4 +449,5 @@ route('/admin/estop', '急停', async (v) => {
 });
 
 registerConsole({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
+registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 render();
