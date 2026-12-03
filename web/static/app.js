@@ -59,7 +59,7 @@ function go(h) { location.hash = h; }
 window.addEventListener('hashchange', () => render());
 
 const NAV = [
-  ['工作台', [['#/bots', '我的 Bot'], ['#/missions', '任务网络'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/digest', '晨报'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
+  ['工作台', [['#/bots', '我的 Bot'], ['#/missions', '任务网络'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/schedules', '周期任务'], ['#/digest', '晨报'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
   ['管理', [['#/admin', '总览'], ['#/admin/bots', 'Bot 管理'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/tasks', '任务中心'],
     ['#/admin/missions', '任务网络'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停']]],
 ];

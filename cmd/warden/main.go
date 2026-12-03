@@ -21,6 +21,7 @@ import (
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
+	"github.com/yangguangdijia/warden/core/schedules"
 	"github.com/yangguangdijia/warden/gateway"
 	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -139,6 +140,7 @@ func runCore(ctx context.Context) error {
 		go harness.New(pool, models, gw).Run(ctx)
 	}
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
+	go (schedules.Service{Pool: pool}).Run(ctx)
 	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true")
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)

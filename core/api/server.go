@@ -248,6 +248,7 @@ func (s *Server) Handler() http.Handler {
 	}))
 	s.missionRoutes(api)
 	s.inboxRoutes(api)
+	s.scheduleRoutes(api)
 	s.watchRoutes(mux, api)
 	s.insightRoutes(api)
 	api.Handle("POST /api/estop", h(s.estop))
