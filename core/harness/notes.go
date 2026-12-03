@@ -23,15 +23,22 @@ type Proposal struct {
 	Approval string         `json:"approvalId,omitempty"`
 }
 
+type Delegation struct {
+	TaskID    string `json:"taskId"`
+	Bot       string `json:"bot"`
+	MissionID string `json:"missionId"`
+}
+
 // Notes replace the full transcript in prompts: facts, exclusions, todo, proposals.
 type Notes struct {
-	Vars      map[string]any `json:"vars"`
-	Facts     []Fact         `json:"facts"`
-	Excluded  []string       `json:"excluded"`
-	Todo      []string       `json:"todo"`
-	Findings  []Fact         `json:"findings"`
-	Proposals []Proposal     `json:"proposals"`
-	Signals   []string       `json:"signals"` // machine-readable symptoms, e.g. CrashLoopBackOff
+	Vars        map[string]any `json:"vars"`
+	Facts       []Fact         `json:"facts"`
+	Excluded    []string       `json:"excluded"`
+	Todo        []string       `json:"todo"`
+	Findings    []Fact         `json:"findings"`
+	Proposals   []Proposal     `json:"proposals"`
+	Delegations []Delegation   `json:"delegations,omitempty"`
+	Signals     []string       `json:"signals"` // machine-readable symptoms, e.g. CrashLoopBackOff
 }
 
 func (n *Notes) fact(text, tool, call string) {

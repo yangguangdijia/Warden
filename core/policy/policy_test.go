@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,5 +83,90 @@ func TestEvaluate(t *testing.T) {
 				t.Fatalf("approvers %v, want %v", d.ApproverRoles, tc.approv)
 			}
 		})
+	}
+}
+
+func TestRedLines(t *testing.T) {
+	for tool, want := range map[Tool]bool{
+		{Name: "k8s.read.secrets", Risk: RiskRead}:     true,
+		{Name: "vault.credential.get", Risk: RiskRead}: true,
+		{Name: "ssh.private_key.read", Risk: RiskRead}: true,
+		{Name: "host.exec", Risk: RiskRead}:            true,
+		{Name: "iam.attach_policy", Risk: RiskChange}:  true,
+		{Name: "cloud.iam.update", Risk: RiskHigh}:     true,
+		{Name: "iam.list_users", Risk: RiskRead}:       false,
+		{Name: "audit.disable", Risk: RiskChange}:      true,
+		{Name: "audit.read", Risk: RiskRead}:           false,
+		{Name: "bot.charter.update", Risk: RiskChange}: true,
+		{Name: "bot.trust.raise", Risk: RiskChange}:    true,
+		{Name: "policy.update", Risk: RiskChange}:      true,
+		{Name: "k8s.delete_namespace", Risk: RiskHigh}: true,
+		{Name: "db.drop_table", Risk: RiskChange}:      true,
+		{Name: "bot.delegate", Risk: RiskRead}:         false,
+		{Name: "k8s.restart", Risk: RiskChange}:        false,
+	} {
+		if _, hit := RedLine(tool); hit != want {
+			t.Errorf("RedLine(%+v) = %v, want %v", tool, hit, want)
+		}
+	}
+	in := input(t)
+	in.TrustLevel = 4
+	in.Tool = Tool{Name: "k8s.read.secrets", Risk: RiskRead} // the Charter allows k8s.read.*
+	if d := Evaluate(in); d.Decision != Deny || !strings.Contains(strings.Join(d.Reasons, "；"), "红线") {
+		t.Fatalf("red line must deny even when the Charter allows the tool: %+v", d)
+	}
+}
+
+func TestEscalationAndCeilings(t *testing.T) {
+	mk := func(mod func(*Input)) Decision { in := input(t); mod(&in); return Evaluate(in) }
+	why := func(d Decision) string { return strings.Join(d.Reasons, "；") }
+	both := []string{"owner", "security"}
+
+	d := mk(func(in *Input) {
+		in.TrustLevel = 4
+		in.Escalations = []string{"副本数缩到 0 会中断服务（2 → 0）"}
+	})
+	if d.Decision != RequireApproval || d.Risk != RiskHigh || !slices.Equal(d.ApproverRoles, both) || !strings.Contains(why(d), "缩到 0") {
+		t.Fatalf("L4 + escalation: %+v", d)
+	}
+	d = mk(func(in *Input) { in.TrustLevel = 3; in.Escalations = []string{"变更没有回滚方案"} })
+	if d.Decision != RequireApproval || !slices.Equal(d.ApproverRoles, both) {
+		t.Fatalf("L3 whitelisted + escalation: %+v", d)
+	}
+	d = mk(func(in *Input) { in.Tool = Tool{Name: "k8s.read.pods", Risk: RiskRead}; in.Escalations = []string{"x"} })
+	if d.Decision != Allow || d.Risk != RiskRead {
+		t.Fatalf("escalation must not affect read tools: %+v", d)
+	}
+	forbidHigh := testCharter(t)
+	forbidHigh.Spec.Risk.High = "forbidden"
+	if d = mk(func(in *Input) { in.Charter = forbidHigh; in.TrustLevel = 4; in.Escalations = []string{"x"} }); d.Decision != Deny {
+		t.Fatalf("escalated change with high forbidden: %+v", d)
+	}
+
+	one, zero, nine := 1, 0, 9
+	d = mk(func(in *Input) { in.TrustLevel = 3; in.TrustCap = &one })
+	if d.Decision != Propose || d.Trust != 1 || !strings.Contains(why(d), "L3 → L1") {
+		t.Fatalf("trust cap 1: %+v", d)
+	}
+	if d = mk(func(in *Input) { in.TrustLevel = 4; in.TrustCap = &zero }); d.Decision != Deny || d.Trust != 0 {
+		t.Fatalf("trust cap 0 change: %+v", d)
+	}
+	if d = mk(func(in *Input) {
+		in.TrustLevel = 4
+		in.TrustCap = &zero
+		in.Tool = Tool{Name: "k8s.read.pods", Risk: RiskRead}
+	}); d.Decision != Allow {
+		t.Fatalf("trust cap 0 read: %+v", d)
+	}
+	if d = mk(func(in *Input) { in.TrustCap = &nine }); d.Decision != RequireApproval || d.Trust != 2 {
+		t.Fatalf("cap above level must not raise trust: %+v", d)
+	}
+
+	chain := Subject{Name: "委派链", Scopes: charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"payment"}}}
+	if d = mk(func(in *Input) { in.Caps = []Subject{chain} }); d.Decision != Deny || !strings.Contains(why(d), "委派链") {
+		t.Fatalf("delegation scope cap: %+v", d)
+	}
+	if d = mk(func(in *Input) { in.Caps = []Subject{{Name: "委派链", Scopes: all}} }); d.Decision != RequireApproval {
+		t.Fatalf("wildcard cap: %+v", d)
 	}
 }

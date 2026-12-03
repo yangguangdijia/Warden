@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,8 +18,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/inbox"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
+	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/gateway"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -57,14 +60,15 @@ type Step struct {
 
 // Entry is one transcript item of a step.
 type Entry struct {
-	Kind     string         `json:"kind"` // call | feedback | model | pending
-	Tool     string         `json:"tool,omitempty"`
-	Args     map[string]any `json:"args,omitempty"`
-	Status   string         `json:"status,omitempty"`
-	ToolCall string         `json:"toolCall,omitempty"`
-	Approval string         `json:"approvalId,omitempty"`
-	Text     string         `json:"text,omitempty"`
-	Result   any            `json:"-"`
+	Kind      string         `json:"kind"` // call | feedback | model | pending
+	Tool      string         `json:"tool,omitempty"`
+	Args      map[string]any `json:"args,omitempty"`
+	Status    string         `json:"status,omitempty"`
+	BusyCount int            `json:"busyCount,omitempty"`
+	ToolCall  string         `json:"toolCall,omitempty"`
+	Approval  string         `json:"approvalId,omitempty"`
+	Text      string         `json:"text,omitempty"`
+	Result    any            `json:"-"`
 }
 
 type task struct {
@@ -75,6 +79,10 @@ type task struct {
 	Prompt                                                              string
 	RoleSpec                                                            *roles.Role
 	Notes                                                               Notes
+	RequestedBy, MissionID                                              string
+	Depth, LastStep                                                     int
+	Context                                                             []tasks.Ref
+	IntentInput                                                         *string
 	HasPlan                                                             bool
 }
 
@@ -122,14 +130,17 @@ func (h *Harness) claim(ctx context.Context) (string, error) {
 func (h *Harness) load(ctx context.Context, id string) (*task, error) {
 	t := &task{ID: id}
 	var yaml string
-	var notes, plan []byte
+	var notes, plan, refs []byte
 	var conv *string
 	err := h.pool.QueryRow(ctx, `SELECT t.bot_id, t.bot_version, t.input, t.status, t.control, t.conversation_id, u.username, b.name, b.role, b.trust_level,
-		c.yaml, v.prompt, t.notes, t.plan
+		c.yaml, v.prompt, t.notes, t.plan, t.requested_by::text, coalesce(t.mission_id::text,''), t.depth,t.context,t.intent_input
 		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by
 		JOIN bot_versions v ON v.bot_id=t.bot_id AND v.version=t.bot_version JOIN charters c ON c.id=v.charter_id WHERE t.id=$1`, id).
-		Scan(&t.BotID, &t.BotVersion, &t.Input, &t.Status, &t.Control, &conv, &t.Requester, &t.BotName, &t.Role, &t.Trust, &yaml, &t.Prompt, &notes, &plan)
+		Scan(&t.BotID, &t.BotVersion, &t.Input, &t.Status, &t.Control, &conv, &t.Requester, &t.BotName, &t.Role, &t.Trust, &yaml, &t.Prompt, &notes, &plan, &t.RequestedBy, &t.MissionID, &t.Depth, &refs, &t.IntentInput)
 	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(refs, &t.Context); err != nil {
 		return nil, err
 	}
 	if conv != nil {
@@ -154,16 +165,43 @@ func (h *Harness) saveNotes(ctx context.Context, t *task) {
 }
 
 func (h *Harness) setStatus(ctx context.Context, t *task, status, errMsg string) {
-	final := status == "completed" || status == "failed" || status == "stopped" || status == "needs_human"
-	_, _ = h.pool.Exec(ctx, `UPDATE tasks SET status=$2, error=$3, lease_owner='', lease_until=NULL, updated_at=now(),
-		finished_at = CASE WHEN $4 THEN now() ELSE finished_at END WHERE id=$1`, t.ID, status, errMsg, final)
-	Event(ctx, h.pool, t.ID, "status", nil, map[string]any{"status": status, "error": errMsg})
-	if final {
-		if err := h.gw.Do(ctx, "POST", "/v1/tasks/"+t.ID+"/finish", map[string]any{"reason": status}, nil); err != nil {
-			slog.Warn("finish task in gateway", "task", t.ID, "err", err)
+	final := status == "completed" || status == "failed" || status == "stopped" || status == "needs_human" || status == "cancelled"
+	changed := false
+	err := pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+		var old string
+		if err := tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1 FOR UPDATE`, t.ID).Scan(&old); err != nil {
+			return err
 		}
-		_ = audit.Record(ctx, h.pool, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester, Action: "task." + status,
-			Target: "task:" + t.ID, Detail: map[string]any{"error": errMsg}})
+		if slices.Contains([]string{"completed", "stopped", "failed", "cancelled"}, old) || (old == "needs_human" && old == status) {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks SET status=$2,error=$3,lease_owner='',lease_until=NULL,updated_at=now(),
+            finished_at=CASE WHEN $4 THEN now() ELSE finished_at END WHERE id=$1`, t.ID, status, errMsg, final); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id,kind,data) VALUES ($1,'status',$2)`, t.ID, map[string]any{"status": status, "error": errMsg}); err != nil {
+			return err
+		}
+		changed = true
+		if !final {
+			return nil
+		} // 与 M0 相同：只有终态写审计
+		if status == "needs_human" {
+			if err := inbox.Add(ctx, tx, t.RequestedBy, "task", "任务需要人工确认", clip(errMsg, 500), "#/admin/tasks/"+t.ID); err != nil {
+				return err
+			}
+		}
+		// 审计咨询锁总在最后获取（全局锁顺序：任务网络 → 审批 → 任务 → 审计）。
+		return audit.Append(ctx, tx, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester, Action: "task." + status, Target: "task:" + t.ID, Detail: map[string]any{"error": errMsg}})
+	})
+	if err != nil {
+		slog.Error("更新任务状态失败", "task", t.ID, "err", err)
+		return
+	}
+	if changed && final {
+		if err := h.gw.Do(ctx, "POST", "/v1/tasks/"+t.ID+"/finish", map[string]any{"reason": status}, nil); err != nil {
+			slog.Warn("释放任务资源失败", "task", t.ID, "err", err)
+		}
 	}
 }
 
@@ -203,6 +241,7 @@ func (h *Harness) process(ctx context.Context, id string) {
 		return
 	}
 	_, _ = h.pool.Exec(ctx, `UPDATE tasks SET status='running' WHERE id=$1 AND status='planning'`, t.ID)
+	t.LastStep = len(steps) - 1
 	for i := range steps {
 		s := &steps[i]
 		if s.Status == "done" || s.Status == "skipped" {
@@ -215,6 +254,11 @@ func (h *Harness) process(ctx context.Context, id string) {
 		h.saveStep(ctx, t.ID, s)
 		h.saveNotes(ctx, t)
 		switch outcome {
+		case "busy":
+			if _, err := h.pool.Exec(ctx, `UPDATE tasks SET status='running', lease_owner='', lease_until=now()+interval '15 seconds', updated_at=now() WHERE id=$1`, t.ID); err != nil {
+				slog.Error("延后资源占用任务失败", "task", t.ID, "err", err)
+			}
+			return
 		case "waiting":
 			h.setStatus(ctx, t, "waiting_approval", "")
 			return
@@ -284,8 +328,8 @@ var (
 	repoRe   = regexp.MustCompile(`\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b`)
 	branchRe = regexp.MustCompile(`(?:分支|branch)\s*[:：]?\s*([A-Za-z0-9._/-]+)|([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)\s*分支`)
 	prRe     = regexp.MustCompile(`(?i)(?:PR|pull request|合并请求)\s*#?(\d+)|#(\d+)`)
-	actRe    = regexp.MustCompile(`(帮我|请|并|然后|执行|直接|尝试)(滚动)?(重启|扩容|缩容|回帖|评论到)`)
-	scaleRe  = regexp.MustCompile(`(?:扩容|缩容|副本数?)\D{0,6}(\d{1,2})`)
+
+	scaleRe = regexp.MustCompile(`(?:扩容|缩容|副本数?)\D{0,6}(\d{1,2})`)
 )
 
 func pick(scope []string, input string) string {
@@ -303,7 +347,7 @@ func pick(scope []string, input string) string {
 }
 
 // variables derives template variables from the request and the Charter scope.
-func variables(t *task) map[string]any {
+func baseVariables(t *task) map[string]any {
 	in, sc := t.Input, t.Charter.Spec.Scope
 	v := map[string]any{"cluster": pick(sc.Clusters, in), "namespace": pick(sc.Namespaces, in), "base": ""}
 	if strings.Contains(in, "命名空间") || strings.Contains(in, "namespace") {
@@ -342,7 +386,6 @@ func variables(t *task) map[string]any {
 	if m := scaleRe.FindStringSubmatch(in); m != nil {
 		v["replicas"] = m[1]
 	}
-	v["act"] = actRe.MatchString(in)
 	return v
 }
 
@@ -362,6 +405,13 @@ func (h *Harness) plan(ctx context.Context, t *task) error {
 	if len(steps) == 0 {
 		for i, p := range t.RoleSpec.Playbook {
 			steps = append(steps, Step{Idx: i, Title: p.Title, Objective: p.Objective, Tools: p.Tools, Criteria: p.Criteria, Hints: p.Hints})
+		}
+	}
+	t.LastStep = len(steps) - 1
+	if len(steps) > 0 && canDelegate(t) {
+		last := &steps[len(steps)-1]
+		if !slices.Contains(last.Tools, "bot.delegate") {
+			last.Tools = append(last.Tools, "bot.delegate")
 		}
 	}
 	plan := []map[string]any{}
@@ -468,7 +518,7 @@ func (h *Harness) offlineCalls(t *task, s *Step) []call {
 		}
 		c := call{Tool: hint.Tool, Args: typed(args.(map[string]any))}
 		if risk := h.risk(c.Tool); risk != "read" {
-			if t.Notes.Vars["act"] != true {
+			if !changeRequested(t, c.Tool) {
 				t.Notes.Proposals = append(t.Notes.Proposals, Proposal{Tool: c.Tool, Args: c.Args, Status: "proposed",
 					Summary: fmt.Sprintf("建议执行 %s（%s），需发起人明确要求后经审批执行", c.Tool, argSummary(c.Args))})
 				continue
@@ -479,10 +529,10 @@ func (h *Harness) offlineCalls(t *task, s *Step) []call {
 		}
 		out = append(out, c)
 	}
-	if len(out) == 0 && s.Idx == len(t.RoleSpec.Playbook)-1 && t.Role == "code-reviewer" && t.Notes.Vars["pr"] != nil && t.Notes.Vars["act"] == true {
+	if len(out) == 0 && s.Idx == len(t.RoleSpec.Playbook)-1 && t.Role == "code-reviewer" && t.Notes.Vars["pr"] != nil && changeRequested(t, "git.pr.comment") {
 		out = append(out, call{Tool: "git.pr.comment", Args: map[string]any{"repo": t.Notes.Vars["repo"], "number": typed(map[string]any{"number": t.Notes.Vars["pr"]})["number"], "body": reviewBody(t)}})
 	}
-	return out
+	return append(out, delegationCalls(t, s)...)
 }
 
 func (h *Harness) risk(tool string) string {
@@ -505,7 +555,7 @@ func (h *Harness) risk(tool string) string {
 
 func (h *Harness) invoke(ctx context.Context, t *task, s *Step, c call, approval string) (*gateway.InvokeResult, error) {
 	var res gateway.InvokeResult
-	err := h.gw.Do(ctx, "POST", "/v1/invoke", gateway.InvokeRequest{TaskID: t.ID, StepIdx: s.Idx, Tool: c.Tool, Args: c.Args, ApprovalID: approval}, &res)
+	err := h.gw.Do(ctx, "POST", "/v1/invoke", gateway.InvokeRequest{TaskID: t.ID, StepIdx: s.Idx, Tool: c.Tool, Args: c.Args, ApprovalID: approval, ProposeOnly: h.risk(c.Tool) != "read" && !changeRequested(t, c.Tool)}, &res)
 	if err != nil {
 		return nil, err
 	}
@@ -525,6 +575,20 @@ func (h *Harness) apply(t *task, s *Step, c call, res *gateway.InvokeResult) {
 	s.Entries = append(s.Entries, e)
 	switch res.Status {
 	case "ok":
+		if c.Tool == "bot.delegate" {
+			r := asMap(res.Result)
+			d := Delegation{TaskID: str(r["taskId"]), Bot: str(r["bot"]), MissionID: str(r["missionId"])}
+			if d.TaskID != "" {
+				exists := false
+				for _, old := range t.Notes.Delegations {
+					exists = exists || old.TaskID == d.TaskID
+				}
+				if !exists {
+					t.Notes.Delegations = append(t.Notes.Delegations, d)
+				}
+				t.Notes.fact("已委派 "+d.Bot+" 协作", c.Tool, res.ToolCallID)
+			}
+		}
 		t.Notes.absorb(c.Tool, c.Args, res.Result, res.ToolCallID)
 		if h.risk(c.Tool) != "read" {
 			t.Notes.Proposals = append(t.Notes.Proposals, Proposal{Tool: c.Tool, Args: c.Args, Summary: planSummary(res), Status: "executed", ToolCall: res.ToolCallID, Approval: res.ApprovalID})
@@ -569,7 +633,7 @@ func verify(s *Step) bool {
 
 func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 	idx := s.Idx
-	if s.Status == "waiting" {
+	if s.Status == "waiting" || s.Status == "busy" {
 		return h.resume(ctx, t, s)
 	}
 	s.Status = "running"
@@ -594,25 +658,10 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 				continue
 			}
 		}
-		for _, c := range calls {
-			res, err := h.invoke(ctx, t, s, c, "")
-			if err != nil {
-				s.Entries = append(s.Entries, Entry{Kind: "feedback", Tool: c.Tool, Text: err.Error()})
-				continue
-			}
-			if res.Status == "approval_required" {
-				s.Entries = append(s.Entries, Entry{Kind: "pending", Tool: c.Tool, Args: c.Args, ToolCall: res.ToolCallID, Approval: res.ApprovalID, Text: planSummary(res)})
-				t.Notes.Proposals = append(t.Notes.Proposals, Proposal{Tool: c.Tool, Args: c.Args, Summary: planSummary(res), Status: "approval_required", Approval: res.ApprovalID})
-				s.Status = "waiting"
-				Event(ctx, h.pool, t.ID, "approval.wait", &idx, map[string]any{"approvalId": res.ApprovalID, "tool": c.Tool})
-				h.say(ctx, t, fmt.Sprintf("需要审批才能继续：%s。风险 %s，回滚方式：%s。请在审批中心处理。", planSummary(res), res.Risk, res.Plan.Rollback),
-					[]map[string]any{{"approvalId": res.ApprovalID, "toolCall": res.ToolCallID}})
-				return "waiting"
-			}
-			h.apply(t, s, c, res)
-			if res.Status == "rejected" {
-				feedback = fmt.Sprintf("调用 %s 被拒绝: %s。请修正参数。", c.Tool, res.Error)
-			}
+		queueCalls(s, calls)
+		h.saveStep(ctx, t.ID, s)
+		if outcome := h.runQueued(ctx, t, s); outcome != "done" {
+			return outcome
 		}
 		if verify(s) {
 			s.Status, s.Verified = "done", s.Criteria.Type != "none" && s.Criteria.Type != ""
@@ -638,55 +687,6 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 	s.Status = "failed"
 	Event(ctx, h.pool, t.ID, "step.failed", &idx, nil)
 	return "failed"
-}
-
-// resume continues a step whose change was waiting for approval.
-func (h *Harness) resume(ctx context.Context, t *task, s *Step) string {
-	idx := s.Idx
-	var pending *Entry
-	for i := range s.Entries {
-		if s.Entries[i].Kind == "pending" {
-			pending = &s.Entries[i]
-		}
-	}
-	if pending == nil {
-		s.Status = "done"
-		return "done"
-	}
-	var status string
-	_ = h.pool.QueryRow(ctx, `SELECT status FROM approvals WHERE id=$1`, pending.Approval).Scan(&status)
-	setProposal := func(st, call string) {
-		for i := range t.Notes.Proposals {
-			if t.Notes.Proposals[i].Approval == pending.Approval {
-				t.Notes.Proposals[i].Status, t.Notes.Proposals[i].ToolCall = st, call
-			}
-		}
-	}
-	switch status {
-	case "pending":
-		return "waiting"
-	case "approved":
-		pending.Kind = "resolved"
-		res, err := h.invoke(ctx, t, s, call{Tool: pending.Tool, Args: pending.Args}, pending.Approval)
-		if err != nil {
-			s.Entries = append(s.Entries, Entry{Kind: "feedback", Tool: pending.Tool, Text: err.Error()})
-			setProposal("failed", "")
-			break
-		}
-		if res.Status == "approval_required" {
-			pending.Kind, pending.Approval = "pending", res.ApprovalID
-			return "waiting"
-		}
-		h.apply(t, s, call{Tool: pending.Tool, Args: pending.Args}, res)
-		t.Notes.Proposals = dedupe(t.Notes.Proposals, pending.Approval)
-	default:
-		pending.Kind = "resolved"
-		setProposal("rejected", "")
-		t.Notes.fact(fmt.Sprintf("变更「%s」未获批准（%s），未执行", pending.Text, status), pending.Tool, pending.ToolCall)
-	}
-	s.Status = "done"
-	Event(ctx, h.pool, t.ID, "step.done", &idx, map[string]any{"approval": status})
-	return "done"
 }
 
 func dedupe(ps []Proposal, approval string) []Proposal {

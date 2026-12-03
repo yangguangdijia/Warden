@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
@@ -12,6 +13,15 @@ import (
 // There is deliberately no approve tool and no command execution: chat clients
 // (e.g. LobeHub) can delegate and observe, but approvals happen in the Warden console.
 var mcpTools = []map[string]any{
+	{"name": "dispatch_mission", "description": "派发任务网络：指定一个或多个 Bot，或不指定时自动匹配；relay=true 时按顺序接力", "inputSchema": map[string]any{
+		"type": "object", "required": []string{"input"}, "properties": map[string]any{
+			"input": map[string]any{"type": "string", "maxLength": 4000},
+			"bots":  map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}},
+			"relay": map[string]any{"type": "boolean"}}}},
+	{"name": "get_mission", "description": "查看任务网络及其任务的状态和结论", "inputSchema": map[string]any{"type": "object", "required": []string{"id"},
+		"properties": map[string]any{"id": map[string]any{"type": "string"}}}},
+	{"name": "match_bots", "description": "预览按需求自动匹配的 Bot 及理由", "inputSchema": map[string]any{"type": "object", "required": []string{"input"},
+		"properties": map[string]any{"input": map[string]any{"type": "string", "maxLength": 4000}}}},
 	{"name": "list_bots", "description": "列出我可以使用的 Warden Bot", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 	{"name": "delegate_task", "description": "把任务派给某个 Bot（以当前用户身份）", "inputSchema": map[string]any{"type": "object", "required": []string{"bot", "input"},
 		"properties": map[string]any{"bot": map[string]any{"type": "string"}, "input": map[string]any{"type": "string", "maxLength": 4000}}}},
@@ -68,6 +78,33 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request, u *bots.User) error
 		list, err := s.rows(ctx, `SELECT b.name, b.display_name, b.role, b.status, b.trust_level FROM bots b WHERE b.status='running' AND `+visibleBot, vis(u)...)
 		if err != nil {
 			return err
+		}
+		return reply(text(list, false), 0, "")
+	case "dispatch_mission":
+		req := missions.Request{Input: str("input")}
+		req.Relay, _ = a["relay"].(bool)
+		if list, okList := a["bots"].([]any); okList {
+			for _, v := range list {
+				if name, _ := v.(string); name != "" {
+					req.Tasks = append(req.Tasks, missions.Item{Bot: name})
+				}
+			}
+		}
+		m, err := s.missions.Create(ctx, u, req, "mcp")
+		if err != nil {
+			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
+		}
+		return reply(text(m, false), 0, "")
+	case "get_mission":
+		d, err := s.missionDetail(ctx, u, str("id"))
+		if err != nil {
+			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
+		}
+		return reply(text(d, false), 0, "")
+	case "match_bots":
+		list, err := s.missions.Match(ctx, u, str("input"))
+		if err != nil {
+			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
 		}
 		return reply(text(list, false), 0, "")
 	case "delegate_task":

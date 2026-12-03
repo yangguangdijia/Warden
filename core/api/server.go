@@ -15,8 +15,12 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/harness"
+	"github.com/yangguangdijia/warden/core/metrics"
+	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
+	"github.com/yangguangdijia/warden/core/tasks"
+	"github.com/yangguangdijia/warden/core/watch"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
@@ -28,12 +32,15 @@ type Server struct {
 	models       *modelgw.Gateway
 	gw           *httpx.Client
 	web          fs.FS
+	missions     *missions.Service
+	watch        *watch.Service
+	metrics      *metrics.Service
 	secureCookie bool
 }
 
 // New builds the API server.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
-	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, models: models, gw: gw, web: web, secureCookie: secureCookie}
+	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, secureCookie: secureCookie}
 }
 
 // rows runs a query and returns each row as a JSON-friendly map.
@@ -238,6 +245,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		return ok(w, map[string]any{"estops": list})
 	}))
+	s.missionRoutes(api)
+	s.inboxRoutes(api)
+	s.watchRoutes(mux, api)
+	s.insightRoutes(api)
 	api.Handle("POST /api/estop", h(s.estop))
 	api.Handle("POST /mcp", h(s.mcp))
 	mux.Handle("/api/", s.requireUser(api))
@@ -269,12 +280,17 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request, u *bots.User) 
 		(SELECT count(*) FROM bots b WHERE status<>'archived' AND `+visibleBot+`) AS bots,
 		(SELECT count(*) FROM bots b WHERE status='running' AND `+visibleBot+`) AS running,
 		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.created_at > now()-interval '24 hours' AND `+visibleBot+`) AS tasks24h,
-		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.status IN ('queued','planning','running','waiting_approval') AND `+visibleBot+`) AS active,
+		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.status IN ('blocked','queued','planning','running','waiting_approval') AND `+visibleBot+`) AS active,
 		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.status='completed' AND t.created_at > now()-interval '7 days' AND `+visibleBot+`) AS completed7d,
 		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.status IN ('failed','needs_human') AND t.created_at > now()-interval '7 days' AND `+visibleBot+`) AS escalated7d,
 		(SELECT count(*) FROM approvals WHERE status='pending') AS pendingApprovals,
 		(SELECT count(*) FROM sandboxes WHERE destroyed_at IS NULL) AS sandboxes,
 		(SELECT coalesce(sum(cost_cny),0)::float8 FROM usage_ledger WHERE kind='model' AND at >= date_trunc('month', now())) AS modelCostMonth,
+		(SELECT count(*) FROM missions m WHERE m.status='running' AND (m.requested_by=$1::uuid OR $3 OR EXISTS (
+			SELECT 1 FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.mission_id=m.id AND `+visibleBot+`))) AS activeMissions,
+		(SELECT count(*) FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.source='watch' AND t.created_at > now()-interval '24 hours' AND `+visibleBot+`) AS watchTasks24h,
+		(SELECT count(*) FROM signals sg JOIN watches w ON w.id=sg.watch_id JOIN bots b ON b.id=w.bot_id
+			WHERE sg.received_at > now()-interval '24 hours' AND (w.owner_id=$1::uuid OR b.owner_id=$1::uuid OR $3)) AS signals24h,
 		(SELECT count(*) FROM estops WHERE active) AS estops`, vis(u)...)
 	if err != nil {
 		return err
@@ -380,38 +396,18 @@ func (s *Server) CreateTask(ctx context.Context, u *bots.User, botRef, convID, i
 	if b.Status != "running" {
 		return "", httpx.Errf(http.StatusConflict, "bot_not_running", "Bot 当前状态为 %s，不能接收任务", b.Status)
 	}
-	input = strings.TrimSpace(input)
-	if input == "" || len([]rune(input)) > 4000 {
-		return "", httpx.Errf(http.StatusBadRequest, "bad_input", "任务内容不能为空且不超过 4000 字")
-	}
-	title := []rune(input)
-	if len(title) > 60 {
-		title = append(title[:60], '…')
-	}
 	var id string
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var conv any
-		if convID != "" {
-			conv = convID
-			if _, err := tx.Exec(ctx, `INSERT INTO messages(conversation_id, role, content) VALUES ($1,'user',$2)`, convID, input); err != nil {
-				return err
-			}
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO tasks(bot_id, bot_version, conversation_id, requested_by, source, title, input, status)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,'queued') RETURNING id`, b.ID, b.Version, conv, u.ID, source, string(title), input).Scan(&id); err != nil {
+		var err error
+		id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: b.ID, BotVersion: b.Version, RequestedBy: u.ID, Source: source, Input: input, ConversationID: convID})
+		if err != nil {
 			return err
 		}
 		if convID != "" {
-			if _, err := tx.Exec(ctx, `UPDATE messages SET task_id=$1 WHERE conversation_id=$2 AND task_id IS NULL AND role='user'`, id, convID); err != nil {
-				return err
-			}
+			_, err = tx.Exec(ctx, `INSERT INTO messages(conversation_id, task_id, role, content) VALUES ($1,$2,'user',$3)`, convID, id, strings.TrimSpace(input))
 		}
-		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + u.Username, Action: "task.create", Target: "task:" + id,
-			Detail: map[string]any{"bot": b.Name, "version": b.Version, "source": source, "input": input}})
+		return err
 	})
-	if err == nil {
-		harness.Event(ctx, s.pool, id, "created", nil, map[string]any{"by": u.Username, "source": source})
-	}
 	return id, err
 }
 
@@ -461,7 +457,31 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 	sessions, _ := s.rows(ctx, `SELECT id, sandbox_id, actor, command, exit_code, duration_ms, created_at FROM sandbox_sessions WHERE task_id::text=$1 ORDER BY created_at`, id)
 	usage, _ := s.row(ctx, `SELECT coalesce(sum(tokens_in),0) AS tokens_in, coalesce(sum(tokens_out),0) AS tokens_out, coalesce(sum(cost_cny),0)::float8 AS cost, count(*) FILTER (WHERE kind='model') AS model_calls FROM usage_ledger WHERE task_id::text=$1`, id)
 	auditLog, _ := audit.List(ctx, s.pool, "task:"+id, 200)
-	return ok(w, map[string]any{"task": task, "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "sessions": sessions, "usage": usage, "audit": auditLog})
+	args := append(vis(u), id)
+	mission, err := s.rows(ctx, `SELECT m.id, m.title, m.status FROM missions m JOIN tasks t ON t.mission_id=m.id WHERE t.id::text=$1`, id)
+	if err != nil {
+		return err
+	}
+	parent, err := s.rows(ctx, `SELECT p.id,p.title,p.status,b.name AS bot FROM tasks t JOIN tasks p ON p.id=t.delegated_by JOIN bots b ON b.id=p.bot_id WHERE t.id::text=$4 AND (p.requested_by=$1::uuid OR `+visibleBot+`)`, args...)
+	if err != nil {
+		return err
+	}
+	children, err := s.rows(ctx, `SELECT c.id,c.title,c.status,c.trust_cap,b.name AS bot FROM tasks c JOIN bots b ON b.id=c.bot_id WHERE c.delegated_by::text=$4 AND (c.requested_by=$1::uuid OR `+visibleBot+`) ORDER BY c.created_at,c.id`, args...)
+	if err != nil {
+		return err
+	}
+	signal, err := s.rows(ctx, `SELECT s.id,s.title,s.severity,s.status,s.received_at,w.name AS watch FROM signals s JOIN watches w ON w.id=s.watch_id JOIN bots b ON b.id=w.bot_id JOIN tasks t ON t.signal_id=s.id WHERE t.id::text=$3 AND ($2 OR w.owner_id=$1 OR b.owner_id=$1)`, u.ID, u.Has("admin") || u.Has("security"), id)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"task": task, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "sessions": sessions, "usage": usage, "audit": auditLog})
+}
+
+func first(list []map[string]any) any {
+	if len(list) == 0 {
+		return nil
+	}
+	return list[0]
 }
 
 func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.User) error {
@@ -488,7 +508,7 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 		}
 	case "stop":
 		_, err = s.pool.Exec(ctx, `UPDATE tasks SET control='stop' WHERE id=$1`, id)
-		if err == nil && (status == "paused" || status == "waiting_approval" || status == "queued") {
+		if err == nil && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued") {
 			_, err = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='人工终止', finished_at=now() WHERE id=$1`, id)
 			_, _ = s.pool.Exec(ctx, `UPDATE approvals SET status='cancelled' WHERE task_id=$1 AND status='pending'`, id)
 			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "stopped"}, nil)
@@ -616,7 +636,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 	}
 	stopped := []string{}
 	if req.Active {
-		rows, err := s.pool.Query(ctx, `UPDATE tasks t SET control='stop' FROM bots b WHERE b.id=t.bot_id AND t.status IN ('queued','planning','running','waiting_approval','paused')
+		rows, err := s.pool.Query(ctx, `UPDATE tasks t SET control='stop' FROM bots b WHERE b.id=t.bot_id AND t.status IN ('blocked','queued','planning','running','waiting_approval','paused')
 			AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND b.team=$2)) RETURNING t.id::text`, req.Scope, req.Target)
 		if err != nil {
 			return err
@@ -624,7 +644,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 		stopped, _ = pgx.CollectRows(rows, pgx.RowTo[string])
 		for _, id := range stopped {
 			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
-			_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('queued','waiting_approval','paused')`, id)
+			_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('blocked','queued','waiting_approval','paused')`, id)
 			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "estop"}, nil)
 		}
 	}

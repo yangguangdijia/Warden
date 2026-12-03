@@ -46,6 +46,7 @@ type Form struct {
 	Namespaces       []string `json:"namespaces"`
 	Repos            []string `json:"repos"`
 	Level            string   `json:"level"`
+	DelegateTo       []string `json:"delegateTo"`
 	DisableTools     []string `json:"disableTools"`
 	ProdChangeWindow string   `json:"prodChangeWindow"`
 	MonthlyTokensCNY float64  `json:"monthlyTokensCNY"`
@@ -169,10 +170,23 @@ func Generate(r *roles.Role, f Form, applicant *User, now time.Time) (*charter.C
 	if lv == 3 && len(r.AutoApprove) > 0 {
 		change = "auto_whitelist"
 	}
+	delegateTo := clean(f.DelegateTo)
+	if len(delegateTo) > charter.MaxDelegations {
+		return nil, nil, bad("delegateTo", "协作 Bot 最多 %d 个", charter.MaxDelegations)
+	}
+	if slices.Contains(delegateTo, f.Name) {
+		return nil, nil, bad("delegateTo", "协作 Bot 不能包含自己")
+	}
+	var collab *charter.Collaboration
+	if len(delegateTo) > 0 {
+		collab = &charter.Collaboration{DelegateTo: delegateTo}
+		allow = append(allow, "bot.delegate")
+	}
 	c := &charter.Charter{APIVersion: "warden/v1", Kind: "Charter",
 		Metadata: charter.Metadata{Name: f.Name, Owner: applicant.Username, Team: orStr(f.Team, applicant.Team)},
 		Spec: charter.Spec{
-			Role: r.Name, Scope: scope,
+			Collaboration: collab,
+			Role:          r.Name, Scope: scope,
 			Autonomy:     charter.Autonomy{Level: level, MaxLevel: "L3"},
 			Tools:        charter.Tools{Allow: allow, Deny: r.Deny, AutoApprove: r.AutoApprove},
 			Risk:         charter.Risk{Change: change, High: "require_approval", ProdChangeWindow: f.ProdChangeWindow},
@@ -183,7 +197,11 @@ func Generate(r *roles.Role, f Form, applicant *User, now time.Time) (*charter.C
 			Expires:      now.AddDate(0, 0, days).Format("2006-01-02"),
 		}}
 	if err := c.Validate(); err != nil {
-		return nil, nil, bad("charter", "生成的 Charter 无效: %v", err)
+		field := "charter"
+		if strings.Contains(err.Error(), "collaboration") {
+			field = "delegateTo"
+		}
+		return nil, nil, bad(field, "生成的 Charter 无效: %v", err)
 	}
 	if lv >= 3 {
 		d.Warnings = append(d.Warnings, "申请 L3：首次上线最高授予 L2，L3 需评测成绩达标后由管理员提升")
@@ -232,11 +250,32 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
+// checkCollaborators requires every collaborator to exist, not be retired and be visible to u.
+// field names the form field the error is attached to.
+func (s *Service) checkCollaborators(ctx context.Context, u *User, names []string, field string) error {
+	for _, n := range names {
+		var owner, team, status string
+		if err := s.Pool.QueryRow(ctx, `SELECT owner_id::text, team, status FROM bots WHERE name=$1`, n).Scan(&owner, &team, &status); err != nil {
+			return bad(field, "协作 Bot %s 不存在", n)
+		}
+		if status == "retired" || status == "archived" {
+			return bad(field, "协作 Bot %s 已退役", n)
+		}
+		if owner != u.ID && (team == "" || team != u.Team) && !u.Has("admin") && !u.Has("security") {
+			return bad(field, "你无权使用协作 Bot %s", n)
+		}
+	}
+	return nil
+}
+
 // Preview generates a draft without persisting it.
 func (s *Service) Preview(ctx context.Context, u *User, f Form) (*Draft, error) {
 	r, err := roles.Get(ctx, s.Pool, f.Role)
 	if err != nil {
 		return nil, bad("role", "%v", err)
+	}
+	if err := s.checkCollaborators(ctx, u, clean(f.DelegateTo), "delegateTo"); err != nil {
+		return nil, err
 	}
 	_, d, err := Generate(r, f, u, s.now())
 	return d, err
@@ -359,6 +398,19 @@ func (s *Service) ProposeCharter(ctx context.Context, u *User, botID, yaml, note
 	}
 	if c.Metadata.Name != b.Name || c.Spec.Role != b.Role {
 		return 0, "", bad("yaml", "metadata.name 与 spec.role 不能修改")
+	}
+	if col := c.Spec.Collaboration; col != nil {
+		owner := &User{ID: b.OwnerID}
+		if err := s.Pool.QueryRow(ctx, `SELECT username, team, roles FROM users WHERE id=$1`, b.OwnerID).
+			Scan(&owner.Username, &owner.Team, &owner.Roles); err != nil {
+			return 0, "", err
+		}
+		if err := s.checkCollaborators(ctx, owner, col.DelegateTo, "yaml"); err != nil {
+			return 0, "", err
+		}
+		if !c.ToolAllowed("bot.delegate") {
+			return 0, "", bad("yaml", "配置了协作 Bot 时需在 tools.allow 中允许 bot.delegate")
+		}
 	}
 	var ownerScopes []byte
 	_ = s.Pool.QueryRow(ctx, `SELECT scopes FROM users WHERE id=$1`, b.OwnerID).Scan(&ownerScopes)

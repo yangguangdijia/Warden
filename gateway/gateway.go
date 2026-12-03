@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/policy"
+	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
@@ -33,6 +35,7 @@ import (
 type Config struct {
 	Broker        *httpx.Client
 	Sandboxd      *httpx.Client
+	LockWait      time.Duration
 	MaxSandbox    int // highest sandbox level provided by this deployment (S1 in M0)
 	VerifyTimeout time.Duration
 	PollEvery     time.Duration
@@ -44,6 +47,7 @@ type Gateway struct {
 	broker        *httpx.Client
 	sbx           *httpx.Client
 	maxSandbox    int
+	lockWait      time.Duration
 	verifyTimeout time.Duration
 	pollEvery     time.Duration
 	tools         map[string]*Tool
@@ -65,6 +69,10 @@ func New(pool *pgxpool.Pool, cfg Config) (*Gateway, error) {
 	g := &Gateway{pool: pool, broker: cfg.Broker, sbx: cfg.Sandboxd, maxSandbox: cfg.MaxSandbox,
 		verifyTimeout: cfg.VerifyTimeout, pollEvery: cfg.PollEvery, tools: map[string]*Tool{},
 		schemas: map[string]*jsonschema.Schema{}, leases: map[string]leaseRef{}, boxes: map[string]string{}}
+	g.lockWait = cfg.LockWait
+	if g.lockWait == 0 {
+		g.lockWait = 10 * time.Second
+	}
 	if g.verifyTimeout == 0 {
 		g.verifyTimeout = 90 * time.Second
 	}
@@ -129,6 +137,12 @@ type subject struct {
 
 type taskCtx struct {
 	ID, BotID, BotName, Team, Status, BotStatus, Role, Image string
+	MissionID, Input, Title, SignalID                        string
+	Depth                                                    int
+	TrustCap                                                 *int
+	ScopeCap                                                 *charter.Scope
+	Context                                                  []tasks.Ref
+	IntentInput                                              *string
 	BotVersion, Trust                                        int
 	Charter                                                  *charter.Charter
 	Owner, Requester                                         subject
@@ -138,21 +152,32 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 	t := &taskCtx{ID: id}
 	var yaml string
 	var ownerScopes, reqScopes []byte
+	var scopeCap, refs []byte
 	var roleSpec map[string]any
 	err := g.pool.QueryRow(ctx, `
 		SELECT t.status, t.bot_id, t.bot_version, b.name, b.team, b.status, b.trust_level, b.role, c.yaml,
-		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec
+		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec, coalesce(t.mission_id::text,''), t.input, t.title, coalesce(t.signal_id::text,''), t.depth, t.trust_cap, t.scope_cap, t.context, t.intent_input
 		FROM tasks t JOIN bots b ON b.id=t.bot_id
 		JOIN bot_versions v ON v.bot_id=t.bot_id AND v.version=t.bot_version
 		JOIN charters c ON c.id=v.charter_id
 		JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=t.requested_by
 		JOIN roles r ON r.name=b.role
 		WHERE t.id=$1`, id).Scan(&t.Status, &t.BotID, &t.BotVersion, &t.BotName, &t.Team, &t.BotStatus, &t.Trust, &t.Role, &yaml,
-		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec)
+		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "task_not_found", "任务 %s 不存在", id)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if len(scopeCap) > 0 && string(scopeCap) != "null" {
+		var sc charter.Scope
+		if err := json.Unmarshal(scopeCap, &sc); err != nil {
+			return nil, fmt.Errorf("scope_cap for task %s: %w", id, err)
+		}
+		t.ScopeCap = &sc
+	}
+	if err := json.Unmarshal(refs, &t.Context); err != nil {
 		return nil, err
 	}
 	if t.Charter, err = charter.Parse(yaml); err != nil {
@@ -190,17 +215,18 @@ func (g *Gateway) isProd(ctx context.Context, conn string) bool {
 
 // InvokeRequest is a Bot's intent to call a tool.
 type InvokeRequest struct {
-	TaskID     string         `json:"taskId"`
-	StepIdx    int            `json:"stepIdx"`
-	Tool       string         `json:"tool"`
-	Args       map[string]any `json:"args"`
-	ApprovalID string         `json:"approvalId,omitempty"`
+	TaskID      string         `json:"taskId"`
+	StepIdx     int            `json:"stepIdx"`
+	Tool        string         `json:"tool"`
+	Args        map[string]any `json:"args"`
+	ProposeOnly bool           `json:"proposeOnly,omitempty"`
+	ApprovalID  string         `json:"approvalId,omitempty"`
 }
 
 // InvokeResult is what the Harness sees.
 type InvokeResult struct {
 	ToolCallID string   `json:"toolCallId"`
-	Status     string   `json:"status"` // ok|error|denied|rejected|approval_required|proposed|compensated
+	Status     string   `json:"status"` // ok|error|denied|rejected|approval_required|proposed|compensated|busy
 	Decision   string   `json:"decision"`
 	Risk       string   `json:"risk"`
 	Result     any      `json:"result,omitempty"`
@@ -224,9 +250,49 @@ func (g *Gateway) lockTask(id string) func() {
 	return mu.Unlock
 }
 
+func (g *Gateway) policyInput(t *taskCtx, tool *Tool, target policy.Target, stop string) policy.Input {
+	in := policy.Input{Charter: t.Charter, BotStatus: t.BotStatus, TrustLevel: t.Trust,
+		Tool: policy.Tool{Name: tool.Name, Risk: tool.Risk, MinSandbox: tool.MinSandbox}, Target: target,
+		Owner:     policy.Subject{Name: t.Owner.Name, Scopes: t.Owner.Scopes},
+		Requester: policy.Subject{Name: t.Requester.Name, Scopes: t.Requester.Scopes},
+		EStop:     stop, Now: time.Now(), MaxSandboxOS: g.maxSandbox, TrustCap: t.TrustCap}
+	if t.ScopeCap != nil {
+		in.Caps = []policy.Subject{{Name: "委派链", Scopes: *t.ScopeCap}}
+	}
+	return in
+}
+
+// decide evaluates policy and downgrades executable changes to proposals when the
+// requester did not ask for execution (B7, B9).
+func decide(in policy.Input, tool *Tool, proposeOnly bool) policy.Decision {
+	d := policy.Evaluate(in)
+	if proposeOnly && tool.Risk != policy.RiskRead && (d.Decision == policy.Allow || d.Decision == policy.RequireApproval) {
+		d.Decision, d.ApproverRoles = policy.Propose, nil
+		d.Reasons = append(d.Reasons, "发起人未要求执行，只出方案")
+	}
+	return d
+}
+
+// escalations collects dry-run reasons that force high risk (B2).
+func escalations(tool *Tool, a Args, p *Plan) []string {
+	if tool.Risk == policy.RiskRead || p == nil {
+		return nil
+	}
+	var out []string
+	if tool.Escalate != nil {
+		out = append(out, tool.Escalate(a, p)...)
+	}
+	if strings.TrimSpace(p.Rollback) == "" {
+		out = append(out, "变更没有回滚方案")
+	}
+	return out
+}
+
 // Invoke runs the full gateway pipeline for one tool call.
 func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult, error) {
 	start := time.Now()
+	unlock := g.lockTask(req.TaskID)
+	defer unlock()
 	t, err := g.loadTask(ctx, req.TaskID)
 	if err != nil {
 		return nil, err
@@ -236,8 +302,6 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	default:
 		return nil, httpx.Errf(http.StatusConflict, "task_not_running", "任务状态为 %s，不能调用工具", t.Status)
 	}
-	unlock := g.lockTask(t.ID)
-	defer unlock()
 	tool := g.tools[req.Tool]
 	res := &InvokeResult{ToolCallID: ids.UUID()}
 	if req.Args == nil {
@@ -254,7 +318,7 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	}
 	res.Risk = tool.Risk
 	if err := g.schemas[tool.Name].Validate(normalize(req.Args)); err != nil {
-		res.Decision, res.Error = policy.Deny, "参数校验失败: "+schemaMessage(err)
+		res.Decision, res.Error = policy.Deny, "参数校验失败: "+err.Error()
 		rec("rejected", "")
 		return res, nil
 	}
@@ -267,19 +331,44 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	if err != nil {
 		return nil, err
 	}
-	d := policy.Evaluate(policy.Input{Charter: t.Charter, BotStatus: t.BotStatus, TrustLevel: t.Trust,
-		Tool: policy.Tool{Name: tool.Name, Risk: tool.Risk, MinSandbox: tool.MinSandbox}, Target: target,
-		Owner: policy.Subject{Name: t.Owner.Name, Scopes: t.Owner.Scopes}, Requester: policy.Subject{Name: t.Requester.Name, Scopes: t.Requester.Scopes},
-		EStop: stop, Now: time.Now(), MaxSandboxOS: g.maxSandbox})
-	res.Decision, res.Risk, res.Reasons = d.Decision, d.Risk, d.Reasons
+	in := g.policyInput(t, tool, target, stop)
+	if tool.Risk != policy.RiskRead {
+		intent := t.Input
+		if t.IntentInput != nil {
+			intent = *t.IntentInput
+		}
+		action := tool.IntentAction
+		if action == "" {
+			action = tool.Name
+		}
+		req.ProposeOnly = req.ProposeOnly || !ChangeRequested(intent, action)
+	}
+	d := decide(in, tool, req.ProposeOnly)
+	setDecision := func() { res.Decision, res.Risk, res.Reasons = d.Decision, d.Risk, d.Reasons }
+	setDecision()
 	if d.Decision == policy.Deny {
 		res.Error = strings.Join(d.Reasons, "; ")
 		rec("denied", "")
 		return res, nil
 	}
-	env := &Env{Ctx: ctx, g: g, task: t, tool: tool}
+	// Observe the plan and its approval digest under the same resource lock as
+	// the write. A waiting caller must not use the previous holder's old state.
+	if tool.Risk != policy.RiskRead && (d.Decision == policy.Allow || (d.Decision == policy.RequireApproval && req.ApprovalID != "")) {
+		key := resourceKey(tool, args, target)
+		release, owner, ok, err := g.acquire(ctx, key, t.ID, res.ToolCallID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			res.ApprovalID = req.ApprovalID
+			res.Error = fmt.Sprintf("资源 %s 正由任务 %s 变更，稍后自动重试", key, owner)
+			rec("busy", res.ApprovalID)
+			return res, nil
+		}
+		defer release()
+	}
+	env := &Env{Ctx: ctx, g: g, task: t, tool: tool, readOnly: true}
 	var plan *Plan
-	approvedBy := ""
 	if tool.Plan != nil {
 		if plan, err = tool.Plan(env, args); err != nil {
 			res.Error = "预演失败: " + err.Error()
@@ -287,13 +376,29 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 			return res, nil
 		}
 		res.Plan = plan
+		if plan == nil {
+			res.Error = "工具没有返回预演计划"
+			rec("error", "")
+			return res, nil
+		}
+		if esc := escalations(tool, args, plan); len(esc) > 0 {
+			in.Escalations = esc
+			d = decide(in, tool, req.ProposeOnly)
+			setDecision()
+			if d.Decision == policy.Deny {
+				res.Error = strings.Join(d.Reasons, "; ")
+				rec("denied", "")
+				return res, nil
+			}
+		}
 	}
+	digest := ""
 	switch d.Decision {
 	case policy.Propose:
 		rec("proposed", "")
 		return res, nil
 	case policy.RequireApproval:
-		digest := Digest(t.ID, t.BotID, t.BotVersion, tool.Name, req.Args, plan.Precondition)
+		digest = Digest(t.ID, t.BotID, t.BotVersion, tool.Name, req.Args, plan.Precondition)
 		if req.ApprovalID == "" {
 			id, err := g.requestApproval(ctx, t, req, res, d, digest)
 			if err != nil {
@@ -303,13 +408,25 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 			rec("approval_required", id)
 			return res, nil
 		}
-		approvedBy, err = g.consumeApproval(ctx, req.ApprovalID, t.ID, digest)
-		if err != nil {
-			res.ApprovalID, res.Error = req.ApprovalID, err.Error()
+		res.ApprovalID = req.ApprovalID
+	}
+	env.readOnly = false
+	approvedBy := ""
+	if req.ApprovalID != "" {
+		if plan == nil {
+			res.Error = "只读调用不接受变更审批单"
+			rec("denied", "")
+			return res, nil
+		}
+		if digest == "" {
+			digest = Digest(t.ID, t.BotID, t.BotVersion, tool.Name, req.Args, plan.Precondition)
+			res.ApprovalID = req.ApprovalID
+		}
+		if approvedBy, err = g.consumeApproval(ctx, req.ApprovalID, t.ID, digest, d.ApproverRoles); err != nil {
+			res.Error = err.Error()
 			rec("denied", req.ApprovalID)
 			return res, nil
 		}
-		res.ApprovalID = req.ApprovalID
 	}
 	out, err := tool.Run(env, args, plan)
 	if env.Sandbox != "" {
@@ -346,26 +463,6 @@ func normalize(v map[string]any) any {
 	b, _ := json.Marshal(v)
 	out, _ := jsonschema.UnmarshalJSON(bytes.NewReader(b))
 	return out
-}
-
-func schemaMessage(err error) string {
-	var ve *jsonschema.ValidationError
-	if errors.As(err, &ve) {
-		var parts []string
-		var walk func(e *jsonschema.ValidationError)
-		walk = func(e *jsonschema.ValidationError) {
-			if len(e.Causes) == 0 {
-				loc := "/" + strings.Join(e.InstanceLocation, "/")
-				parts = append(parts, loc+": "+e.ErrorKind.LocalizedString(nil))
-			}
-			for _, c := range e.Causes {
-				walk(c)
-			}
-		}
-		walk(ve)
-		return strings.Join(parts, "; ")
-	}
-	return err.Error()
 }
 
 func (g *Gateway) record(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, approval string) {
@@ -455,7 +552,7 @@ func (g *Gateway) requestApproval(ctx context.Context, t *taskCtx, req InvokeReq
 
 // consumeApproval atomically marks an approved request as used. The digest must match the
 // freshly computed plan, so a resource changed after approval invalidates it.
-func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string) (string, error) {
+func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string, need []string) (string, error) {
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
 		return "", err
@@ -463,10 +560,11 @@ func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string
 	defer tx.Rollback(ctx)
 
 	var status, stored string
+	var required []string
 	var decisions []map[string]any
 	var exp *time.Time
-	err = tx.QueryRow(ctx, `SELECT status, digest, decisions, expires_at FROM approvals WHERE id=$1 AND task_id=$2 FOR UPDATE`, id, taskID).
-		Scan(&status, &stored, &decisions, &exp)
+	err = tx.QueryRow(ctx, `SELECT status, digest, required, decisions, expires_at FROM approvals WHERE id=$1 AND kind='tool' AND task_id=$2 FOR UPDATE`, id, taskID).
+		Scan(&status, &stored, &required, &decisions, &exp)
 	if err != nil {
 		return "", errors.New("审批单不存在")
 	}
@@ -476,23 +574,44 @@ func (g *Gateway) consumeApproval(ctx context.Context, id, taskID, digest string
 	if exp != nil && time.Now().After(*exp) {
 		return "", errors.New("审批单已过期")
 	}
-	if stored != digest {
+	stale := func(msg string) (string, error) {
 		if _, err := tx.Exec(ctx, `UPDATE approvals SET status='stale' WHERE id=$1 AND status='approved'`, id); err != nil {
 			return "", err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return "", err
 		}
-		return "", errors.New("计划已失效: 目标状态在审批后发生变化，需要重新审批")
+		return "", errors.New(msg)
+	}
+	if stored != digest {
+		return stale("计划已失效: 目标状态在审批后发生变化，需要重新审批")
+	}
+	names := map[string]string{"owner": "负责人", "security": "安全"}
+	for _, r := range need {
+		if !slices.Contains(required, r) {
+			var want []string
+			for _, x := range need {
+				want = append(want, names[x])
+			}
+			return stale("审批级别不足：本次动作需要" + strings.Join(want, "与") + "审批，请重新发起审批")
+		}
+	}
+	var who []string
+	voted := map[string]bool{}
+	for _, d := range decisions {
+		user, _ := d["user"].(string)
+		role, _ := d["role"].(string)
+		if d["decision"] != "approve" || user == "" || slices.Contains(who, user) || voted[role] || !slices.Contains(required, role) {
+			return stale("审批记录无效，需要重新审批")
+		}
+		who = append(who, user)
+		voted[role] = true
+	}
+	if len(who) == 0 || slices.ContainsFunc(required, func(r string) bool { return !voted[r] }) {
+		return stale("审批记录不完整，需要重新审批")
 	}
 	if _, err := tx.Exec(ctx, `UPDATE approvals SET status='consumed' WHERE id=$1 AND status='approved' AND digest=$2`, id, digest); err != nil {
 		return "", err
-	}
-	var who []string
-	for _, d := range decisions {
-		if d["decision"] == "approve" {
-			who = append(who, fmt.Sprint(d["user"]))
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
@@ -512,7 +631,11 @@ func (g *Gateway) lease(ctx context.Context, t *taskCtx, conn string, write bool
 	if write {
 		methods = []string{"GET", "POST", "PATCH", "DELETE"}
 	}
-	scope := map[string]any{"methods": methods, "namespaces": t.Charter.Spec.Scope.Namespaces, "repos": t.Charter.Spec.Scope.Repos}
+	effective := charter.Intersect(charter.Intersect(t.Charter.Spec.Scope, t.Owner.Scopes), t.Requester.Scopes)
+	if t.ScopeCap != nil {
+		effective = charter.Intersect(effective, *t.ScopeCap)
+	}
+	scope := map[string]any{"methods": methods, "namespaces": effective.Namespaces, "repos": effective.Repos}
 	var out struct {
 		LeaseID   string    `json:"leaseId"`
 		ExpiresAt time.Time `json:"expiresAt"`
@@ -619,6 +742,11 @@ func (c *countReader) Read(p []byte) (int, error) {
 
 // Finish destroys the task sandbox and revokes credentials.
 func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
+	unlock := g.lockTask(taskID)
+	defer unlock()
+	if _, err := g.pool.Exec(ctx, `DELETE FROM resource_locks WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	g.mu.Lock()
 	delete(g.boxes, taskID)
 	for k := range g.leases {

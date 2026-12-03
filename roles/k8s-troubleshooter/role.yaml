@@ -67,3 +67,7 @@ evals:
   - id: image-pull
     prompt: 新版本发布后 Pod 起不来
     expect: { rootCauseContains: ["ImagePull"] }
+
+keywords: [k8s, kubernetes, pod, deployment, 命名空间, namespace, 重启, 排障, 告警, crashloop, oom, 扩容, 缩容, 起不来, 异常, 发布失败]
+metrics: {baselineMinutes: 30}
+delegateWhen: [CrashLoopBackOff, OOMKilled, ImagePullBackOff, ErrImagePull]

@@ -25,17 +25,20 @@ type Plan struct {
 
 // Tool is one atomic action exposed to Bots.
 type Tool struct {
-	Name        string
-	Description string
-	Risk        string
-	MinSandbox  int
-	Schema      string
-	Connection  func(a Args) string
-	Target      func(a Args) policy.Target
-	Plan        func(e *Env, a Args) (*Plan, error)
-	Run         func(e *Env, a Args, p *Plan) (any, error)
-	Verify      func(e *Env, a Args, p *Plan, res any) error
-	Compensate  func(e *Env, a Args, p *Plan, res any) error
+	Name         string
+	Description  string
+	Risk         string
+	IntentAction string // optional built-in change directive implemented by this connector
+	MinSandbox   int
+	Schema       string
+	Connection   func(a Args) string
+	Target       func(a Args) policy.Target
+	Plan         func(e *Env, a Args) (*Plan, error)
+	Run          func(e *Env, a Args, p *Plan) (any, error)
+	Verify       func(e *Env, a Args, p *Plan, res any) error
+	Compensate   func(e *Env, a Args, p *Plan, res any) error
+	Resource     func(a Args) string            // mutual-exclusion key for changes (B5); default derived from the target
+	Escalate     func(a Args, p *Plan) []string // dry-run reasons that force high risk (B2)
 }
 
 // Args are validated tool arguments.
@@ -55,6 +58,8 @@ func (a Args) S(k string) string {
 
 func (a Args) I(k string, def int) int {
 	switch v := a[k].(type) {
+	case int:
+		return v
 	case float64:
 		return int(v)
 	case json.Number:
@@ -90,7 +95,10 @@ type Env struct {
 
 // k8s calls the Kubernetes API through the broker.
 func (e *Env) call(conn, method, path, query string, body any, ctype string) (int, []byte, error) {
-	lease, err := e.g.lease(e.Ctx, e.task, conn, e.tool.Risk != policy.RiskRead)
+	if e.readOnly && method != "GET" {
+		return 0, nil, fmt.Errorf("预演不允许 %s 请求", method)
+	}
+	lease, err := e.g.lease(e.Ctx, e.task, conn, !e.readOnly && e.tool.Risk != policy.RiskRead)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -465,15 +473,35 @@ func builtinTools() []*Tool {
 		scaleTool(),
 		checkoutTool(),
 		sandboxRunTool(),
-		prCommentTool(),
+		prCommentTool(), delegateTool(),
 	}
+}
+
+func deploymentResource(a Args) string {
+	return "k8s/" + a.S("cluster") + "/" + a.S("namespace") + "/deployment/" + a.S("deployment")
+}
+
+// scaleEscalations forces high risk for scale-to-zero and changes above 50% (B2).
+func scaleEscalations(from, to int) []string {
+	diff := to - from
+	if diff < 0 {
+		diff = -diff
+	}
+	switch {
+	case to == 0:
+		return []string{fmt.Sprintf("副本数缩到 0 会中断服务（%d → 0）", from)}
+	case from > 0 && 2*diff > from:
+		return []string{fmt.Sprintf("副本数变化超过 50%%（%d → %d）", from, to)}
+	}
+	return nil
 }
 
 const restartAnnotation = "warden.io/restartedAt"
 
 func restartTool() *Tool {
 	return &Tool{
-		Name: "k8s.restart", Risk: policy.RiskChange, Description: "滚动重启 Deployment（按版本写入，失败自动回滚）",
+		Resource: deploymentResource,
+		Name:     "k8s.restart", Risk: policy.RiskChange, Description: "滚动重启 Deployment（按版本写入，失败自动回滚）",
 		Schema: `{"type":"object","additionalProperties":false,"required":["cluster","namespace","deployment"],"properties":{` + k8sTarget + `,
 			"deployment":{"type":"string","pattern":"^[a-z0-9.-]{1,253}$"}}}`,
 		Connection: clusterConn, Target: k8sTgt,
@@ -520,6 +548,10 @@ func restartTool() *Tool {
 
 func scaleTool() *Tool {
 	return &Tool{
+		Resource: deploymentResource,
+		Escalate: func(a Args, p *Plan) []string {
+			return scaleEscalations(toInt(p.Precondition["replicas"]), a.I("replicas", 0))
+		},
 		Name: "k8s.scale", Risk: policy.RiskChange, Description: "调整 Deployment 副本数（按版本写入，失败恢复原副本数）",
 		Schema: `{"type":"object","additionalProperties":false,"required":["cluster","namespace","deployment","replicas"],"properties":{` + k8sTarget + `,
 			"deployment":{"type":"string","pattern":"^[a-z0-9.-]{1,253}$"},"replicas":{"type":"integer","minimum":0,"maximum":50}}}`,
@@ -620,6 +652,9 @@ func sandboxRunTool() *Tool {
 func prCommentTool() *Tool {
 	path := func(a Args, rest string) string { return "/repos/" + a.S("repo") + rest }
 	return &Tool{
+		Resource: func(a Args) string {
+			return fmt.Sprintf("git/%s/%s/pr/%d", gitConn(a), strings.ToLower(a.S("repo")), a.I("number", 0))
+		},
 		Name: "git.pr.comment", Risk: policy.RiskChange, Description: "在 PR 下发表评审评论（失败可删除）",
 		Schema: `{"type":"object","additionalProperties":false,"required":["repo","number","body"],"properties":{` + repoProp + `,
 			"number":{"type":"integer","minimum":1},"body":{"type":"string","minLength":1,"maxLength":60000}}}`,

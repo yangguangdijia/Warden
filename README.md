@@ -1,8 +1,8 @@
-# Warden · AI 数字员工平台（M0）
+# Warden · AI 数字员工平台（P1）
 
 私有化部署的 AI 数字员工平台：像申请账号一样申请 Bot，平台按角色模板生成 Charter、收窄权限、分配沙箱；Bot 接任务后在隔离环境里工作，所有动作经工具网关做策略判定、审批、预演、按版本写入、失败补偿和哈希链审计；自主等级随评测和线上表现逐级提升。
 
-设计方案见《Warden 方案设计 v1》，实现架构见 [docs/architecture.md](docs/architecture.md)，安全边界见 [docs/security.md](docs/security.md)。
+产品设计与分期见 [Warden 方案设计 v2](docs/design/warden-design-v2.md)，实现架构见 [docs/architecture.md](docs/architecture.md)，安全边界见 [docs/security.md](docs/security.md)。
 
 ## 组件
 
@@ -52,7 +52,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden c
 
 ## MCP
 
-`POST /mcp`（Bearer API 令牌：`warden token -username alice`）提供 `list_bots`、`delegate_task`、`get_task`、`list_approvals`。LobeHub 等聊天客户端可以通过它派活和查看结果；审批只能在 Warden 管理端完成。
+`POST /mcp`（Bearer API 令牌：`warden token -username alice`）提供 `list_bots`、`delegate_task`、`get_task`、`list_approvals`，以及 `dispatch_mission` 和 `get_mission`。LobeHub 等聊天客户端可以通过它派活和查看结果；审批只能在 Warden 管理端完成。
 
 ## 开发
 
@@ -61,6 +61,19 @@ go build ./... && go test ./...
 WARDEN_TEST_DATABASE_URL=postgres://... go test ./internal/audit   # 需要可丢弃的数据库
 ```
 
-## M0 暂不包含
+## 任务网络与值守
 
-NATS、MinIO（以 PostgreSQL 和本地卷代替）、OIDC/LDAP（本地账号，接口预留）、出网代理白名单、S2/S3 沙箱、eBPF 审计、终端接管、Watcher、Gym、Critic、技能固化、多 Bot 协作。
+在「任务网络」输入需求，自动匹配可见 Bot 或手动选择。并行任务可独立运行；接力任务等待上游成功。任务详情保留上游资料和委派来源。
+
+在「值守规则」创建规则后，立即保存一次性令牌。接收地址使用独立的值守令牌，不使用用户会话。建议从“只入晨报”或 L1“只出方案”开始验证。
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/missions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"input":"排查 order 命名空间的 Pod","auto":true}'
+curl -fsS "http://127.0.0.1:8080/hooks/$WATCH_ID" -H "X-Warden-Token: $WATCH_TOKEN" -H "Content-Type: application/json" -d '{"id":"incident-1","title":"OrderApiDown","severity":"warning"}'
+```
+
+升级前备份 PostgreSQL 并演练恢复；旧版镜像回退不会撤销数据库迁移。后台服务无需向宿主机发布端口。部署边界和验收方法见 [P1 运行手册](docs/operations-p1.md)。
+
+## 后续路线图
+
+NATS、MinIO（以 PostgreSQL 和本地卷代替）、OIDC/LDAP（本地账号，接口预留）、出网代理白名单、S2/S3 沙箱、eBPF 审计、终端接管、Gym、Critic、技能固化。
