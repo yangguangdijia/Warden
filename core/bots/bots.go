@@ -463,6 +463,10 @@ func (s *Service) Rollback(ctx context.Context, u *User, botID string, version i
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var oldVersion, trust int
+		if err := tx.QueryRow(ctx, `SELECT current_version,trust_level FROM bots WHERE id=$1 FOR UPDATE`, b.ID).Scan(&oldVersion, &trust); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE bot_versions SET status='active' WHERE bot_id=$1 AND version=$2 AND status IN ('active','superseded')`, b.ID, version)
 		if err != nil {
 			return err
@@ -473,12 +477,43 @@ func (s *Service) Rollback(ctx context.Context, u *User, botID string, version i
 		if _, err := tx.Exec(ctx, `UPDATE bot_versions SET status='superseded' WHERE bot_id=$1 AND version<>$2 AND status='active'`, b.ID, version); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bots SET current_version=$2, updated_at=now() WHERE id=$1`, b.ID, version); err != nil {
+		if err := activateVersion(ctx, tx, b.ID, oldVersion, version, trust, "user:"+u.Username); err != nil {
 			return err
 		}
 		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + u.Username, Action: "bot.rollback", Target: "bot:" + b.ID,
-			Detail: map[string]any{"from": b.Version, "to": version}})
+			Detail: map[string]any{"from": oldVersion, "to": version}})
 	})
+}
+
+// activateVersion never transfers earned autonomy to a different executable version.
+// The caller locks the bot before changing version rows.
+func activateVersion(ctx context.Context, tx pgx.Tx, id string, oldVersion, version, trust int, actor string) error {
+	var yaml string
+	if err := tx.QueryRow(ctx, `SELECT c.yaml FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, id, version).Scan(&yaml); err != nil {
+		return err
+	}
+	c, err := charter.Parse(yaml)
+	if err != nil {
+		return err
+	}
+	limit, err := charter.Level(c.Spec.Autonomy.MaxLevel)
+	if err != nil {
+		return err
+	}
+	next := min(trust, limit)
+	if oldVersion != version {
+		next = min(next, 2)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE bots SET current_version=$2,trust_level=$3,updated_at=now() WHERE id=$1`, id, version, next); err != nil {
+		return err
+	}
+	if next != trust {
+		if _, err = tx.Exec(ctx, `INSERT INTO trust_changes(bot_id,from_level,to_level,reason,actor) VALUES ($1,$2,$3,$4,$5)`, id, trust, next, "切换版本后重新评估信任", actor); err != nil {
+			return err
+		}
+		return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "bot.trust", Target: "bot:" + id, Detail: map[string]any{"from": trust, "to": next, "version": version, "reason": "版本切换"}})
+	}
+	return nil
 }
 
 // SetTrust changes the autonomy level within Charter limits; L3+ requires eval evidence.
@@ -493,26 +528,32 @@ func (s *Service) SetTrust(ctx context.Context, u *User, botID string, level int
 	if level < 0 || level > 4 {
 		return bad("level", "等级需在 L0-L4")
 	}
-	var y string
-	if err := s.Pool.QueryRow(ctx, `SELECT c.yaml FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, b.ID, b.Version).Scan(&y); err != nil {
-		return err
-	}
-	c, err := charter.Parse(y)
-	if err != nil {
-		return err
-	}
-	maxLv, _ := charter.Level(c.Spec.Autonomy.MaxLevel)
-	if level > maxLv {
-		return bad("level", "超过 Charter 允许的最高等级 %s", c.Spec.Autonomy.MaxLevel)
-	}
-	if level >= 3 && level > b.Trust {
-		var score float64
-		err := s.Pool.QueryRow(ctx, `SELECT score FROM eval_runs WHERE bot_id=$1 AND version=$2 ORDER BY created_at DESC LIMIT 1`, b.ID, b.Version).Scan(&score)
-		if err != nil || score < 0.8 {
-			return bad("level", "提升到 L%d 需要当前版本的评测成绩 ≥ 0.80（Gym 将在 M2 提供）", level)
-		}
-	}
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT current_version,trust_level FROM bots WHERE id=$1 FOR UPDATE`, b.ID).Scan(&b.Version, &b.Trust); err != nil {
+			return err
+		}
+		var y string
+		if err := tx.QueryRow(ctx, `SELECT c.yaml FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, b.ID, b.Version).Scan(&y); err != nil {
+			return err
+		}
+		c, err := charter.Parse(y)
+		if err != nil {
+			return err
+		}
+		maxLv, _ := charter.Level(c.Spec.Autonomy.MaxLevel)
+		if level > maxLv {
+			return bad("level", "超过 Charter 允许的最高等级 %s", c.Spec.Autonomy.MaxLevel)
+		}
+		if level >= 3 && level > b.Trust {
+			var score float64
+			err := tx.QueryRow(ctx, `SELECT score FROM eval_runs WHERE bot_id=$1 AND version=$2 ORDER BY created_at DESC LIMIT 1`, b.ID, b.Version).Scan(&score)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, pgx.ErrNoRows) || !(score >= 0.8 && score <= 1) {
+				return bad("level", "提升到 L%d 需要当前版本的评测成绩 ≥ 0.80（Gym 将在 M2 提供）", level)
+			}
+		}
 		if _, err := tx.Exec(ctx, `UPDATE bots SET trust_level=$2, updated_at=now() WHERE id=$1`, b.ID, level); err != nil {
 			return err
 		}
