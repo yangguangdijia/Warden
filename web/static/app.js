@@ -305,7 +305,7 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
     body = `<div class="panel">${table([['任务', (t) => esc(t.title)], ['状态', (t) => tag(t.status)], ['置信度', (t) => t.confidence ?? '—'], ['创建', (t) => fmt.time(t.created_at)]], d.tasks, true)}</div>`;
   } else if (tab === 'evals') {
     body = `<div class="panel"><h2>评测集</h2>${table([['评测集', (e) => esc(e.name)], ['用例数', (e) => e.cases], ['最近得分', (e) => e.last_score ?? '未运行']], d.evals)}
-      <p class="hint">M0 提供评测集定义；Gym 自动评测（影子环境回放）在 M2 提供。L3 及以上的晋级需要评测成绩 ≥ 0.80。</p></div>`;
+      <p class="hint">使用当前版本的 Charter 和固定样本回放诊断代码，不调用真实工具，不作为自动提权依据。</p>${owner || isAdmin() ? `<button id="replayEval">运行离线回放</button>` : ''}<div id="replayResult" aria-live="polite"></div></div>`;
   } else {
     body = `<div class="panel"><h2>信任等级变化</h2>${table([['时间', (t) => fmt.time(t.created_at)], ['变化', (t) => `L${t.from_level} → L${t.to_level}`], ['原因', (t) => esc(t.reason)], ['操作人', (t) => esc(t.actor)]], d.trust)}</div>
       ${isAdmin() ? `<div class="panel"><h2>调整信任等级</h2><div class="row"><select id="lv" style="width:160px">${[0, 1, 2, 3, 4].map((n) => `<option value="${n}" ${n === b.trust_level ? 'selected' : ''}>L${n}</option>`).join('')}</select><input id="reason" placeholder="原因" style="flex:1"><button class="primary" id="setTrust">保存</button></div></div>` : ''}`;
@@ -315,6 +315,12 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
   v.querySelectorAll('[data-diff]').forEach((a) => (a.onclick = () => { const x = d.versions.find((y) => y.version === Number(a.dataset.diff)); $('#diff').innerHTML = `<h2 style="margin-top:14px">v${active.version} → v${x.version}</h2>` + lineDiff(active.yaml, x.yaml); }));
   v.querySelectorAll('[data-rb]').forEach((a) => (a.onclick = act(async () => { if (!confirm(`回滚到 v${a.dataset.rb}？`)) return; await api(`/api/bots/${b.id}/rollback`, { body: { version: Number(a.dataset.rb) } }); toast('已回滚'); render(); })));
   if ($('#propose')) $('#propose').onclick = act(async () => { const r = await api(`/api/bots/${b.id}/charter`, { body: { yaml: $('#yaml').value, note: $('#note').value } }); toast(`已提交 v${r.version}，等待审批`); render(); });
+  if ($('#replayEval')) $('#replayEval').onclick = act(async () => {
+    const button = v.querySelector('#replayEval'); button.disabled = true;
+    try { const run = await api('/api/bots/' + encodeURIComponent(b.id) + '/evals/replay', {body:{version:b.current_version}});
+      if (!current(v)) return; v.querySelector('#replayResult').innerHTML = '<p>v' + esc(run.version) + ' 得分：' + esc(Math.round(run.score*100)) + '%</p>' + table([['用例', c => esc(c.id)], ['结果', c => c.passed ? '通过' : '未通过'], ['说明', c => esc(c.reason)]], run.cases);
+    } finally { button.disabled = false; }
+  });
   if ($('#setTrust')) $('#setTrust').onclick = act(async () => { await api(`/api/bots/${b.id}/trust`, { body: { level: Number($('#lv').value), reason: $('#reason').value } }); toast('已调整'); render(); });
 });
 

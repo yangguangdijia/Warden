@@ -40,6 +40,9 @@ func TestVersionBoundReviewAndTrust(t *testing.T) {
 		}
 	}
 	read(2, 2)
+	if _, err = pool.Exec(ctx, `INSERT INTO eval_runs(suite_id,bot_id,version,score,results) SELECT id,$1,2,1,'{"kind":"offline_replay"}' FROM eval_suites WHERE role='k8s-troubleshooter' AND name='default'`, bot); err != nil {
+		t.Fatal(err)
+	}
 	if err = s.SetTrust(ctx, &admin, bot, 3, "缺少证据"); err == nil {
 		t.Fatal("新版本不应继承旧版本成绩")
 	}

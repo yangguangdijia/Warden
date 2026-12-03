@@ -187,6 +187,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		return okOr(w, s.bots.Rollback(r.Context(), u, r.PathValue("id"), req.Version))
 	}))
+	api.Handle("POST /api/bots/{id}/evals/replay", h(s.replayEval))
 	api.Handle("POST /api/bots/{id}/trust", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		var req struct {
 			Level  int

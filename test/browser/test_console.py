@@ -201,6 +201,14 @@ class Console(unittest.TestCase):
         query = [q for _, path, _, q in self.calls if path == '/api/metrics'][-1]
         self.assertEqual(query, {'from': ['2025-01-01'], 'to': ['2025-01-08'], 'bot': ['order-sre']})
 
+    def test_replay_current_version(self):
+        self.answers['/api/bots/b1'] = {'bot': {'id': 'b1', 'name': 'sre', 'status': 'running', 'display_name': '排障', 'current_version': 7, 'owner_id': 'u1'}, 'versions': [], 'tasks': [], 'evals': [{'name': 'default', 'cases': 1, 'last_score': None}]}
+        self.answers[('POST', '/api/bots/b1/evals/replay')] = {'version': 7, 'score': 0, 'cases': [{'id': 'oom', 'passed': False, 'reason': '当前 Charter 不允许样本所需的工具'}]}
+        self.open('/admin/bots/b1?tab=evals')
+        self.page.get_by_role('button', name='运行离线回放').click()
+        expect(self.page.locator('#replayResult')).to_contain_text('当前 Charter 不允许样本所需的工具')
+        self.assertEqual(self.posts('/api/bots/b1/evals/replay'), [{'version': 7}])
+
     def test_intake_to_application(self):
         p = self.page
         draft = dict(trustLevel=1, sandbox='S1', evalCases=2, approvers=['admin'], warnings=[], charterYaml='spec: {}')
