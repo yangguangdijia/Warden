@@ -72,3 +72,15 @@ pre{background:#0c111d;color:#e4e7ec;padding:12px;border-radius:8px;overflow:aut
 .kanban .item{background:#fff;border-radius:8px;padding:10px;margin-bottom:8px;border:1px solid var(--line);cursor:pointer}
 .term{background:#0c111d;color:#d0d5dd;font-family:ui-monospace,Menlo,monospace;font-size:12px;padding:12px;border-radius:8px;min-height:120px;max-height:400px;overflow:auto;white-space:pre-wrap}
 .hidden{display:none!important}.query{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin:8px 0 14px}.query>input,.query>select{flex:1;min-width:150px}.checks{display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 14px}.checks label{font-weight:400;margin:0}.checks input{width:auto}.console-panel{max-width:1100px}.console-panel h2{margin-bottom:14px}.console-panel fieldset{border:1px solid var(--line);border-radius:6px;margin:12px 0;padding:10px}.console-panel legend{color:var(--muted);font-size:12px}.note{padding:14px 0;border-bottom:1px solid var(--line)}.note time{float:right;color:var(--muted);font-size:12px}.note p{margin:6px 0;color:var(--muted);white-space:pre-wrap}.token-box pre{margin:8px 0}.danger{background:var(--bad);border-color:var(--bad);color:#fff}@media(max-width:700px){.content{padding:14px}.query{align-items:stretch}.query button{width:100%}.note time{float:none;margin-left:8px}}
+.bot-tabs{flex-wrap:wrap}
+.shadow-period h2{gap:12px;flex-wrap:wrap}
+.shadow-facts{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;margin:12px 0;padding:12px 0;border-block:1px solid var(--line)}
+.shadow-facts dt{color:var(--muted);font-size:12px}.shadow-facts dd{margin:2px 0 0;font-weight:600}
+.shadow-proposal{border-top:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}
+.shadow-proposal details{margin-top:8px}.shadow-proposal summary{cursor:pointer}
+.shadow-proposal form{max-width:660px}.shadow-evidence{white-space:pre-wrap}
+.shadow-pages{border-top:1px solid var(--line);padding-top:12px}
+#shadowFeedback:empty,.shadow-proposal .err:empty{margin:0}
+.critic-result{margin:12px 0;padding:8px 12px;border-left:3px solid var(--line);overflow-wrap:anywhere}
+.critic-result h3{font-size:14px;margin:0}.critic-result ul{margin:5px 0 0;padding-left:20px}
+@media(max-width:640px){.shadow-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.shadow-facts div:first-child{grid-column:1/-1}}
