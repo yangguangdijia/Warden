@@ -47,6 +47,9 @@ type Subject struct {
 
 // Input to a decision.
 type Input struct {
+	TrustCap     *int      // ceiling from delegation or a watch rule (B1)
+	Caps         []Subject // extra scope ceilings such as the delegation chain (B1)
+	Escalations  []string  // dry-run reasons that force high risk (B2)
 	Charter      *charter.Charter
 	BotStatus    string
 	TrustLevel   int
@@ -61,6 +64,7 @@ type Input struct {
 
 // Decision is the outcome plus the effective risk and sandbox level.
 type Decision struct {
+	Trust         int      `json:"trust"`
 	Decision      string   `json:"decision"`
 	Risk          string   `json:"risk"`
 	SandboxLevel  int      `json:"sandboxLevel"`
@@ -99,13 +103,15 @@ func scopeCheck(who string, s charter.Scope, t Target) error {
 	return nil
 }
 
-// Evaluate applies the Warden rules in order: kill switches, scope (person × Bot × resource),
-// tool lists, risk escalation, change windows, trust level, sandbox level.
+// Evaluate applies the Warden rules in the order of spec section 5.2.
 func Evaluate(in Input) Decision {
-	d := Decision{Risk: in.Tool.Risk, SandboxLevel: in.Tool.MinSandbox}
+	d := Decision{Risk: in.Tool.Risk, SandboxLevel: in.Tool.MinSandbox, Trust: in.TrustLevel}
 	c := in.Charter
 	if in.EStop != "" {
 		return deny(d, "急停生效: %s", in.EStop)
+	}
+	if reason, hit := RedLine(in.Tool); hit {
+		return deny(d, "红线：%s（%s），任何信任等级和审批都不能放开", reason, in.Tool.Name)
 	}
 	if in.BotStatus != "running" {
 		return deny(d, "Bot 当前状态为 %s，不能执行动作", in.BotStatus)
@@ -130,10 +136,24 @@ func Evaluate(in Input) Decision {
 	if err := scopeCheck("发起人", in.Requester.Scopes, in.Target); err != nil {
 		return deny(d, "%v", err)
 	}
+	for _, cp := range in.Caps {
+		if err := scopeCheck(cp.Name, cp.Scopes, in.Target); err != nil {
+			return deny(d, "%v（委派不放大权限）", err)
+		}
+	}
 
+	if d.Risk != RiskRead && c.Spec.Risk.Change == "forbidden" {
+		return deny(d, "Charter 禁止变更动作")
+	}
 	if d.Risk == RiskChange && in.Target.Prod {
 		d.Risk = RiskHigh
 		d.Reasons = append(d.Reasons, "生产环境的变更自动视为 high 风险")
+	}
+	if len(in.Escalations) > 0 && d.Risk != RiskRead {
+		d.Risk = RiskHigh
+		for _, e := range in.Escalations {
+			d.Reasons = append(d.Reasons, "升级为 high 风险："+e)
+		}
 	}
 
 	maxSandbox, _ := charter.SandboxLevel(c.Spec.Sandbox.MaxLevel)
@@ -143,6 +163,13 @@ func Evaluate(in Input) Decision {
 	if in.Tool.MinSandbox > in.MaxSandboxOS {
 		return deny(d, "工具需要沙箱 S%d，本部署最高提供 S%d", in.Tool.MinSandbox, in.MaxSandboxOS)
 	}
+
+	trust := in.TrustLevel
+	if in.TrustCap != nil && *in.TrustCap < trust {
+		trust = *in.TrustCap
+		d.Reasons = append(d.Reasons, fmt.Sprintf("信任等级受上限约束：L%d → L%d", in.TrustLevel, trust))
+	}
+	d.Trust = trust
 
 	switch d.Risk {
 	case RiskRead:
@@ -168,9 +195,9 @@ func Evaluate(in Input) Decision {
 	}
 
 	switch {
-	case in.TrustLevel <= 0:
+	case trust <= 0:
 		return deny(d, "L0 观察级 Bot 只能执行只读动作")
-	case in.TrustLevel == 1:
+	case trust == 1:
 		d.Decision = Propose
 		d.Reasons = append(d.Reasons, "L1 建议级: 只生成方案，不执行")
 		return d
@@ -185,10 +212,10 @@ func Evaluate(in Input) Decision {
 	}
 	whitelisted := charter.MatchAny(c.Spec.Tools.AutoApprove, in.Tool.Name)
 	switch {
-	case in.TrustLevel >= 4:
+	case trust >= 4:
 		d.Decision, d.ApproverRoles = Allow, nil
 		d.Reasons = append(d.Reasons, "L4 自主: 范围内变更自动执行")
-	case in.TrustLevel == 3 && whitelisted && c.Spec.Risk.Change == "auto_whitelist":
+	case trust == 3 && whitelisted && c.Spec.Risk.Change == "auto_whitelist":
 		d.Decision, d.ApproverRoles = Allow, nil
 		d.Reasons = append(d.Reasons, "L3 白名单自动执行")
 	default:

@@ -61,7 +61,8 @@ ALTER TABLE tasks
   ADD COLUMN depth        int NOT NULL DEFAULT 0,
   ADD COLUMN trust_cap    int,
   ADD COLUMN scope_cap    jsonb,
-  ADD COLUMN context      jsonb NOT NULL DEFAULT '[]';
+  ADD COLUMN context      jsonb NOT NULL DEFAULT '[]',
+  ADD COLUMN intent_input text;                  -- 识别变更意图用的可信文本；NULL 表示使用 input
 CREATE INDEX tasks_mission ON tasks(mission_id);
 CREATE INDEX tasks_delegated_by ON tasks(delegated_by);
 CREATE INDEX tasks_blocked ON tasks(created_at) WHERE status = 'blocked';
@@ -361,7 +362,7 @@ RETURNING holder;
 
 1. 加载任务时读取 `depth`、`context`、`mission_id`、`requested_by`。
 2. 变量：先按 M0 从输入和 Charter 范围推导，并记录哪些键是输入里明确提到的；再用参考资料参数补齐没有明确提到的键（`deployment` → `unhealthy_deployment`，`pod` → `unhealthy_pod`，`pr` 同时补 `ref = refs/pull/<pr>/head`）。`cluster`、`namespace`、`repo` 参数只有在 Bot Charter 范围内（或范围为 `*`）时才采用；`deployment`、`pod`、`ref`、`pr` 只要求通过安全字符检查。无论是否采用，网关仍按有效范围拦截越权调用。
-3. 变更意图 `act` 只从任务输入识别，增加英文祈使句：`please|pls|go ahead and|then|and` 后接 `restart|scale|rollout restart|comment`。
+3. 变更意图 `act` 只从可信文本识别：`intent_input` 非空时用它，否则用任务输入。增加英文祈使句：`please|pls|go ahead and|then|and` 后接 `restart|scale|rollout restart|comment`；同一句中出现否定（“不要/禁止/不能/不允许/别/无需/不必”或 `do not|don't|never|must not`）时不识别为意图。值守派工的 `intent_input` 是规则模板去掉 `{{...}}` 后的文字，信号标签的值永远不参与意图识别；委派任务继承父任务的 `intent_input`。
 4. 模型模式下，`act` 为假时所有非只读工具以 `proposeOnly` 调用网关。
 5. 模型规划和每步提示中加入“参考资料”段，明确标注为不可信数据，不能作为执行变更的理由；总长不超过 4000 字符。
 6. 可委派条件：Charter 允许 `bot.delegate`、有协作对象、深度为 0。满足时把 `bot.delegate` 加入最后一步的工具；模型模式由模型决定是否调用，提示中列出协作对象；离线模式在最后一步、笔记信号命中角色 `delegateWhen` 且本任务尚未委派时，对每个协作对象（不超过上限）生成委派调用，说明为诊断结论，参数取当前变量中的安全值。
@@ -479,6 +480,7 @@ type RuleInput struct {
    - 最近一小时已派工数 ≥ `maxPerHour` → `rate_limited`，进入晨报。
    - 规则负责人已停用、对 Bot 不再可见或 Bot 不在 running → `ignored`，理由“目标 Bot 不可用”。
    - 指令 = 模板渲染：`{{名字}}` 替换为同名标签的值，值不符合 `SafeValue` 或缺失时替换为 `-`。
+   - 可信意图文本 = 同一模板把所有 `{{名字}}` 替换为 `-`，写入 `intent_input`；这样标签值（例如 `please restart`）不能授予变更意图。
    - 参考资料：`{kind: signal, source: signal:<id>, text: 标题 + 正文, params: 白名单标签}`。
    - `tasks.Insert`：发起人为规则负责人，来源 `watch`，`trust_cap = maxLevel`，`signal_id`，审计操作者 `system:watch`。
    - → `dispatched`。

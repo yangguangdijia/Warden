@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,17 +60,30 @@ type Output struct {
 	Format   string `yaml:"format" json:"format"`
 }
 
+// Collaboration lists the Bots this Bot may hand follow-up work to (B6).
+type Collaboration struct {
+	DelegateTo []string `yaml:"delegateTo,omitempty" json:"delegateTo,omitempty"`
+	MaxTasks   int      `yaml:"maxTasks,omitempty" json:"maxTasks,omitempty"`
+}
+
+// Delegation limits (B6).
+const (
+	DefaultDelegations = 3
+	MaxDelegations     = 5
+)
+
 type Spec struct {
-	Role         string   `yaml:"role" json:"role"`
-	Scope        Scope    `yaml:"scope" json:"scope"`
-	Autonomy     Autonomy `yaml:"autonomy" json:"autonomy"`
-	Tools        Tools    `yaml:"tools" json:"tools"`
-	Risk         Risk     `yaml:"risk" json:"risk"`
-	MustAskHuman []string `yaml:"mustAskHuman,omitempty" json:"mustAskHuman,omitempty"`
-	Sandbox      Sandbox  `yaml:"sandbox" json:"sandbox"`
-	Budget       Budget   `yaml:"budget" json:"budget"`
-	Output       Output   `yaml:"output" json:"output"`
-	Expires      string   `yaml:"expires,omitempty" json:"expires,omitempty"`
+	Collaboration *Collaboration `yaml:"collaboration,omitempty" json:"collaboration,omitempty"`
+	Role          string         `yaml:"role" json:"role"`
+	Scope         Scope          `yaml:"scope" json:"scope"`
+	Autonomy      Autonomy       `yaml:"autonomy" json:"autonomy"`
+	Tools         Tools          `yaml:"tools" json:"tools"`
+	Risk          Risk           `yaml:"risk" json:"risk"`
+	MustAskHuman  []string       `yaml:"mustAskHuman,omitempty" json:"mustAskHuman,omitempty"`
+	Sandbox       Sandbox        `yaml:"sandbox" json:"sandbox"`
+	Budget        Budget         `yaml:"budget" json:"budget"`
+	Output        Output         `yaml:"output" json:"output"`
+	Expires       string         `yaml:"expires,omitempty" json:"expires,omitempty"`
 }
 
 // Charter is the Bot's job description plus red lines.
@@ -193,6 +207,22 @@ func (c *Charter) Validate() error {
 	if c.Spec.Expires != "" {
 		if _, err := time.Parse("2006-01-02", c.Spec.Expires); err != nil {
 			add("spec.expires 必须是 YYYY-MM-DD")
+		}
+	}
+	if col := c.Spec.Collaboration; col != nil {
+		if col.MaxTasks < 0 || col.MaxTasks > MaxDelegations {
+			add("spec.collaboration.maxTasks 需在 0–%d 之间", MaxDelegations)
+		}
+		if len(col.DelegateTo) > MaxDelegations {
+			add("spec.collaboration.delegateTo 最多 %d 个", MaxDelegations)
+		}
+		for _, b := range col.DelegateTo {
+			if !namePattern.MatchString(b) {
+				add("spec.collaboration.delegateTo: %q 不是有效的 Bot 名称", b)
+			}
+			if b == c.Metadata.Name {
+				add("spec.collaboration.delegateTo 不能包含自己")
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -323,4 +353,44 @@ func InWindow(ws []Window, t time.Time) bool {
 		}
 	}
 	return false
+}
+
+// DelegateLimit is how many tasks one task of this Bot may delegate (0 = none).
+func (c *Charter) DelegateLimit() int {
+	col := c.Spec.Collaboration
+	if col == nil || len(col.DelegateTo) == 0 {
+		return 0
+	}
+	if col.MaxTasks > 0 {
+		return col.MaxTasks
+	}
+	return DefaultDelegations
+}
+
+// CanDelegateTo reports whether bot is a registered collaborator.
+func (c *Charter) CanDelegateTo(bot string) bool {
+	return c.Spec.Collaboration != nil && slices.Contains(c.Spec.Collaboration.DelegateTo, bot)
+}
+
+// Intersect returns the scope allowed by both a and b; "*" admits anything.
+// An empty result list admits nothing, matching the policy engine's scope checks.
+func Intersect(a, b Scope) Scope {
+	return Scope{Clusters: intersect(a.Clusters, b.Clusters), Namespaces: intersect(a.Namespaces, b.Namespaces),
+		Repos: intersect(a.Repos, b.Repos), Metrics: intersect(a.Metrics, b.Metrics)}
+}
+
+func intersect(a, b []string) []string {
+	switch {
+	case slices.Contains(a, "*"):
+		return slices.Clone(b)
+	case slices.Contains(b, "*"):
+		return slices.Clone(a)
+	}
+	out := []string{}
+	for _, x := range a {
+		if slices.Contains(b, x) && !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
 }

@@ -151,3 +151,16 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	}
 	return nil
 }
+
+// ReadBody enforces the byte limit before decoding a webhook or other untrusted payload.
+func ReadBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
+	var oversized *http.MaxBytesError
+	if errors.As(err, &oversized) {
+		return nil, Errf(http.StatusRequestEntityTooLarge, "too_large", "请求体超过大小限制")
+	}
+	if err != nil {
+		return nil, Errf(http.StatusBadRequest, "bad_request", "无法读取请求体")
+	}
+	return body, nil
+}

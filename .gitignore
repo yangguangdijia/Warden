@@ -4,3 +4,5 @@
 .warden-data/
 .ops-data/
 node_modules/
+test/browser/.runtime/
+**/__pycache__/

@@ -40,6 +40,11 @@ type EvalCase struct {
 }
 
 type Role struct {
+	Keywords     []string `yaml:"keywords" json:"keywords"`
+	DelegateWhen []string `yaml:"delegateWhen" json:"delegateWhen"`
+	Metrics      struct {
+		BaselineMinutes int `yaml:"baselineMinutes" json:"baselineMinutes"`
+	} `yaml:"metrics" json:"metrics"`
 	Name         string `yaml:"name" json:"name"`
 	Title        string `yaml:"title" json:"title"`
 	Version      string `yaml:"version" json:"version"`
@@ -151,4 +156,12 @@ func List(ctx context.Context, q db.Querier) ([]Role, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// BaselineMinutes is the human effort one completed task of this role replaces (default 30).
+func (r *Role) BaselineMinutes() int {
+	if r.Metrics.BaselineMinutes > 0 {
+		return r.Metrics.BaselineMinutes
+	}
+	return 30
 }

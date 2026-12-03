@@ -54,3 +54,7 @@ evals:
   - id: sql-injection
     prompt: 评审 demo/shop 的 feature/search 分支
     expect: { findingsContains: ["SQL"] }
+
+keywords: [评审, review, 代码, pr, 合并请求, 分支, branch, diff, 仓库, 静态检查]
+metrics: {baselineMinutes: 45}
+delegateWhen: []

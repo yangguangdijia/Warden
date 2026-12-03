@@ -1,6 +1,7 @@
 package charter
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +74,63 @@ func TestWindow(t *testing.T) {
 	}
 	if _, err := ParseWindow("someday"); err == nil {
 		t.Fatal("expected parse error")
+	}
+}
+
+func TestCollaboration(t *testing.T) {
+	fresh := func() *Charter {
+		c, err := Parse(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := fresh()
+	if c.DelegateLimit() != 0 || c.CanDelegateTo("x-bot") {
+		t.Fatal("no collaboration configured: limit must be 0")
+	}
+	if strings.Contains(c.YAML(), "collaboration") {
+		t.Fatal("nil collaboration must not be serialised (keeps M0 digests stable)")
+	}
+	c.Spec.Collaboration = &Collaboration{DelegateTo: []string{"code-review-bot"}}
+	if err := c.Validate(); err != nil || c.DelegateLimit() != DefaultDelegations || !c.CanDelegateTo("code-review-bot") || c.CanDelegateTo("other") {
+		t.Fatalf("collaboration: err=%v limit=%d", err, c.DelegateLimit())
+	}
+	c.Spec.Collaboration.MaxTasks = 5
+	if c.DelegateLimit() != 5 {
+		t.Fatal("explicit maxTasks must win")
+	}
+	for name, col := range map[string]*Collaboration{
+		"bad name":      {DelegateTo: []string{"Bad_Name"}},
+		"self":          {DelegateTo: []string{fresh().Metadata.Name}},
+		"too many":      {DelegateTo: []string{"a-1", "a-2", "a-3", "a-4", "a-5", "a-6"}},
+		"max too large": {DelegateTo: []string{"a-1"}, MaxTasks: 6},
+		"negative max":  {DelegateTo: []string{"a-1"}, MaxTasks: -1},
+	} {
+		x := fresh()
+		x.Spec.Collaboration = col
+		if x.Validate() == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+	y, err := Parse(base + "  collaboration: {delegateTo: [code-review-bot], maxTasks: 2}\n")
+	if err != nil || y.DelegateLimit() != 2 {
+		t.Fatalf("parse collaboration: %v", err)
+	}
+}
+
+func TestIntersect(t *testing.T) {
+	all := Scope{Clusters: []string{"*"}, Namespaces: []string{"*"}, Repos: []string{"*"}}
+	a := Scope{Clusters: []string{"lab", "prod"}, Namespaces: []string{"order", "payment"}}
+	b := Scope{Clusters: []string{"lab"}, Namespaces: []string{"order", "kube-system"}, Repos: []string{"org/repo"}}
+	got := Intersect(a, b)
+	if !slices.Equal(got.Clusters, []string{"lab"}) || !slices.Equal(got.Namespaces, []string{"order"}) || len(got.Repos) != 0 {
+		t.Fatalf("intersect: %+v", got)
+	}
+	if g := Intersect(all, b); !slices.Equal(g.Repos, []string{"org/repo"}) || !slices.Equal(g.Namespaces, b.Namespaces) {
+		t.Fatalf("wildcard left: %+v", g)
+	}
+	if g := Intersect(a, all); !slices.Equal(g.Clusters, a.Clusters) || len(g.Repos) != 0 {
+		t.Fatalf("wildcard right: %+v", g)
 	}
 }
