@@ -1,6 +1,8 @@
-# Warden · AI 数字员工平台（P1）
+# Warden · AI 数字员工平台
 
-私有化部署的 AI 数字员工平台：像申请账号一样申请 Bot，平台按角色模板生成 Charter、收窄权限、分配沙箱；Bot 接任务后在隔离环境里工作，所有动作经工具网关做策略判定、审批、预演、按版本写入、失败补偿和哈希链审计；自主等级随评测和线上表现逐级提升。
+Warden 管理 Bot 的身份、任务和权限。每个 Bot 有负责人、角色、版本化的 Charter 和信任等级。共享 worker 领取任务；工具调用经过网关，只有需要隔离执行的步骤才使用沙箱。参见[本版发布说明](docs/releases/v0.2.0-preview.md)。
+
+**Bot 属于平台，不是被管理集群里的 Pod。** 创建或启动 Bot 不会在目标 Kubernetes 中创建 Deployment、ServiceAccount 或常驻进程。Warden 可以用 Compose 部署在云机，家里的 K8s 是独立的目标。没有连通目标时仍可测试平台和内置 `lab`；真实巡检需要凭据代理能通过私网访问目标 API，并持有对应命名空间的只读权限。不要把家庭集群的 API 暴露到公网。
 
 产品设计与分期见 [Warden 方案设计 v2](docs/design/warden-design-v2.md)，实现架构见 [docs/architecture.md](docs/architecture.md)，安全边界见 [docs/security.md](docs/security.md)。
 
@@ -37,12 +39,12 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden c
 
 打开 http://127.0.0.1:8080 。
 
-## 验收流程（M0）
+## 首次验收（模拟集群）
 
 1. alice「申请 Bot」→ 选择 K8s 排障，集群 `lab`、命名空间 `order`，等级 L2 → 预览草案（超出权限的范围会被自动移除）→ 提交。
 2. admin、sec 在「审批中心」通过 → Bot 以 L2 上线（首次上线最高 L2）。
 3. alice 在「对话」里发：`order 命名空间的 order-api 一直在重启，请重启 order-api`。
-4. Bot 规划 5 步，只读排查后定位根因（依赖数据库曾不可用），重启动作进入「待审批」；alice 作为负责人批准后，网关按 resourceVersion 执行并验证滚动完成。
+4. 查看只读排查结果和重启提案。新 Bot 首次上线有 7 天影子期：即使提供有效审批也不会执行重启。到期后仍需独立观察、评分和人工放行；放行不会提升信任等级。详见[影子期与审批前检查](docs/shadow-critic.md)。
 5. 在「任务详情」查看步骤、工具调用、预演、审批、审计；在「审计」页校验哈希链。
 6. 代码评审 Bot：仓库代码只在 S1 沙箱中检出和检查，可在任务详情回放沙箱录像。
 
@@ -76,4 +78,6 @@ curl -fsS "http://127.0.0.1:8080/hooks/$WATCH_ID" -H "X-Warden-Token: $WATCH_TOK
 
 ## 后续路线图
 
-NATS、MinIO（以 PostgreSQL 和本地卷代替）、OIDC/LDAP（本地账号，接口预留）、出网代理白名单、S2/S3 沙箱、eBPF 审计、终端接管、Gym、Critic、技能固化。
+已有[周期巡检与离线 Gym 回放](docs/operations-p1.md)、确定性的审批前检查，以及[只读技能提议、评测、审批和回滚](docs/skills.md)。离线回放不作为提权证据；技能只支持对 Pod、事件和 Deployment 的读取，不是任意脚本。
+
+仍待完成的范围包括完整 Gym 运行体系、更多技能类型、多租户与企业身份接入、S2/S3 沙箱、出口代理、NATS/MinIO 和高可用验收。
