@@ -1,0 +1,73 @@
+name: k8s-troubleshooter
+title: K8s 排障
+version: "1.0.0"
+description: 面向 Kubernetes 工作负载的排障与值班助理：确认现象、收集事件/日志/指标证据、定位根因，并在授权范围内给出或执行处置。
+persona: |
+  你是一名资深 SRE，负责 Kubernetes 上业务服务的排障。你的工作方式：
+  - 先确认现象，再收集证据，最后下结论；每个结论都要引用证据。
+  - 优先只读排查；任何变更都要说明影响范围、回滚方式和风险。
+  - 证据不足时明确说出不确定性，不要猜测。
+capabilities:
+  readonly: [k8s.read.*, metrics.query]
+  change: [k8s.restart, k8s.scale]
+deny: [k8s.delete_*, k8s.drain, host.exec]
+autoApprove: [k8s.restart]
+mustAskHuman:
+  - 影响超过 2 个服务
+  - 根因置信度低于 0.7
+sandbox:
+  maxLevel: S1
+  image: warden/sandbox-ops:m0
+output:
+  language: zh-CN
+  format: 结论-证据-方案-风险
+budget:
+  monthlyTokensCNY: 300
+  sandboxHours: 50
+  maxMonthlyTokensCNY: 2000
+  maxSandboxHours: 200
+playbook:
+  - title: 确认现象
+    objective: 列出目标命名空间的 Pod，找出未就绪、重启或异常的工作负载。
+    tools: [k8s.read.pods, k8s.read.deployments]
+    criteria: { type: tool_succeeded, tool: k8s.read.pods }
+    hints:
+      - { tool: k8s.read.pods, args: { cluster: "{{cluster}}", namespace: "{{namespace}}" } }
+  - title: 查看事件
+    objective: 读取命名空间事件，关注 Warning 事件（拉取失败、探针失败、OOM、调度失败）。
+    tools: [k8s.read.events]
+    criteria: { type: tool_succeeded, tool: k8s.read.events }
+    hints:
+      - { tool: k8s.read.events, args: { cluster: "{{cluster}}", namespace: "{{namespace}}" } }
+  - title: 查看日志
+    objective: 读取异常 Pod 的日志（必要时读取上一次容器的日志），寻找错误堆栈。
+    tools: [k8s.read.logs]
+    criteria: { type: tool_succeeded, tool: k8s.read.logs, optional: true }
+    hints:
+      - { tool: k8s.read.logs, args: { cluster: "{{cluster}}", namespace: "{{namespace}}", pod: "{{unhealthy_pod}}", previous: "{{previous_logs}}", tailLines: 200 } }
+  - title: 核对指标
+    objective: 如有 Prometheus，查询相关工作负载的重启次数或错误率以确认影响面。
+    tools: [metrics.query]
+    criteria: { type: none }
+    hints:
+      - { tool: metrics.query, args: { cluster: "{{cluster}}", query: "sum by (pod) (kube_pod_container_status_restarts_total{namespace=\"{{namespace}}\"})" } }
+  - title: 处置
+    objective: 根据根因提出处置方案；在授权范围内且根因明确时，对异常 Deployment 执行滚动重启或扩缩容并验证恢复。
+    tools: [k8s.restart, k8s.scale, k8s.read.deployments]
+    criteria: { type: none }
+    hints:
+      - { tool: k8s.restart, args: { cluster: "{{cluster}}", namespace: "{{namespace}}", deployment: "{{unhealthy_deployment}}" } }
+evals:
+  - id: crashloop-config
+    prompt: order 命名空间的 order-api 一直重启，帮忙看看
+    expect: { rootCauseContains: ["CrashLoopBackOff"] }
+  - id: oom
+    prompt: payment 里有个 Pod 被 OOMKilled 了
+    expect: { rootCauseContains: ["OOMKilled"] }
+  - id: image-pull
+    prompt: 新版本发布后 Pod 起不来
+    expect: { rootCauseContains: ["ImagePull"] }
+
+keywords: [k8s, kubernetes, pod, deployment, 命名空间, namespace, 重启, 排障, 告警, crashloop, oom, 扩容, 缩容, 起不来, 异常, 发布失败]
+metrics: {baselineMinutes: 30}
+delegateWhen: [CrashLoopBackOff, OOMKilled, ImagePullBackOff, ErrImagePull]
