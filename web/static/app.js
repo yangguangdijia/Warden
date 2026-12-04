@@ -157,8 +157,17 @@ async function render(moveFocus = false) {
         ${r.description ? `<div class="page-description">${r.description}</div>` : ''}</div><div id="actions" class="row page-actions"></div></header>
       <div id="view" class="${r.full ? 'full-view' : 'content'}"></div>
     </main></div>`;
-  $('.side-nav').scrollTop = navScroll;
-  $('.side-nav a.active')?.scrollIntoView({ block: 'nearest' });
+  const nav = $('.side-nav');
+  nav.scrollTop = navScroll;
+  const activeLink = nav.querySelector('a.active');
+  if (activeLink && nav.clientHeight) {
+    const linkBounds = activeLink.getBoundingClientRect();
+    const navTop = nav.getBoundingClientRect().top;
+    const above = linkBounds.top - navTop;
+    const below = linkBounds.bottom - navTop - nav.clientHeight;
+    if (above < 0) nav.scrollTop += above;
+    else if (below > 0) nav.scrollTop += below;
+  }
   $('.skip-link').onclick = (event) => { event.preventDefault(); $('#title').focus(); };
   bindMenu();
   bindQuickJump($('.layout'), {api, esc, botHref,

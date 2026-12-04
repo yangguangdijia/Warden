@@ -264,6 +264,19 @@ class Console(unittest.TestCase):
                 if screenshots:
                     page.screenshot(path=Path(screenshots) / f'taste-workbench-{width}.png', full_page=True)
 
+    def test_skip_link_keeps_first_tab_on_a_scrolled_sidebar(self):
+        page = self.page
+        page.set_viewport_size({'width': 1024, 'height': 420})
+        self.answers['/api/sandboxes'] = {'sandboxes': [], 'live': {}}
+        self.open('/admin/sandboxes')
+        nav = page.get_by_role('navigation', name='主导航')
+        expect(nav.get_by_role('link', name='沙箱', exact=True)).to_be_in_viewport(ratio=0.99)
+        self.assertGreater(nav.evaluate('(navigation) => navigation.scrollTop'), 0)
+        page.keyboard.press('Tab')
+        expect(page.get_by_role('link', name='跳到主内容')).to_be_focused()
+        page.keyboard.press('Enter')
+        expect(page.get_by_role('heading', name='沙箱', exact=True)).to_be_focused()
+
     def test_admin_overview_attention_and_recent_tasks(self):
         page = self.page
         task = dict(id='t1', title='核对订单服务', status='completed', bot='order-sre')

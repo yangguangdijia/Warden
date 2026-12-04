@@ -4,7 +4,7 @@
 
 把排障、巡检和代码复核交给有明确权限的 Bot。值班人员能看到结论和证据；涉及变更时，审批人能先核对目标、影响和回滚措施，再决定是否放行。
 
-[本地试用](#本地试用) · [云机部署](#云机部署) · [架构与边界](#架构与边界) · [v0.2.3-preview 发布说明](docs/releases/v0.2.3-preview.md)
+[本地试用](#本地试用) · [云机部署](#云机部署) · [架构与边界](#架构与边界) · [v0.2.3-preview.1 发布说明](docs/releases/v0.2.3-preview.1.md)
 
 ![Warden 工作台演示：近期待审批任务和可筛选的 Bot 列表](docs/images/workbench.png)
 
@@ -30,7 +30,7 @@ Warden 适合有重复巡检、排障交接或变更审批的团队。可以先�
 ### 1. 启动控制台
 
 ```bash
-git clone --branch v0.2.3-preview https://github.com/yangguangdijia/Warden.git
+git clone --branch v0.2.3-preview.1 https://github.com/yangguangdijia/Warden.git
 cd Warden
 (umask 077; cp -n deploy/.env.example deploy/.env)
 ```
