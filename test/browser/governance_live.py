@@ -13,11 +13,19 @@ def verify(browser):
     bot_id = os.environ['WARDEN_CONSOLE_BOT']
     shadow_api = f'{base}/api/bots/{bot_id}/shadow'
     errors = []
+    screenshots = os.getenv('WARDEN_CONSOLE_SCREENSHOTS')
+
+    def capture(page, name):
+        if screenshots:
+            page.screenshot(path=Path(screenshots) / (name + '.png'), full_page=True)
 
     def login(user, viewport=None):
         page = browser.new_context(viewport=viewport).new_page()
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.goto(base)
+        if user == 'qa-admin':
+            expect(page.get_by_role('heading', name='登录 Warden')).to_be_visible()
+            capture(page, 'warden-sign-in')
         page.locator('input[name=u]').fill(user)
         page.locator('input[name=p]').fill(os.environ['WARDEN_CONSOLE_PASSWORD'])
         page.get_by_role('button', name='登录').click()
@@ -40,6 +48,12 @@ def verify(browser):
         expect(proposal.get_by_text('匹配', exact=True)).to_be_visible()
 
     owner = login('qa-owner', viewport={'width': 390, 'height': 844})
+    menu = owner.get_by_role('button', name='菜单', exact=True)
+    menu.click()
+    expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot')).to_be_visible()
+    capture(owner, 'warden-mobile-menu')
+    owner.keyboard.press('Escape')
+    expect(menu).to_be_focused()
     open_shadow(owner)
     expect(owner.get_by_text('缺少人工观察')).to_be_visible()
     expect(owner.get_by_text('记录人工处置', exact=True)).to_have_count(0)
@@ -66,14 +80,17 @@ def verify(browser):
     print('Owner can view; security can observe only independent proposals and cannot promote.')
 
     admin = login('qa-admin')
+    capture(admin, 'warden-workbench')
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
+    expect(admin.get_by_role('heading', name='需要关注')).to_be_visible()
+    capture(admin, 'warden-overview')
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot').click()
     open_shadow(admin)
     observe(admin, 'security-task')
     expect(admin.get_by_text('满足放行条件')).to_be_visible()
     expect(admin.get_by_text('100%（2 条匹配）', exact=True)).to_be_visible()
-    screenshot_dir = os.getenv('WARDEN_CONSOLE_SCREENSHOTS')
-    if screenshot_dir:
-        admin.screenshot(path=Path(screenshot_dir) / 'warden-shadow-desktop.png', full_page=True)
-        owner.screenshot(path=Path(screenshot_dir) / 'warden-shadow-mobile.png', full_page=True)
+    capture(admin, 'warden-shadow-desktop')
+    capture(owner, 'warden-shadow-mobile')
     stale = admin.context.new_page()
     stale.on('pageerror', lambda error: errors.append(str(error)))
     stale.goto(admin.url)
@@ -95,6 +112,7 @@ def verify(browser):
     rejected = admin.locator('.panel').filter(has_text='critic-blocked')
     expect(rejected).to_contain_text('缺少有效的回滚措施')
     expect(rejected.get_by_role('button', name='同意')).to_have_count(0)
+    capture(admin, 'warden-approvals')
     verified = admin.request.get(f'{base}/api/audit/verify').json()
     assert verified['ok'] and verified['count'] > 0
     assert not errors, errors
