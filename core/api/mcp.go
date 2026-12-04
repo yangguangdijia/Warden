@@ -10,8 +10,7 @@ import (
 )
 
 // MCP exposes a controlled subset over JSON-RPC 2.0 (Streamable HTTP, single response).
-// There is deliberately no approve tool and no command execution: chat clients
-// (e.g. LobeHub) can delegate and observe, but approvals happen in the Warden console.
+// Clients can delegate and observe. Approval and command execution are not exposed.
 var mcpTools = []map[string]any{
 	{"name": "dispatch_mission", "description": "派发任务网络：指定一个或多个 Bot，或不指定时自动匹配；relay=true 时按顺序接力", "inputSchema": map[string]any{
 		"type": "object", "required": []string{"input"}, "properties": map[string]any{

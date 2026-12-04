@@ -4,17 +4,21 @@ package e2e
 
 import (
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yangguangdijia/warden/core/api"
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/gateway"
+	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
 	"github.com/yangguangdijia/warden/internal/testdb"
 	"github.com/yangguangdijia/warden/web"
@@ -27,7 +31,21 @@ func TestLocalGovernanceConsole(t *testing.T) {
 	}
 	pool := testdb.Open(t)
 	ctx := t.Context()
-	server := api.New(pool, modelgw.New(pool, nil), nil, web.FS(), false)
+	finished := make(chan string, 1)
+	gatewayEndpoint := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != "POST" || !strings.HasSuffix(request.URL.Path, "/finish") {
+			http.NotFound(writer, request)
+			return
+		}
+		select {
+		case finished <- request.URL.Path:
+			writer.WriteHeader(http.StatusNoContent)
+		default:
+			writer.WriteHeader(http.StatusConflict)
+		}
+	}))
+	t.Cleanup(gatewayEndpoint.Close)
+	server := api.New(pool, modelgw.New(pool, nil), httpx.NewClient(gatewayEndpoint.URL, "", 2*time.Second), web.FS(), false)
 	endpoint := httptest.NewServer(server.Handler())
 	t.Cleanup(endpoint.Close)
 
@@ -37,7 +55,7 @@ func TestLocalGovernanceConsole(t *testing.T) {
 	for _, account := range []struct {
 		name  string
 		roles []string
-	}{{"qa-owner", []string{}}, {"qa-security", []string{"security"}}, {"qa-admin", []string{"admin"}}} {
+	}{{"qa-owner", []string{}}, {"qa-viewer", []string{}}, {"qa-security", []string{"security"}}, {"qa-admin", []string{"admin"}}} {
 		if err := api.CreateUser(ctx, server, account.name, account.name, password, "qa", account.roles,
 			map[string][]string{"clusters": scope.Clusters, "namespaces": scope.Namespaces}); err != nil {
 			t.Fatal(err)
@@ -98,6 +116,11 @@ func TestLocalGovernanceConsole(t *testing.T) {
 		if err != nil || result.Status != expected {
 			t.Fatalf("%s: wanted %s, got %+v (%v)", deployment, expected, result, err)
 		}
+		if expected == "approval_required" {
+			if _, err := pool.Exec(ctx, `UPDATE tasks SET status='waiting_approval' WHERE id=$1`, task); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	invoke(shadow, "qa-owner", "owner-task", "proposed")
 	invoke(shadow, "qa-security", "security-task", "proposed")
@@ -112,6 +135,18 @@ func TestLocalGovernanceConsole(t *testing.T) {
 		t.Fatalf("browser: %v\n%s", err, output)
 	}
 	t.Logf("%s", output)
+	select {
+	case path := <-finished:
+		var stopped string
+		if err := pool.QueryRow(ctx, `SELECT id FROM tasks WHERE title='critic-annotated' AND status='stopped'`).Scan(&stopped); err != nil {
+			t.Fatal(err)
+		}
+		if path != "/v1/tasks/"+stopped+"/finish" {
+			t.Fatalf("unexpected gateway finish path: %s", path)
+		}
+	default:
+		t.Fatal("gateway did not receive a finish request for the stopped task")
+	}
 	invoke(shadow, "qa-owner", "after-promotion", "approval_required")
 	if unexpectedRun {
 		t.Fatal("gateway executed a fixture change")
