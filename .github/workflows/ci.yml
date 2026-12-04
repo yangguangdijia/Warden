@@ -34,7 +34,7 @@ jobs:
       - run: go test -tags e2e ./test/e2e -run TestLocalOperatorFlow -count=1
       - run: go build ./...
   console:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:17
