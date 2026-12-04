@@ -9,7 +9,8 @@ from playwright.sync_api import sync_playwright, expect
 
 STATIC = Path(__file__).resolve().parents[2] / 'web' / 'static'
 BASE = 'http://127.0.0.1:8080/'
-BOTS = [dict(name=n, display_name=d, id=n, status='running', trust_level=2)
+BOTS = [dict(name=n, display_name=d, id=n, status='running', trust_level=2, current_version=1,
+             owner='alice', tasks=2, completed=1, cost_month=0)
         for n, d in [('order-sre', '订单排障'), ('order-dev', '代码复核')]]
 
 
@@ -31,6 +32,7 @@ class Console(unittest.TestCase):
             '/api/me': dict(id='u1', username='alice', displayName='值班员', roles=['admin'], team='sre'),
             '/api/estop': {'estops': []}, '/api/approvals': {'approvals': []}, '/api/bots': {'bots': BOTS},
             '/api/notifications': {'unread': 0, 'notifications': []}, '/api/missions': {'missions': []},
+            '/api/tasks': {'tasks': []},
         }
         self.page.route('**/*', self.respond)
 
@@ -64,6 +66,118 @@ class Console(unittest.TestCase):
 
     def posts(self, path):
         return [data for method, p, data, _ in self.calls if (method, p) == ('POST', path)]
+
+    def test_mobile_menu_and_keyboard_navigation(self):
+        page = self.page
+        page.set_viewport_size({'width': 390, 'height': 844})
+        self.open('/bots')
+        menu = page.get_by_role('button', name='菜单', exact=True)
+        nav = page.get_by_role('navigation', name='主导航')
+        expect(menu).to_have_attribute('aria-expanded', 'false')
+        expect(nav).to_be_hidden()
+        menu.focus()
+        page.keyboard.press('Enter')
+        expect(nav.get_by_role('link', name='我的 Bot')).to_have_attribute('aria-current', 'page')
+        nav.get_by_role('link', name='周期任务').focus()
+        page.keyboard.press('Escape')
+        expect(nav).to_be_hidden()
+        expect(menu).to_be_focused()
+        page.keyboard.press('Enter')
+        nav.get_by_role('link', name='Bot 管理').focus()
+        page.keyboard.press('Enter')
+        expect(page.get_by_role('heading', name='Bot 管理')).to_be_focused()
+        expect(nav).to_be_hidden()
+        expect(page.get_by_role('link', name='订单排障')).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
+        assert page.locator('.table-scroll').evaluate('(element) => element.scrollWidth > element.clientWidth')
+        expect(page.get_by_role('link', name='订单排障')).to_have_attribute('href', '#/admin/bots/order-sre')
+
+    def test_sign_in_form_error_and_retry(self):
+        page = self.page
+        page.set_viewport_size({'width': 320, 'height': 700})
+        page.route('**/api/me', lambda route: route.fulfill(status=401, json={}))
+        page.route('**/api/login', lambda route: route.fulfill(status=401, json={'error': {'message': '用户名或密码错误'}}))
+        self.open('/bots')
+        expect(page.get_by_role('heading', name='登录 Warden')).to_be_visible()
+        page.get_by_label('用户名', exact=True).fill('alice')
+        password = page.get_by_label('密码', exact=True)
+        password.fill('invalid-for-test')
+        toggle = page.get_by_role('button', name='显示密码')
+        toggle.click()
+        expect(password).to_have_attribute('type', 'text')
+        page.get_by_role('button', name='隐藏密码').click()
+        expect(password).to_have_attribute('type', 'password')
+        page.get_by_role('button', name='登录', exact=True).click()
+        expect(page.get_by_role('alert')).to_have_text('用户名或密码错误')
+        expect(page.get_by_role('button', name='登录', exact=True)).to_be_enabled()
+        assert page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
+
+        page.unroute('**/api/me')
+        page.unroute('**/api/login')
+        self.answers[('POST', '/api/login')] = {'ok': True}
+        page.get_by_role('button', name='登录', exact=True).click()
+        expect(page.get_by_role('heading', name='我的 Bot')).to_be_focused()
+
+    def test_console_uses_visible_bots_and_task_data(self):
+        page = self.page
+        recent = [dict(id='t1', title='核对订单服务', status='completed', bot='order-sre',
+                       created_at='2026-01-01T08:00:00Z')]
+        self.answers['/api/tasks'] = {'tasks': recent}
+        self.open('/bots')
+        expect(page.get_by_role('heading', name='近期任务')).to_be_visible()
+        expect(page.get_by_role('link', name='核对订单服务')).to_have_attribute('href', '#/admin/tasks/t1')
+        query = [query for _, path, _, query in self.calls if path == '/api/tasks'][-1]
+        self.assertEqual(query, {'mine': ['1'], 'limit': ['5']})
+        expect(page.locator('.bot-card')).to_have_count(2)
+
+        self.answers['/api/bots'] = {'bots': []}
+        self.answers['/api/tasks'] = {'tasks': []}
+        page.reload()
+        page.wait_for_load_state('networkidle')
+        expect(page.get_by_text('你还没有可用的 Bot。')).to_be_visible()
+        expect(page.get_by_text('还没有发起任务。')).to_be_visible()
+        expect(page.get_by_role('link', name='申请第一个 Bot')).to_have_attribute('href', '#/apply')
+
+    def test_admin_overview_attention_and_recent_tasks(self):
+        page = self.page
+        task = dict(id='t1', title='核对订单服务', status='completed', bot='order-sre')
+        stats = dict(bots=4, running=3, active=2, tasks24h=5, completed7d=3, escalated7d=1,
+                     pendingapprovals=2, sandboxes=0, modelcostmonth=1.25, estops=1)
+        self.answers['/api/overview'] = {'stats': stats, 'recentTasks': [task], 'offlineModel': True}
+        self.open('/admin')
+        expect(page.get_by_role('heading', name='需要关注')).to_be_visible()
+        expect(page.locator('.ops-attention a[href="#/admin/approvals"]')).to_contain_text('2')
+        expect(page.locator('.ops-attention a[href="#/admin/estop"]')).to_contain_text('1')
+        expect(page.get_by_text('75%', exact=True)).to_be_visible()
+        expect(page.get_by_text('内置离线模型', exact=True)).to_be_visible()
+        expect(page.get_by_role('link', name='核对订单服务')).to_have_attribute('href', '#/admin/tasks/t1')
+
+    def test_chat_composer_remains_usable_at_narrow_width(self):
+        page = self.page
+        page.set_viewport_size({'width': 320, 'height': 660})
+        conversation = dict(id='c1', bot_display='订单排障', title='订单巡检')
+        messages = [dict(id='m1', role='assistant', content='请选择需要查看的服务。')]
+
+        def send(body):
+            messages.append(dict(id='m2', role='user', content=body['content']))
+            return {'taskId': 't1'}
+
+        self.answers.update({
+            '/api/conversations': {'conversations': [conversation]},
+            ('POST', '/api/conversations'): conversation,
+            '/api/conversations/c1': {'conversation': conversation, 'messages': messages},
+            ('POST', '/api/conversations/c1/messages'): send,
+        })
+        self.open('/bots')
+        page.locator('.bot-card').filter(has_text='订单排障').get_by_role('button', name='对话').click()
+        expect(page.get_by_text('请选择需要查看的服务。')).to_be_visible()
+        page.get_by_label('消息内容').fill('查看订单服务的运行状态')
+        button = page.get_by_role('button', name='发送')
+        expect(button).to_be_in_viewport()
+        button.click()
+        expect(page.get_by_text('查看订单服务的运行状态', exact=True)).to_be_visible()
+        self.assertEqual(self.posts('/api/conversations/c1/messages'), [{'content': '查看订单服务的运行状态'}])
+        assert page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
 
     def shadow_fixture(self, gate='waiting_for_expiry'):
         path = '/api/bots/shadow-bot'

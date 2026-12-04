@@ -1,6 +1,6 @@
 # Warden · AI 数字员工平台
 
-Warden 管理 Bot 的身份、任务和权限。每个 Bot 有负责人、角色、版本化的 Charter 和信任等级。共享 worker 领取任务；工具调用经过网关，只有需要隔离执行的步骤才使用沙箱。参见[本版发布说明](docs/releases/v0.2.1-preview.md)。
+Warden 管理 Bot 的身份、任务和权限。每个 Bot 有负责人、角色、版本化的 Charter 和信任等级。共享 worker 领取任务；工具调用经过网关，只有需要隔离执行的步骤才使用沙箱。参见[本版发布说明](docs/releases/v0.2.2-preview.md)。
 
 **Bot 属于平台，不是被管理集群里的 Pod。** 创建或启动 Bot 不会在目标 Kubernetes 中创建 Deployment、ServiceAccount 或常驻进程。Warden 可以用 Compose 部署在云机，家里的 K8s 是独立的目标。没有连通目标时仍可测试平台和内置 `lab`；真实巡检需要凭据代理能通过私网访问目标 API，并持有对应命名空间的只读权限。不要把家庭集群的 API 暴露到公网。
 
@@ -39,6 +39,8 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden c
 
 打开 http://127.0.0.1:8080 。
 
+在「我的 Bot」查看可用 Bot 和自己发起的近期任务，或在「管理端 → 总览」查看运行指标、待处理审批和急停状态。窄屏通过顶部的「菜单」打开导航。按 `Esc` 收起菜单并返回菜单按钮。
+
 ## 首次验收（模拟集群）
 
 1. alice「申请 Bot」→ 选择 K8s 排障，集群 `lab`、命名空间 `order`，等级 L2 → 预览草案（超出权限的范围会被自动移除）→ 提交。
@@ -48,7 +50,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec broker warden c
 5. 在「审批中心」查看工具审批单上的 Critic 判定及原因（自动拦截单列在「已驳回」）。在「任务详情」查看步骤、工具调用和预演，在「审计」页校验哈希链。
 6. 代码评审 Bot：仓库代码只在 S1 沙箱中检出和检查，可在任务详情回放沙箱录像。
 
-[`v0.2.1-preview`](https://github.com/yangguangdijia/Warden/releases/tag/v0.2.1-preview) 的新增界面已用本地 Edge、真实登录和独立 PostgreSQL 验证。此前 [`v0.2.0-preview`](https://github.com/yangguangdijia/Warden/releases/tag/v0.2.0-preview) 已在 Linux 云机通过模拟集群 HTTP 验收。这两次验收均未连接真实 Kubernetes；详见[本版验收范围](docs/releases/v0.2.1-preview.md#验收范围)。
+[`v0.2.2-preview`](https://github.com/yangguangdijia/Warden/releases/tag/v0.2.2-preview) 的新版控制台使用 Edge、真实登录和独立 PostgreSQL 验证。云机预览使用 `lab` 模拟集群，通过 SSH 转发查看。详见[本版验收范围](docs/releases/v0.2.2-preview.md#验收范围)。
 
 ## 模型
 

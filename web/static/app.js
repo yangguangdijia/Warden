@@ -22,6 +22,7 @@ async function api(path, opts = {}) {
 
 function toast(msg) {
   const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg;
+  t.setAttribute('role', 'status');
   document.body.appendChild(t); setTimeout(() => t.remove(), 3500);
 }
 const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
@@ -58,19 +59,59 @@ function md(s) {
 const routes = {};
 const route = (p, title, fn, opts = {}) => (routes[p] = { title, fn, ...opts });
 function go(h) { location.hash = h; }
-window.addEventListener('hashchange', () => render());
+window.addEventListener('hashchange', () => render(true));
 
 const NAV = [
-  ['技能', [['#/skills', '技能版本与派工']]],
-  ['工作台', [['#/bots', '我的 Bot'], ['#/missions', '任务网络'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/schedules', '周期任务'], ['#/digest', '晨报'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
-  ['管理', [['#/admin', '总览'], ['#/admin/bots', 'Bot 管理'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/tasks', '任务中心'],
+  ['工作台', [['#/bots', '我的 Bot'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/missions', '任务网络'],
+    ['#/schedules', '周期任务'], ['#/skills', '技能版本与派工'], ['#/digest', '晨报'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
+  ['管理端', [['#/admin', '总览'], ['#/admin/bots', 'Bot 管理'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/tasks', '任务中心'],
     ['#/admin/missions', '任务网络'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停']]],
 ];
 
-async function render() {
+const wordmark = '<span class="wordmark"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Warden</span>';
+
+function renderNavigation(active, pending, unread) {
+  return NAV.map(([group, items]) => `<div class="nav-group"><p>${group}</p><ul>${items
+    .filter(([, , badge]) => badge !== 'sec' || isAdmin() || isSec())
+    .map(([href, title, badge]) => `<li><a href="${href}"${href === active ? ' class="active" aria-current="page"' : ''}>
+      <span>${title}</span>${badge === 'approvals' && pending ? `<span class="badge">${esc(pending)}</span>` : ''}
+      ${badge === 'inbox' ? `<span id="unreadBadge" class="badge"${unread ? '' : ' hidden'}>${esc(unread)}</span>` : ''}</a></li>`).join('')}</ul></div>`).join('');
+}
+
+function bindMenu() {
+  const menu = $('#menu');
+  const shell = $('.layout');
+  function setOpen(open) {
+    shell.classList.toggle('nav-open', open);
+    menu.setAttribute('aria-expanded', String(open));
+  }
+  menu.onclick = () => setOpen(!shell.classList.contains('nav-open'));
+  shell.onkeydown = (event) => {
+    if (event.key !== 'Escape' || !shell.classList.contains('nav-open') || !menu.offsetWidth) return;
+    event.preventDefault();
+    setOpen(false);
+    menu.focus();
+  };
+  $('#sidebar').onclick = (event) => {
+    if (event.target.closest('a')?.hash !== location.hash || !menu.offsetWidth) return;
+    setOpen(false);
+    $('#title').focus();
+  };
+}
+
+async function render(moveFocus = false) {
   const version = ++generation;
   clearTimeout(timer); timer = null;
-  if (!me) { try { me = await api('/api/me'); } catch { if (version === generation) renderLogin(); return; } }
+  if (!me) {
+    try {
+      const user = await api('/api/me');
+      if (version !== generation) return;
+      me = user;
+    } catch {
+      if (version === generation) renderLogin(moveFocus);
+      return;
+    }
+  }
   const hash = location.hash || '#/bots';
   const [path, query] = hash.slice(1).split('?');
   const params = Object.fromEntries(new URLSearchParams(query || ''));
@@ -81,15 +122,39 @@ async function render() {
     api('/api/notifications?unread=1&limit=1').catch(() => null)]);
   if (version !== generation) return;
   const pending = a?.approvals?.length, estops = (e?.estops || []).filter((x) => x.active);
-  app.innerHTML = `<div class="layout"><nav class="side"><div class="logo">Warden<small>AI 数字员工平台</small></div>
-    ${NAV.map(([g, items]) => `<div class="group">${g}</div>` + items.filter((i) => i[2] !== 'sec' || isAdmin() || isSec()).map(([h, t, b]) =>
-      `<a href="${h}" class="${hash.split('?')[0] === h ? 'active' : ''}">${t}${b === 'approvals' && pending ? `<span class="badge">${esc(pending)}</span>` : ''}${b === 'inbox' ? `<span id="unreadBadge" class="badge" ${n?.unread ? '' : 'hidden'}>${esc(n?.unread)}</span>` : ''}</a>`).join('')).join('')}
-    <div class="group">账号</div><a>${esc(me.displayName)}（${esc(me.username)}）</a><a id="logout">退出登录</a></nav>
-    <div class="main">${estops.length ? `<div class="estop-banner">急停生效中：${estops.map((e) => esc(e.scope + ':' + e.target) + '（' + esc(e.reason) + '）').join('，')}</div>` : ''}
-    <div class="top"><h1 id="title">${esc(r.title)}</h1><div id="actions" class="row"></div></div><div id="view" class="${r.full ? '' : 'content'}"></div></div></div>`;
-  $('#logout').onclick = act(async () => { await api('/api/logout', { method: 'POST' }); me = null; render(); });
+  const active = '#' + (arg ? path.slice(0, -(arg.length + 1)) : routes[path] ? path : '/bots');
+  const area = active.startsWith('#/admin') ? '管理端' : '工作台';
+  const role = isAdmin() ? '管理员' : me.roles?.includes('security') ? '安全人员' : isSec() ? '审计员' : '成员';
+  const displayName = me.displayName || me.username;
+  const navScroll = $('.side-nav')?.scrollTop || 0;
+  app.innerHTML = `<div class="layout">
+    <header class="mobile-bar"><a href="#/bots" aria-label="Warden 工作台">${wordmark}</a>
+      <button id="menu" type="button" aria-controls="sidebar" aria-expanded="false">菜单<span class="menu-glyph" aria-hidden="true"></span></button>
+    </header>
+    <aside class="side" id="sidebar">
+      <a class="side-brand" href="#/bots" aria-label="Warden 工作台">${wordmark}<span>Bot 运营平台</span></a>
+      <nav class="side-nav" aria-label="主导航">${renderNavigation(active, pending, n?.unread)}</nav>
+      <div class="side-account"><div class="account-avatar" aria-hidden="true">${esc(Array.from(displayName || 'W')[0].toUpperCase())}</div>
+        <div class="account-name"><b>${esc(displayName)}</b><span>${role} / ${esc(me.username)}</span></div>
+        <button id="logout" type="button">退出登录</button>
+      </div>
+    </aside>
+    <main class="main">
+      ${estops.length ? `<div class="estop-banner" role="status"><b>急停生效中</b> ${estops.map((e) => esc(e.scope + ':' + e.target) + '（' + esc(e.reason) + '）').join('，')}</div>` : ''}
+      <header class="top"><div class="page-heading"><p>${area}</p><h1 id="title" tabindex="-1">${esc(r.title)}</h1>
+        ${r.description ? `<div class="page-description">${r.description}</div>` : ''}</div><div id="actions" class="row page-actions"></div></header>
+      <div id="view" class="${r.full ? 'full-view' : 'content'}"></div>
+    </main></div>`;
+  $('.side-nav').scrollTop = navScroll;
+  $('.side-nav a.active')?.scrollIntoView({ block: 'nearest' });
+  bindMenu();
+  $('#logout').onclick = act(async () => { await api('/api/logout', { method: 'POST' }); me = null; render(true); });
   const v = $('#view'); v.generation = version;
-  try { await r.fn(v, arg, params); } catch (e) { if (current(v)) v.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; }
+  if (moveFocus) {
+    window.scrollTo(0, 0);
+    $('#title').focus({ preventScroll: true });
+  }
+  try { await r.fn(v, arg, params); } catch (e) { if (current(v)) v.innerHTML = `<div class="panel err" role="alert">${esc(e.message)}</div>`; }
 }
 
 // Schedule only after a completed refresh: slow responses cannot overlap or revive an old route.
@@ -103,36 +168,124 @@ function poll(v, draw, delay) {
   }, delay);
 }
 
-function renderLogin() {
-  app.innerHTML = `<form class="login"><h1>Warden</h1><p class="muted">AI 数字员工平台 · 私有化部署</p>
-    <label>用户名</label><input name="u" autocomplete="username" required><label>密码</label><input name="p" type="password" autocomplete="current-password" required>
-    <div style="margin-top:16px"><button class="primary" style="width:100%">登录</button></div><div class="err" id="err"></div></form>`;
-  $('form').onsubmit = async (e) => {
-    e.preventDefault();
-    try { await api('/api/login', { body: { username: e.target.u.value, password: e.target.p.value } }); me = null; render(); }
-    catch (err) { $('#err').textContent = err.message; }
+function renderLogin(moveFocus) {
+  app.innerHTML = `<main class="sign-in">
+    <div class="sign-in-story">
+      ${wordmark}
+      <div class="sign-in-flow">
+        <h2>从申请到审计</h2>
+        <ol>
+          <li><b>申请 Bot</b><span>按角色划定权限与负责人</span></li>
+          <li><b>运行任务</b><span>查看只读结果，审核变更提案</span></li>
+          <li><b>追溯操作</b><span>核对审批记录与执行证据</span></li>
+        </ol>
+      </div>
+    </div>
+    <div class="sign-in-entry">
+      <form class="login" aria-labelledby="signInTitle">
+        <div class="login-brand">${wordmark}</div>
+        <h1 id="signInTitle">登录 Warden</h1>
+        <p>使用平台分配的账号进入工作台。</p>
+        <label for="signInUser">用户名</label>
+        <input id="signInUser" name="u" autocomplete="username" required>
+        <label for="signInPassword">密码</label>
+        <div class="password-field">
+          <input id="signInPassword" name="p" type="password" autocomplete="current-password" required>
+          <button id="passwordToggle" type="button" aria-controls="signInPassword">显示密码</button>
+        </div>
+        <div class="err" id="err" role="alert"></div>
+        <button class="primary sign-in-submit">登录</button>
+      </form>
+    </div></main>`;
+  const form = $('.login'), submit = $('.sign-in-submit', form), error = $('#err', form);
+  const password = form.elements.p, toggle = $('#passwordToggle', form);
+  if (moveFocus) form.elements.u.focus();
+  toggle.onclick = () => {
+    const reveal = password.type === 'password';
+    password.type = reveal ? 'text' : 'password';
+    toggle.textContent = reveal ? '隐藏密码' : '显示密码';
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    error.textContent = '';
+    submit.disabled = true;
+    submit.textContent = '正在登录…';
+    try {
+      await api('/api/login', { body: { username: form.elements.u.value, password: password.value } });
+      render(true);
+    } catch (err) {
+      error.textContent = err.message;
+      submit.disabled = false;
+      submit.textContent = '登录';
+    }
   };
 }
 
-const table = (cols, rows, onclick) => rows.length ? `<table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((r, i) =>
-  `<tr class="${onclick ? 'click' : ''}" data-i="${i}">${cols.map((c) => `<td>${c[1](r)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<p class="muted">暂无数据</p>';
-function bindRows(el, rows, fn) { el.querySelectorAll('tr.click').forEach((tr) => (tr.onclick = () => fn(rows[tr.dataset.i]))); }
+const table = (cols, rows, clickable) => rows.length ? `<div class="table-scroll" role="region" aria-label="数据表格" tabindex="0">
+  <table><thead><tr>${cols.map(([name]) => `<th scope="col">${name}</th>`).join('')}</tr></thead>
+  <tbody>${rows.map((row, i) => `<tr class="${clickable ? 'click' : ''}" data-i="${i}">${cols.map(([, cell]) =>
+    `<td>${cell(row)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p class="muted">暂无数据</p>';
+function bindRows(el, rows, fn) {
+  el.querySelectorAll('tr.click').forEach((tr) => {
+    tr.onclick = (event) => { if (!event.target.closest('a,button,input,summary')) fn(rows[tr.dataset.i]); };
+  });
+}
 function actions(html) { $('#actions').innerHTML = html; }
+
+const taskHref = (t) => '#/admin/tasks/' + encodeURIComponent(t.id);
+const botHref = (b) => '#/admin/bots/' + encodeURIComponent(b.id);
+const taskLink = (t) => `<a href="${taskHref(t)}">${esc(t.title)}</a>`;
+
+function renderRecentTasks(tasks, more, empty) {
+  return `<section class="panel activity" aria-labelledby="recentTasks">
+    <div class="section-heading"><h2 id="recentTasks">近期任务</h2><a href="${more}">全部任务</a></div>
+    ${tasks?.length ? `<ul>${tasks.map(t => `<li>
+      <div>${taskLink(t)}<p>${esc(t.bot)}${t.created_at ? ` / <time datetime="${esc(t.created_at)}">${fmt.ago(t.created_at)}</time>` : ''}</p></div>
+      ${tag(t.status)}</li>`).join('')}</ul>` : `<p class="activity-empty">${tasks ? empty : '暂时无法加载近期任务。'}</p>`}
+  </section>`;
+}
 
 // ---------- user workbench ----------
 route('/bots', '我的 Bot', async (v) => {
-  const { bots } = await api('/api/bots');
+  const [{ bots }, activity] = await Promise.all([
+    api('/api/bots'), api('/api/tasks?mine=1&limit=5').catch(() => null),
+  ]);
   if (!current(v)) return;
-  actions(`<a href="#/missions">派发任务</a><button class="primary" onclick="location.hash='#/apply'">申请新 Bot</button>`);
-  v.innerHTML = bots.length ? `<div class="cards">${bots.map((b) => `<div class="card"><div class="row" style="justify-content:space-between"><b>${esc(b.display_name)}</b>${tag(b.status)}</div>
-    <div class="muted">${esc(b.name)} · ${esc(b.role)}</div><div class="row" style="margin:8px 0">${level(b.trust_level)}<span class="tag">v${b.current_version}</span><span class="tag">负责人 ${esc(b.owner)}</span></div>
-    <div class="hint">任务 ${b.tasks}（完成 ${b.completed}） · 本月 ${fmt.cny(b.cost_month)}</div>
-    <div class="row" style="margin-top:10px"><button class="primary" data-chat="${esc(b.name)}" ${b.status !== 'running' ? 'disabled' : ''}>对话</button><a href="#/admin/bots/${b.id}">详情</a></div></div>`).join('')}</div>`
-    : `<div class="panel"><p>你还没有可用的 Bot。</p><button class="primary" onclick="location.hash='#/apply'">像申请账号一样申请一个</button></div>`;
+  actions(`<a class="button" href="#/missions">派发任务</a><a class="button primary" href="#/apply">申请新 Bot</a>`);
+  const running = bots.filter(b => b.status === 'running').length;
+  const completed = bots.reduce((sum, b) => sum + Number(b.completed || 0), 0);
+  v.innerHTML = `<dl class="workbench-totals">
+      <div><dt>可见 Bot</dt><dd>${fmt.num(bots.length)}</dd></div>
+      <div><dt>运行中</dt><dd>${fmt.num(running)}</dd></div>
+      <div><dt>Bot 已完成的任务</dt><dd>${fmt.num(completed)}</dd></div>
+    </dl>
+    <div class="workbench-grid">
+      <section class="bot-roster" aria-labelledby="botRoster">
+        <div class="section-heading"><h2 id="botRoster">Bot 列表</h2></div>
+        ${bots.length ? `<div class="bot-cards">${bots.map(b => `<article class="card bot-card">
+          <div class="bot-card-head">
+            <div class="bot-symbol" aria-hidden="true">${esc(Array.from(b.display_name || b.name)[0].toUpperCase())}</div>
+            <div class="bot-identity"><h3>${esc(b.display_name || b.name)}</h3><p>${esc(b.name)}${b.role ? ` / ${esc(b.role)}` : ''}</p></div>
+            ${tag(b.status)}
+          </div>
+          <dl class="bot-facts">
+            <div><dt>负责人</dt><dd>${esc(b.owner || '—')}</dd></div>
+            <div><dt>信任 / 版本</dt><dd>L${esc(b.trust_level)} / v${esc(b.current_version)}</dd></div>
+            <div><dt>完成 / 任务</dt><dd>${fmt.num(b.completed)} / ${fmt.num(b.tasks)}</dd></div>
+            <div><dt>本月成本</dt><dd>${fmt.cny(b.cost_month)}</dd></div>
+          </dl>
+          <div class="bot-card-actions"><button data-chat="${esc(b.name)}"${b.status !== 'running' ? ' disabled' : ''}>对话</button>
+            <a href="${botHref(b)}">详情</a></div>
+        </article>`).join('')}</div>` : `<div class="panel empty-roster"><h3>你还没有可用的 Bot。</h3>
+          <p>按角色模板申请 Bot，设置它可以访问的资源。</p><a class="button" href="#/apply">申请第一个 Bot</a></div>`}
+      </section>
+      ${renderRecentTasks(activity?.tasks, '#/board', '还没有发起任务。')}
+    </div>`;
   v.querySelectorAll('[data-chat]').forEach((b) => (b.onclick = act(async () => {
     const c = await api('/api/conversations', { body: { bot: b.dataset.chat } }); go('#/chat/' + c.id);
   })));
-});
+}, { description: '查看可用的 Bot，发起对话或派发任务。' });
 
 route('/apply', '申请 Bot', async (v) => {
   const [{ roles }, { applications }] = await Promise.all([api('/api/roles'), api('/api/applications')]);
@@ -206,7 +359,7 @@ async function chatView(v, id) {
   v.innerHTML = `<div class="chat"><div class="list"><div style="padding:10px"><select id="newBot"><option value="">+ 新对话…</option>${bots.filter((b) => b.status === 'running').map((b) => `<option value="${esc(b.name)}">${esc(b.display_name)}</option>`).join('')}</select></div>
     ${conversations.map((c) => `<a href="#/chat/${c.id}" class="${c.id === id ? 'active' : ''}"><b>${esc(c.bot_display)}</b><div class="hint">${esc(c.title)} · ${fmt.ago(c.updated_at)}</div></a>`).join('')}</div>
     <div class="pane"><div class="msgs" id="msgs">${id ? '' : '<p class="muted">选择或新建一个对话。</p>'}</div>
-    ${id ? `<form class="composer" id="composer"><textarea name="t" placeholder="描述问题或任务，例如：order 命名空间的 order-api 一直在重启，帮忙排查（Ctrl+Enter 发送）"></textarea><button class="primary">发送</button></form>` : ''}</div></div>`;
+    ${id ? `<form class="composer" id="composer"><textarea name="t" aria-label="消息内容" placeholder="描述问题或任务，例如：order 命名空间的 order-api 一直在重启，帮忙排查（Ctrl+Enter 发送）"></textarea><button class="primary">发送</button></form>` : ''}</div></div>`;
   $('#newBot').onchange = act(async (e) => { if (!e.target.value) return; const c = await api('/api/conversations', { body: { bot: e.target.value } }); go('#/chat/' + c.id); });
   if (!id) return;
   let last = '';
@@ -238,33 +391,57 @@ route('/board', '任务看板', async (v) => {
   const draw = async () => {
     const { tasks } = await api('/api/tasks?mine=1&limit=200');
     const cols = [['排队/执行中', ['blocked', 'queued', 'planning', 'running']], ['待审批/暂停', ['waiting_approval', 'paused']], ['需人工', ['needs_human', 'failed']], ['已完成', ['completed', 'stopped']]];
-    v.innerHTML = `<div class="kanban">${cols.map(([t, ss]) => `<div class="col"><h3>${t}（${tasks.filter((x) => ss.includes(x.status)).length}）</h3>${tasks.filter((x) => ss.includes(x.status)).map((x) =>
-      `<div class="item" data-id="${x.id}"><div>${esc(x.title)}</div><div class="row hint" style="margin-top:6px">${tag(x.status)}<span>${esc(x.bot)}</span><span>${fmt.ago(x.created_at)}</span></div></div>`).join('')}</div>`).join('')}</div>`;
-    v.querySelectorAll('.item').forEach((i) => (i.onclick = () => go('#/admin/tasks/' + i.dataset.id)));
+    if (!current(v)) return;
+    v.innerHTML = `<div class="kanban">${cols.map(([title, statuses]) => {
+      const items = tasks.filter(task => statuses.includes(task.status));
+      return `<section class="col"><h2>${title}<span>${items.length}</span></h2>${items.length ? items.map(task =>
+        `<a class="item" href="${taskHref(task)}"><b>${esc(task.title)}</b><span class="row hint">${tag(task.status)}<span>${esc(task.bot)}</span>
+          <span>${fmt.ago(task.created_at)}</span></span></a>`).join('') : '<p class="hint">暂无任务</p>'}</section>`;
+    }).join('')}</div>`;
   };
   await draw(); poll(v, draw, 3000);
 });
 
 // ---------- admin console ----------
 route('/admin', '总览', async (v) => {
+  let last;
   const draw = async () => {
     const { stats: s, recentTasks, offlineModel } = await api('/api/overview');
-    const rate = (Number(s.completed7d) + Number(s.escalated7d)) ? Math.round(100 * s.completed7d / (Number(s.completed7d) + Number(s.escalated7d))) + '%' : '—';
-    v.innerHTML = `${offlineModel ? '<div class="panel" style="background:#fffaeb">未配置模型供应商（WARDEN_MODELS），当前使用内置离线确定性模型。</div>' : ''}
-      <div class="cards">${[['Bot 总数', s.bots], ['运行中', s.running], ['24h 任务', s.tasks24h], ['执行中任务', s.active], ['7 日完成率', rate], ['待审批', s.pendingapprovals],
-        ['活动沙箱', s.sandboxes], ['本月模型成本', fmt.cny(s.modelcostmonth)], ['生效急停', s.estops]].map(([k, val]) => `<div class="card"><div class="k">${k}</div><div class="v">${esc(val)}</div></div>`).join('')}</div>
-      <div class="panel"><h2>最近任务</h2>${table([['任务', (t) => esc(t.title)], ['Bot', (t) => esc(t.bot)], ['状态', (t) => tag(t.status)], ['时间', (t) => fmt.ago(t.created_at)]], recentTasks, true)}</div>`;
-    bindRows(v, recentTasks, (t) => go('#/admin/tasks/' + t.id));
+    if (!current(v)) return;
+    const next = JSON.stringify([s, recentTasks, offlineModel]);
+    if (next === last) return;
+    last = next;
+    const settled = Number(s.completed7d) + Number(s.escalated7d);
+    const rate = settled ? Math.round(100 * s.completed7d / settled) + '%' : '—';
+    v.innerHTML = `<section class="ops-attention" aria-labelledby="attentionTitle">
+      <h2 id="attentionTitle">需要关注</h2>
+      <a href="#/admin/approvals"><span>待处理审批</span><strong>${fmt.num(s.pendingapprovals)}</strong></a>
+      <a href="#/admin/estop"${Number(s.estops) ? ' class="active-estop"' : ''}><span>生效急停</span><strong>${fmt.num(s.estops)}</strong></a>
+    </section>
+    <div class="ops-grid">
+      <section class="panel ops-metrics" aria-labelledby="metricsTitle">
+        <div class="section-heading"><h2 id="metricsTitle">运行概况</h2><a href="#/admin/metrics">效率度量</a></div>
+        <dl>${[['Bot 总数', fmt.num(s.bots)], ['运行中 Bot', fmt.num(s.running)], ['最近 24 小时任务', fmt.num(s.tasks24h)],
+          ['进行中任务', fmt.num(s.active)], ['7 日完成率', rate], ['活动沙箱', fmt.num(s.sandboxes)]].map(([label, value]) =>
+          `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>
+        <div class="model-line"><span>本月模型成本 <b>${fmt.cny(s.modelcostmonth)}</b></span>
+          <a href="#/admin/models">${offlineModel ? '内置离线模型' : '模型网关'}</a></div>
+      </section>
+      ${renderRecentTasks(recentTasks, '#/admin/tasks', '还没有任务记录。')}
+    </div>`;
   };
   await draw(); poll(v, draw, 5000);
-});
+}, { description: '查看运行概况、待审批事项和急停状态。' });
 
 route('/admin/bots', 'Bot 管理', async (v) => {
   const { bots } = await api('/api/bots');
-  v.innerHTML = `<div class="panel">${table([['Bot', (b) => `<b>${esc(b.display_name)}</b><div class="hint">${esc(b.name)}</div>`], ['角色', (b) => esc(b.role)], ['负责人', (b) => esc(b.owner) + (b.team ? ' / ' + esc(b.team) : '')],
-    ['状态', (b) => tag(b.status)], ['信任', (b) => level(b.trust_level)], ['版本', (b) => 'v' + b.current_version], ['任务', (b) => `${b.completed}/${b.tasks}`], ['本月成本', (b) => fmt.cny(b.cost_month)], ['到期', (b) => fmt.time(b.expires_at).split(' ')[0]]], bots, true)}</div>`;
+  if (!current(v)) return;
+  v.innerHTML = `<div class="panel">${table([['Bot', (b) => `<a class="table-title" href="${botHref(b)}">${esc(b.display_name || b.name)}</a><div class="hint">${esc(b.name)}</div>`],
+    ['角色', (b) => esc(b.role || '—')], ['负责人', (b) => esc(b.owner) + (b.team ? ' / ' + esc(b.team) : '')],
+    ['状态', (b) => tag(b.status)], ['信任', (b) => level(b.trust_level)], ['版本', (b) => 'v' + esc(b.current_version)],
+    ['完成 / 任务', (b) => `${fmt.num(b.completed)} / ${fmt.num(b.tasks)}`], ['本月成本', (b) => fmt.cny(b.cost_month)], ['到期', (b) => fmt.time(b.expires_at).split(' ')[0]]], bots, true)}</div>`;
   bindRows(v, bots, (b) => go('#/admin/bots/' + b.id));
-});
+}, { description: '查看 Bot 的负责人、运行状态和版本。' });
 
 function lineDiff(a, b) {
   const x = (a || '').split('\n'), y = (b || '').split('\n'), n = x.length, m = y.length;
@@ -316,7 +493,7 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
       <div id="diff"></div></div>
       ${owner || isAdmin() ? `<div class="panel"><h2>提交新版本（需管理员审批）</h2><textarea id="yaml" style="min-height:320px">${esc(active.yaml)}</textarea><label>变更说明</label><input id="note"><div class="row" style="margin-top:10px"><button class="primary" id="propose">提交审批</button></div></div>` : ''}`;
   } else if (tab === 'tasks') {
-    body = `<div class="panel">${table([['任务', (t) => esc(t.title)], ['状态', (t) => tag(t.status)], ['置信度', (t) => t.confidence ?? '—'], ['创建', (t) => fmt.time(t.created_at)]], d.tasks, true)}</div>`;
+    body = `<div class="panel">${table([['任务', taskLink], ['状态', (t) => tag(t.status)], ['置信度', (t) => t.confidence ?? '—'], ['创建', (t) => fmt.time(t.created_at)]], d.tasks, true)}</div>`;
   } else if (tab === 'evals') {
     body = `<div class="panel"><h2>评测集</h2>${table([['评测集', (e) => esc(e.name)], ['用例数', (e) => e.cases], ['最近得分', (e) => e.last_score ?? '未运行']], d.evals)}
       <p class="hint">使用当前版本的 Charter 和固定样本回放诊断代码，不调用真实工具，不作为自动提权依据。</p>${owner || isAdmin() ? `<button id="replayEval">运行离线回放</button>` : ''}<div id="replayResult" aria-live="polite"></div></div>`;
@@ -382,23 +559,25 @@ route('/admin/approvals', '审批中心', async (v, _, params) => {
   const { approvals } = await api('/api/approvals?status=' + st);
   if (!current(v)) return;
   const kinds = { bot_application: 'Bot 申请', charter_change: 'Charter 变更', tool: '工具调用' };
-  v.innerHTML = `<div class="tabs">${[['pending', '待处理'], ['approved', '已通过'], ['consumed', '已执行'], ['rejected', '已驳回'], ['', '全部']].map(([k, t]) => `<a href="#/admin/approvals?status=${k}" class="${k === st ? 'active' : ''}">${t}</a>`).join('')}</div>
-    ${approvals.length ? approvals.map((a) => `<div class="panel"><h2><span>${tag(a.status)} <span class="tag info">${kinds[a.kind] || a.kind}</span> ${esc(a.title)}</span><span class="hint">${fmt.time(a.created_at)}</span></h2>
+  v.innerHTML = `<nav class="tabs" aria-label="审批状态">${[['pending', '待处理'], ['approved', '已通过'], ['consumed', '已执行'], ['rejected', '已驳回'], ['', '全部']].map(([k, t]) => `<a href="#/admin/approvals?status=${k}"${k === st ? ' class="active" aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
+    ${approvals.length ? approvals.map((a) => `<article class="panel approval-record"><div class="approval-meta">${tag(a.status)} <span class="tag info">${esc(kinds[a.kind] || a.kind)}</span>
+      <time class="hint" datetime="${esc(a.created_at)}">${fmt.time(a.created_at)}</time></div><h2>${esc(a.title)}</h2>
       ${approvalBody(a)}
       <div class="hint" style="margin-top:8px">需要：${a.required.map((r) => ({ owner: '负责人', admin: '管理员', security: '安全' }[r] || r)).join(' + ') || '无'} · 已处理：${(a.decisions || []).map((x) => `${esc(x.user)}（${esc(x.role)}）${x.decision === 'approve' ? '同意' : '驳回'}${x.comment ? '：' + esc(x.comment) : ''}`).join('，') || '无'}
       ${a.task_id ? ` · <a href="#/admin/tasks/${a.task_id}">查看任务</a>` : ''}</div>
-      ${a.status === 'pending' ? `<div class="row" style="margin-top:10px"><input placeholder="意见（可选）" data-c="${a.id}" style="flex:1"><button class="primary" data-ok="${a.id}">同意</button><button data-no="${a.id}">驳回</button></div>` : ''}</div>`).join('') : '<div class="panel muted">暂无审批</div>'}`;
+      ${a.status === 'pending' ? `<div class="row approval-actions"><input aria-label="审批意见（可选）" placeholder="意见（可选）" data-c="${a.id}"><button class="primary" data-ok="${a.id}">同意</button><button data-no="${a.id}">驳回</button></div>` : ''}</article>`).join('') : '<div class="panel muted">这一状态下暂无审批。</div>'}`;
   const decide = (id, decision) => act(async () => { const r = await api(`/api/approvals/${id}/decide`, { body: { decision, comment: v.querySelector(`[data-c="${id}"]`).value } }); toast(r.status === 'pending' ? '已记录，等待其他审批人' : '审批' + (STATUS[r.status]?.[0] || r.status)); render(); });
   v.querySelectorAll('[data-ok]').forEach((b) => (b.onclick = decide(b.dataset.ok, 'approve')));
   v.querySelectorAll('[data-no]').forEach((b) => (b.onclick = decide(b.dataset.no, 'reject')));
-});
+}, { description: '审阅 Bot 申请、版本变更和工具调用。' });
 
 route('/admin/tasks', '任务中心', async (v, _, params) => {
   const st = params.status || '';
   const draw = async () => {
     const { tasks } = await api('/api/tasks?limit=200&status=' + st);
-    v.innerHTML = `<div class="tabs">${[['', '全部'], ['running', '执行中'], ['waiting_approval', '待审批'], ['needs_human', '需人工'], ['completed', '已完成'], ['failed', '失败'], ['stopped', '已终止']].map(([k, t]) => `<a href="#/admin/tasks?status=${k}" class="${k === st ? 'active' : ''}">${t}</a>`).join('')}</div>
-      <div class="panel">${table([['任务', (t) => esc(t.title)], ['Bot', (t) => esc(t.bot)], ['发起人', (t) => esc(t.requester)], ['来源', (t) => esc(t.source)], ['状态', (t) => tag(t.status)], ['置信度', (t) => t.confidence ?? '—'], ['创建', (t) => fmt.time(t.created_at)]], tasks, true)}</div>`;
+    if (!current(v)) return;
+    v.innerHTML = `<nav class="tabs" aria-label="任务状态">${[['', '全部'], ['running', '执行中'], ['waiting_approval', '待审批'], ['needs_human', '需人工'], ['completed', '已完成'], ['failed', '失败'], ['stopped', '已终止']].map(([k, t]) => `<a href="#/admin/tasks?status=${k}"${k === st ? ' class="active" aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
+      <div class="panel">${table([['任务', taskLink], ['Bot', (t) => esc(t.bot)], ['发起人', (t) => esc(t.requester)], ['来源', (t) => esc(t.source)], ['状态', (t) => tag(t.status)], ['置信度', (t) => t.confidence ?? '—'], ['创建', (t) => fmt.time(t.created_at)]], tasks, true)}</div>`;
     bindRows(v, tasks, (t) => go('#/admin/tasks/' + t.id));
   };
   await draw(); poll(v, draw, 4000);
