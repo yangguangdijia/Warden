@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -449,14 +450,21 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 	if err := s.canSeeTask(ctx, u, id); err != nil {
 		return err
 	}
-	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, u.username AS requester FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by WHERE t.id::text=$1`, id)
+	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, u.username AS requester,
+		(t.requested_by=$2::uuid OR b.owner_id=$2::uuid OR $3) AS can_control
+		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by WHERE t.id::text=$1`, id, u.ID, u.Has("admin"))
 	if err != nil {
 		return err
 	}
 	steps, _ := s.rows(ctx, `SELECT idx, title, objective, tools, criteria, status, attempts, transcript, verified, started_at, finished_at FROM task_steps WHERE task_id::text=$1 ORDER BY idx`, id)
 	events, _ := s.rows(ctx, `SELECT seq, at, kind, step_idx, data FROM task_events WHERE task_id::text=$1 ORDER BY seq`, id)
 	calls, _ := s.rows(ctx, `SELECT id, step_idx, tool, args, risk, decision, status, dry_run, result, error, approval_id, sandbox_id, duration_ms, created_at FROM tool_calls WHERE task_id::text=$1 ORDER BY created_at`, id)
-	approvals, _ := s.rows(ctx, `SELECT id, title, status, required, decisions, created_at FROM approvals WHERE task_id::text=$1 ORDER BY created_at`, id)
+	approvals, err := s.rows(ctx, `SELECT a.id, a.title, a.status, a.required, a.decisions, a.created_at,
+		coalesce(`+visibleApproval+`, false) AS can_open FROM approvals a LEFT JOIN bots b ON b.id=a.bot_id
+		WHERE a.task_id::text=$4 ORDER BY a.created_at, a.id`, append(approvalVisibility(u), id)...)
+	if err != nil {
+		return err
+	}
 	boxes, _ := s.rows(ctx, `SELECT id, level, image, status, limits, files, created_at, destroyed_at FROM sandboxes WHERE task_id::text=$1`, id)
 	sessions, _ := s.rows(ctx, `SELECT id, sandbox_id, actor, command, exit_code, duration_ms, created_at FROM sandbox_sessions WHERE task_id::text=$1 ORDER BY created_at`, id)
 	usage, _ := s.row(ctx, `SELECT coalesce(sum(tokens_in),0) AS tokens_in, coalesce(sum(tokens_out),0) AS tokens_out, coalesce(sum(cost_cny),0)::float8 AS cost, count(*) FILTER (WHERE kind='model') AS model_calls FROM usage_ledger WHERE task_id::text=$1`, id)
@@ -478,7 +486,13 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 	if err != nil {
 		return err
 	}
-	return ok(w, map[string]any{"task": task, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "sessions": sessions, "usage": usage, "audit": auditLog})
+	actions := []string{}
+	if task["can_control"] == true {
+		status, _ := task["status"].(string)
+		control, _ := task["control"].(string)
+		actions = taskActions(status, control)
+	}
+	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "sessions": sessions, "usage": usage, "audit": auditLog})
 }
 
 func first(list []map[string]any) any {
@@ -488,52 +502,96 @@ func first(list []map[string]any) any {
 	return list[0]
 }
 
+func taskActions(status, control string) []string {
+	if control != "stop" {
+		switch status {
+		case "queued", "planning", "running":
+			if control != "pause" {
+				return []string{"pause", "stop"}
+			}
+			return []string{"stop"}
+		case "paused":
+			return []string{"resume", "stop"}
+		case "blocked", "waiting_approval":
+			return []string{"stop"}
+		}
+	}
+	return []string{}
+}
+
 func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 	var req struct{ Action string }
 	if err := httpx.Decode(r, 1024, &req); err != nil {
 		return err
 	}
 	ctx, id := r.Context(), r.PathValue("id")
-	var status, owner, requester string
-	if err := s.pool.QueryRow(ctx, `SELECT t.status, b.owner_id, t.requested_by FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.id::text=$1`, id).Scan(&status, &owner, &requester); err != nil {
+	var status, control, owner, requester string
+	if err := s.pool.QueryRow(ctx, `SELECT t.status, t.control, b.owner_id, t.requested_by FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.id::text=$1`, id).Scan(&status, &control, &owner, &requester); err != nil {
 		return httpx.Errf(http.StatusNotFound, "task_not_found", "任务不存在")
 	}
 	if u.ID != owner && u.ID != requester && !u.Has("admin") {
 		return httpx.Errf(http.StatusForbidden, "forbidden", "只有发起人、负责人或管理员能控制任务")
 	}
-	var err error
-	switch req.Action {
-	case "pause":
-		_, err = s.pool.Exec(ctx, `UPDATE tasks SET control='pause' WHERE id=$1 AND status IN ('queued','planning','running')`, id)
-	case "resume":
-		_, err = s.pool.Exec(ctx, `UPDATE tasks SET control='', status='running', lease_owner='', lease_until=NULL WHERE id=$1 AND status='paused'`, id)
-		if err == nil {
-			err = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/thaw", nil, nil)
-		}
-	case "stop":
-		_, err = s.pool.Exec(ctx, `UPDATE tasks SET control='stop' WHERE id=$1`, id)
-		if err == nil && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued") {
-			_, err = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='人工终止', finished_at=now() WHERE id=$1`, id)
-			_, _ = s.pool.Exec(ctx, `UPDATE approvals SET status='cancelled' WHERE task_id=$1 AND status='pending'`, id)
-			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "stopped"}, nil)
-		}
-	default:
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
 		return httpx.Errf(http.StatusBadRequest, "bad_action", "action 只能是 pause/resume/stop")
 	}
+	changed := httpx.Errf(http.StatusConflict, "task_action_unavailable", "任务状态已变化，不能执行此操作，请刷新后重试")
+	if !slices.Contains(taskActions(status, control), req.Action) {
+		return changed
+	}
+	immediateStop := req.Action == "stop" && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued")
+	update := `UPDATE tasks SET control=$2`
+	nextControl := req.Action
+	if immediateStop {
+		update += `, status='stopped', error='人工终止', finished_at=now()`
+	}
+	if req.Action == "resume" {
+		update += `, status='running', lease_owner='', lease_until=NULL`
+		nextControl = ""
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if immediateStop {
+			if _, err := tx.Exec(ctx, `UPDATE approvals SET status='cancelled', decided_at=now() WHERE task_id=$1 AND status='pending'`, id); err != nil {
+				return err
+			}
+		}
+		result, err := tx.Exec(ctx, update+` WHERE id=$1 AND status=$3 AND control=$4`, id, nextControl, status, control)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() == 0 {
+			return changed
+		}
+		return nil
+	})
 	if err != nil {
 		return err
+	}
+	if immediateStop {
+		_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "stopped"}, nil)
+	}
+	if req.Action == "resume" {
+		if err := s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/thaw", nil, nil); err != nil {
+			return err
+		}
 	}
 	harness.Event(ctx, s.pool, id, "control", nil, map[string]any{"action": req.Action, "by": u.Username})
 	_ = audit.Record(ctx, s.pool, audit.Entry{Actor: "user:" + u.Username, Action: "task." + req.Action, Target: "task:" + id})
 	return ok(w, map[string]any{"ok": true})
 }
 
+const visibleApproval = `($1 OR b.owner_id=$2::uuid OR a.requested_by=$3)`
+
+func approvalVisibility(user *bots.User) []any {
+	return []any{user.Has("admin") || user.Has("security"), user.ID, user.Username}
+}
+
 func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request, u *bots.User) error {
-	st := r.URL.Query().Get("status")
+	query := r.URL.Query()
 	list, err := s.rows(r.Context(), `SELECT a.id, a.kind, a.title, a.summary, a.required, a.decisions, a.status, a.requested_by, a.created_at, a.expires_at, a.task_id, a.bot_id, b.name AS bot
 		FROM approvals a LEFT JOIN bots b ON b.id=a.bot_id
-		WHERE ($1='' OR a.status=$1) AND ($2 OR b.owner_id=$3::uuid OR a.requested_by=$4) ORDER BY a.created_at DESC LIMIT $5`,
-		st, u.Has("admin") || u.Has("security"), u.ID, u.Username, limit(r, 100))
+		WHERE `+visibleApproval+` AND ($4='' OR a.status=$4) AND ($5='' OR a.id::text=$5) ORDER BY a.created_at DESC LIMIT $6`,
+		append(approvalVisibility(u), query.Get("status"), query.Get("id"), limit(r, 100))...)
 	if err != nil {
 		return err
 	}

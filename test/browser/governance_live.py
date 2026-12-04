@@ -48,6 +48,48 @@ def verify(browser):
         expect(proposal.get_by_text('匹配', exact=True)).to_be_visible()
 
     owner = login('qa-owner', viewport={'width': 390, 'height': 844})
+    expect(owner.get_by_role('button', name='需关注')).to_have_attribute('aria-pressed', 'true')
+    capture(owner, 'warden-workbench-mobile')
+    if screenshots:
+        owner.set_viewport_size({'width': 1366, 'height': 900})
+        capture(owner, 'warden-workbench')
+        owner.keyboard.press('Control+k')
+        expect(owner.get_by_role('dialog', name='快速跳转')).to_be_visible()
+        capture(owner, 'warden-quick-jump')
+        owner.keyboard.press('Escape')
+        owner.set_viewport_size({'width': 390, 'height': 844})
+    owner.get_by_role('link', name='critic-annotated').click()
+    expect(owner.get_by_role('heading', name='critic-annotated')).to_be_visible()
+    expect(owner.get_by_role('button', name='暂停')).to_have_count(0)
+    expect(owner.get_by_role('button', name='终止')).to_be_visible()
+    task_url = owner.url
+    task_endpoint = base + '/api/tasks/' + urlsplit(task_url).fragment.rsplit('/', 1)[1]
+    assert owner.request.post(task_endpoint + '/control', data={'action': 'pause'}).status == 409
+    related = owner.get_by_role('region', name='关联审批').get_by_role('link')
+    expect(related).to_have_count(1)
+    approval_url = base + '/' + related.get_attribute('href')
+    related.click()
+    expect(owner.locator('.approval-record')).to_have_count(1)
+    expect(owner.locator('.approval-record')).to_contain_text('critic-annotated')
+    owner.get_by_role('link', name='查看任务').click()
+    expect(owner.get_by_role('heading', name='critic-annotated')).to_be_visible()
+    expect(owner.get_by_role('region', name='关联审批')).to_be_visible()
+    assert owner.url == task_url
+    capture(owner, 'warden-task-review')
+    owner.get_by_role('button', name='菜单', exact=True).click()
+    owner.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot').click()
+
+    viewer = login('qa-viewer')
+    viewer.goto(task_url)
+    expect(viewer.get_by_role('region', name='关联审批')).to_be_visible()
+    expect(viewer.get_by_role('region', name='关联审批').get_by_role('link')).to_have_count(0)
+    expect(viewer.get_by_role('button', name='终止')).to_have_count(0)
+    assert viewer.request.post(task_endpoint + '/control', data={'action': 'stop'}).status == 403
+    viewer.goto(approval_url)
+    expect(viewer.get_by_text('找不到此审批，或你没有查看权限。')).to_be_visible()
+    viewer.context.close()
+    print('Task and approval link round trip passed; invalid and unauthorized controls were rejected.')
+
     menu = owner.get_by_role('button', name='菜单', exact=True)
     menu.click()
     expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot')).to_be_visible()
@@ -80,7 +122,6 @@ def verify(browser):
     print('Owner can view; security can observe only independent proposals and cannot promote.')
 
     admin = login('qa-admin')
-    capture(admin, 'warden-workbench')
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
     expect(admin.get_by_role('heading', name='需要关注')).to_be_visible()
     capture(admin, 'warden-overview')
@@ -113,6 +154,16 @@ def verify(browser):
     expect(rejected).to_contain_text('缺少有效的回滚措施')
     expect(rejected.get_by_role('button', name='同意')).to_have_count(0)
     capture(admin, 'warden-approvals')
+    owner.goto(task_url)
+    owner.once('dialog', lambda dialog: dialog.accept())
+    owner.get_by_role('button', name='终止').click()
+    expect(owner.get_by_role('region', name='任务状态')).to_contain_text('已终止')
+    expect(owner.get_by_role('button', name='终止')).to_have_count(0)
+    assert owner.request.post(task_endpoint + '/control', data={'action': 'stop'}).status == 409
+    owner.get_by_role('region', name='关联审批').get_by_role('link').click()
+    expect(owner.locator('.approval-record')).to_contain_text('已取消')
+    expect(owner.get_by_role('button', name='同意')).to_have_count(0)
+    print('Stopping a waiting task cancelled its linked pending approval and refused a repeated stop.')
     verified = admin.request.get(f'{base}/api/audit/verify').json()
     assert verified['ok'] and verified['count'] > 0
     assert not errors, errors
