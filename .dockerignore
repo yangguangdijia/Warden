@@ -1,0 +1,9 @@
+.git
+.env
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+.superpowers
+test/browser/.runtime/
+**/__pycache__/
