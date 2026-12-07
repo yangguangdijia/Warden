@@ -4,7 +4,7 @@
 
 把排障、巡检和代码复核交给有明确权限的 Bot。值班人员能看到结论和证据；涉及变更时，审批人能先核对目标、影响和回滚措施，再决定是否放行。
 
-[本地试用](#本地试用) · [云机部署](#云机部署) · [架构与边界](#架构与边界) · [v0.2.3-preview.1 发布说明](docs/releases/v0.2.3-preview.1.md)
+[本地试用](#本地试用) · [云机部署](#云机部署) · [架构与边界](#架构与边界) · [V3 需求评审预览](#v3-需求评审预览) · [v0.2.3-preview.1 发布说明](docs/releases/v0.2.3-preview.1.md)
 
 ![Warden 工作台演示：近期待审批任务和可筛选的 Bot 列表](docs/images/workbench.png)
 
@@ -115,6 +115,25 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 当前是**预览版**。已覆盖独立 PostgreSQL、浏览器和模拟集群中的核心流程；本版未部署到云机。真实 Kubernetes、S1 沙箱、TLS 和高可用需要分别验收。完整 Gym、多租户、企业身份接入与 S2/S3 不在本版范围内。
 
 [安全边界](docs/security.md) · [影子期和审批前检查](docs/shadow-critic.md) · [技能版本](docs/skills.md) · [设计与路线图](docs/design/warden-design-v2.md)
+
+## V3 需求评审预览
+
+**先审需求，不启动 Bot。** 这组后端 API 将需求、方案修订和处理意见单独保存，不进入执行队列。它不包含在上方固定的 `v0.2.3-preview.1` 试用标签中；使用含此改动的源码和可丢弃的 PostgreSQL 17 验证。
+
+| 要做的事 | API 与预期结果 |
+| --- | --- |
+| 提交需求 | `POST /api/v3/requests`：传 `bot`、`input`、`idempotencyKey`，可填 `target`、`environment`。响应包含 `requestId`、`planId`、`revision`、`digest`、`status`。项目成员可提交，未分组的 Bot 仅负责人可提交。 |
+| 看方案及历史 | `GET /api/v3/plans/{id}`：用 `planId` 读取当前方案，`?revision=1` 读取指定版本。仅仍有权的发起人和该版本指派且仍在任的同团队 Bot 负责人可读。其他成员和没有相应权限的平台管理员不能凭链接读取。 |
+| 退回或拒绝 | 指派的独立评审人用本人登录会话 `POST /api/v3/plans/{id}/decisions`，传 `expectedRevision`、`digest`、`idempotencyKey`、`decision`（`return` 或 `reject`）和 `reason`。发起人不能自评，API 令牌不能代人决定。同一有效决定重试不会重复写入；退回为 `changes_requested`，拒绝为终态 `rejected`。 |
+| 提交修订 | 发起人 `POST /api/v3/plans/{id}/revisions`，传 `expectedRevision`、`digest` 和完整的 `input`、`target`、`environment`。返回新版本和摘要，旧版可查，旧版决定返回 `409`。每版有效期 24 小时。修订或补充材料不等于授权。 |
+
+例如提交 `{"bot":"plan-demo","input":"整理本地示例的值班摘要","idempotencyKey":"summary-01"}`。因为目标和环境留空，状态为 `needs_clarification`。本阶段没有项目值班审批人登记，平台不指定替代人，也不向 Bot 负责人或群发待办；发起人仍可查看问题并提交修订。两项明确后，只能指派同团队、启用且不是发起人的当前 Bot 负责人；否则保持 `awaiting_reviewer`。有效指派、退回和拒绝会随审计写入相应站内通知。
+
+站内通知固定指向当时的修订。重复提交相同内容和幂等键不会创建第二份需求；Bot 后来暂停或过期，仍有历史读取权限的发起人也可用原键取回原方案。
+
+**不能批准执行。** 即使有权的独立评审人针对有效待审版本提交 `approve`，也返回 `409 execution_grant_unavailable`，不会记录成功批准、派工、调用业务工具或发放凭据租约。聊天、MCP、任务网络、技能、值守、周期和委派仍沿用原流程；这不是它们的审批开关。前端、部署方式及生产变更边界均未改变。
+
+在只用于测试的数据库设置 `WARDEN_TEST_DATABASE_URL`，从仓库根目录执行 `go test ./core/api -run TestV3Plan -count=1 -v`。测试自己创建隔离 schema、合成账号和 Bot，通过真实 HTTP 登录演练提交、退回、修订和拒绝；若看到 `SKIP`，不能视为数据库验收通过。[候选预览说明](docs/releases/v0.2.4-preview.md)
 
 ## 开发验证
 

@@ -1,0 +1,120 @@
+package plans
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/yangguangdijia/warden/core/tasks"
+	"github.com/yangguangdijia/warden/internal/httpx"
+	"github.com/yangguangdijia/warden/internal/ids"
+)
+
+type Details struct {
+	Input       string `json:"input"`
+	Target      string `json:"target"`
+	Environment string `json:"environment"`
+}
+
+type Submission struct {
+	Details
+	Bot            string `json:"bot"`
+	IdempotencyKey string `json:"idempotencyKey"`
+}
+
+type Expected struct {
+	Revision int    `json:"expectedRevision"`
+	Digest   string `json:"digest"`
+}
+
+type Revision struct {
+	Expected
+	Details
+}
+
+type Decision struct {
+	Expected
+	Decision       string `json:"decision"`
+	Reason         string `json:"reason"`
+	IdempotencyKey string `json:"idempotencyKey"`
+}
+
+type Draft struct {
+	Details
+	Bot           string   `json:"bot"`
+	BotID         string   `json:"botId"`
+	BotVersion    int      `json:"botVersion"`
+	CharterDigest string   `json:"charterDigest"`
+	ReviewerID    string   `json:"reviewerId,omitempty"`
+	Questions     []string `json:"questions"`
+	Steps         []string `json:"steps"`
+}
+
+type Review struct {
+	Decision string    `json:"decision"`
+	Reason   string    `json:"reason"`
+	By       string    `json:"by"`
+	At       time.Time `json:"at"`
+}
+
+type Plan struct {
+	RequestID   string    `json:"requestId"`
+	PlanID      string    `json:"planId"`
+	RequestedBy string    `json:"requestedBy"`
+	Revision    int       `json:"revision"`
+	Digest      string    `json:"digest"`
+	Status      string    `json:"status"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	Draft       Draft     `json:"draft"`
+	Review      *Review   `json:"review,omitempty"`
+}
+
+var keyFormat = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
+var planIDFormat = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func (details *Details) normalize() error {
+	details.Input = strings.TrimSpace(details.Input)
+	details.Target = strings.TrimSpace(details.Target)
+	details.Environment = strings.TrimSpace(details.Environment)
+	if details.Input == "" || utf8.RuneCountInString(details.Input) > tasks.MaxInput ||
+		utf8.RuneCountInString(details.Target) > 256 || utf8.RuneCountInString(details.Environment) > 128 ||
+		strings.ContainsRune(details.Input+details.Target+details.Environment, 0) {
+		return httpx.Errf(400, "invalid_request", "请填写 1–%d 字的需求；目标和环境分别不超过 256、128 字", tasks.MaxInput)
+	}
+	return nil
+}
+
+func checkKey(key string) error {
+	if !keyFormat.MatchString(key) {
+		return httpx.Errf(400, "invalid_key", "幂等键须为 1–96 个字母、数字或 . _ : -")
+	}
+	return nil
+}
+
+func (expected Expected) check(plan *Plan) error {
+	if expected.Revision != plan.Revision || expected.Digest != plan.Digest {
+		return httpx.Errf(409, "stale_plan", "方案版本或摘要已过时，请重新读取")
+	}
+	return nil
+}
+
+func (draft Draft) questions() []string {
+	questions := []string{}
+	if draft.Target == "" {
+		questions = append(questions, "本次需求的具体目标是什么？")
+	}
+	if draft.Environment == "" {
+		questions = append(questions, "本次需求涉及哪个环境？")
+	}
+	return questions
+}
+
+func digestOf(parts ...any) (string, error) {
+	data, err := json.Marshal(parts)
+	if err != nil {
+		return "", err
+	}
+	return ids.SHA256(string(data)), nil
+}

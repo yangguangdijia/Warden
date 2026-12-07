@@ -1,0 +1,429 @@
+package api_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/yangguangdijia/warden/core/api"
+	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/modelgw"
+	"github.com/yangguangdijia/warden/core/plans"
+	"github.com/yangguangdijia/warden/internal/audit"
+	"github.com/yangguangdijia/warden/internal/httpx"
+	"github.com/yangguangdijia/warden/internal/ids"
+	"github.com/yangguangdijia/warden/internal/testdb"
+)
+
+type planFixture struct {
+	pool        *pgxpool.Pool
+	core        *api.Server
+	server      *httptest.Server
+	targetCalls atomic.Int64
+}
+
+func newPlanFixture(test *testing.T) *planFixture {
+	test.Helper()
+	fixture := &planFixture{pool: testdb.Open(test)}
+	target := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		fixture.targetCalls.Add(1)
+		http.Error(response, "unexpected gateway call", http.StatusServiceUnavailable)
+	}))
+	test.Cleanup(target.Close)
+	fixture.core = api.New(fixture.pool, modelgw.New(fixture.pool, nil), httpx.NewClient(target.URL, "synthetic", time.Second), nil, false)
+	fixture.server = httptest.NewServer(fixture.core.Handler())
+	test.Cleanup(fixture.server.Close)
+	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"demo"}}
+	owner := testdb.User(test, fixture.pool, "owner", "orders", nil, scope)
+	testdb.User(test, fixture.pool, "requester", "orders", nil, scope)
+	testdb.User(test, fixture.pool, "teammate", "orders", nil, scope)
+	testdb.User(test, fixture.pool, "admin", "other", []string{"admin"}, scope)
+	hash, err := bcrypt.GenerateFromPassword([]byte("synthetic-test-only"), bcrypt.MinCost)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE users SET password_hash=$1`, string(hash)); err != nil {
+		test.Fatal(err)
+	}
+	testdb.Bot(test, fixture.pool, testdb.BotSpec{Name: "plan-demo", Role: "k8s-troubleshooter", OwnerID: owner, Team: "orders",
+		Charter: testdb.NewCharter("plan-demo", "owner", "k8s-troubleshooter", scope, []string{"k8s.read.*"})})
+	return fixture
+}
+
+type planResponse struct {
+	plans.Plan
+	Error *httpx.Error `json:"error"`
+}
+
+func (fixture *planFixture) call(client *http.Client, method, path, token string, body any) (int, planResponse, error) {
+	var result planResponse
+	var payload bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&payload).Encode(body); err != nil {
+			return 0, result, err
+		}
+	}
+	request, err := http.NewRequest(method, fixture.server.URL+path, &payload)
+	if err != nil {
+		return 0, result, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, result, err
+	}
+	defer response.Body.Close()
+	err = json.NewDecoder(response.Body).Decode(&result)
+	return response.StatusCode, result, err
+}
+
+func (fixture *planFixture) check(test *testing.T, client *http.Client, method, path string, body any, status int, code string) plans.Plan {
+	test.Helper()
+	actual, result, err := fixture.call(client, method, path, "", body)
+	if err != nil || actual != status || (code != "" && (result.Error == nil || result.Error.Code != code)) {
+		test.Fatalf("%s %s: HTTP %d, error %+v (%v); want %d %s", method, path, actual, result.Error, err, status, code)
+	}
+	return result.Plan
+}
+
+func (fixture *planFixture) login(test *testing.T, username string) *http.Client {
+	test.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	client := &http.Client{Jar: jar}
+	fixture.check(test, client, "POST", "/api/login", map[string]string{"username": username, "password": "synthetic-test-only"}, 200, "")
+	return client
+}
+
+func (fixture *planFixture) assertNoExecution(test *testing.T) {
+	test.Helper()
+	var effects int
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM tasks)+(SELECT count(*) FROM task_steps)+
+		(SELECT count(*) FROM approvals)+(SELECT count(*) FROM tool_calls)+(SELECT count(*) FROM credential_leases)+
+		(SELECT count(*) FROM sandboxes)+(SELECT count(*) FROM usage_ledger)`).Scan(&effects); err != nil {
+		test.Fatal(err)
+	}
+	if effects != 0 || fixture.targetCalls.Load() != 0 {
+		test.Fatalf("execution side effects: %d rows, %d gateway calls", effects, fixture.targetCalls.Load())
+	}
+}
+
+func TestV3PlanReviewFlow(test *testing.T) {
+	fixture := newPlanFixture(test)
+	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
+	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "admin")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核实订单汇总", Target: "一组汇总", Environment: "本地"}, IdempotencyKey: "request-1"}
+	fixture.check(test, http.DefaultClient, "POST", "/api/v3/requests", input, 401, "unauthenticated")
+	fixture.check(test, outsider, "POST", "/api/v3/requests", input, 404, "bot_not_found")
+	first := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	path := "/api/v3/plans/" + first.PlanID
+	if first.Status != "pending_review" || len(first.Draft.Questions) != 0 || first.Draft.Steps == nil || len(first.Draft.Steps) != 0 ||
+		first.RequestID == "" || first.PlanID == "" || first.Revision != 1 || len(first.Digest) != 64 || first.Draft.BotVersion != 1 {
+		test.Fatalf("initial draft: %+v", first)
+	}
+	dedup := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	if dedup.RequestID != first.RequestID || dedup.Digest != first.Digest {
+		test.Fatalf("duplicate intake changed identity: %+v", dedup)
+	}
+	modified := input
+	modified.Input = "不同需求"
+	fixture.check(test, requester, "POST", "/api/v3/requests", modified, 409, "key_conflict")
+	fixture.check(test, owner, "GET", path, nil, 200, "")
+	fixture.check(test, teammate, "GET", path, nil, 404, "plan_not_found")
+	fixture.check(test, outsider, "GET", path+"?revision=1", nil, 404, "plan_not_found")
+	fixture.check(test, requester, "GET", path+"?revision=0", nil, 400, "invalid_revision")
+	fixture.assertNoExecution(test)
+
+	expected := plans.Expected{Revision: 1, Digest: first.Digest}
+	decision := plans.Decision{Expected: expected, Decision: "return", Reason: "请指定环境和目标", IdempotencyKey: "clarify-1"}
+	fixture.check(test, requester, "POST", path+"/decisions", decision, 403, "not_reviewer")
+	fixture.check(test, outsider, "POST", path+"/decisions", decision, 404, "plan_not_found")
+	fixture.check(test, owner, "POST", path+"/decisions", map[string]any{"decision": "reject", "reviewerId": first.Draft.ReviewerID}, 400, "bad_request")
+	token, err := api.CreateToken(test.Context(), fixture.core, "owner", "synthetic", 1)
+	if err != nil {
+		test.Fatal(err)
+	}
+	status, denied, err := fixture.call(owner, "POST", path+"/decisions", token, decision)
+	if err != nil || status != 403 || denied.Error == nil || denied.Error.Code != "human_session_required" {
+		test.Fatalf("bearer plus valid cookie must not vote: %d %+v %v", status, denied, err)
+	}
+	const duplicates = 8
+	var group sync.WaitGroup
+	errors := make(chan error, duplicates)
+	for range duplicates {
+		group.Go(func() {
+			code, result, err := fixture.call(owner, "POST", path+"/decisions", "", decision)
+			if err != nil || code != 200 || result.Status != "changes_requested" || result.Review == nil || result.Review.Reason != decision.Reason {
+				errors <- fmt.Errorf("duplicate decision: %d %+v %v", code, result, err)
+			}
+		})
+	}
+	group.Wait()
+	close(errors)
+	for failure := range errors {
+		test.Error(failure)
+	}
+	changed := decision
+	changed.Reason = "不同原因"
+	fixture.check(test, owner, "POST", path+"/decisions", changed, 409, "key_conflict")
+	fixture.assertNoExecution(test)
+
+	revision := plans.Revision{Expected: expected, Details: plans.Details{Input: input.Input, Target: "订单汇总", Environment: "隔离演练"}}
+	fixture.check(test, owner, "POST", path+"/revisions", revision, 403, "not_requester")
+	second := fixture.check(test, requester, "POST", path+"/revisions", revision, 201, "")
+	if second.Status != "pending_review" || second.Revision != 2 || second.Digest == first.Digest || second.Draft.Target != revision.Target ||
+		second.PlanID != first.PlanID || second.RequestID != first.RequestID || len(second.Draft.Questions) != 0 {
+		test.Fatalf("revised draft: %+v", second)
+	}
+	fixture.check(test, requester, "POST", path+"/revisions", revision, 409, "stale_plan")
+	fixture.check(test, owner, "POST", path+"/decisions", decision, 409, "stale_plan")
+	prior := fixture.check(test, requester, "GET", path+"?revision=1", nil, 200, "")
+	if prior.Digest != first.Digest || prior.Draft.Target != input.Target || prior.Status != "changes_requested" || prior.Review == nil || prior.Review.By != first.Draft.ReviewerID {
+		test.Fatalf("original submission or review changed: %+v", prior)
+	}
+	var firstLink string
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT link FROM notifications WHERE user_id=$1 AND kind='plan' ORDER BY created_at LIMIT 1`,
+		first.Draft.ReviewerID).Scan(&firstLink); err != nil {
+		test.Fatal(err)
+	}
+	fromNotification := fixture.check(test, owner, "GET", firstLink, nil, 200, "")
+	if fromNotification.Revision != 1 || fromNotification.Digest != first.Digest {
+		test.Fatalf("old notification opened another revision: %s => %d", firstLink, fromNotification.Revision)
+	}
+	decision.Expected = plans.Expected{Revision: 2, Digest: second.Digest}
+	decision.Decision, decision.Reason, decision.IdempotencyKey = "approve", "", "approve-2"
+	fixture.check(test, owner, "POST", path+"/decisions", decision, 409, "execution_grant_unavailable")
+	stillPending := fixture.check(test, requester, "GET", path, nil, 200, "")
+	if stillPending.Review != nil || stillPending.Status != "pending_review" {
+		test.Fatalf("failed grant left a decision: %+v", stillPending)
+	}
+	fixture.assertNoExecution(test)
+	decision.Decision, decision.Reason, decision.IdempotencyKey = "reject", "不再需要处理", "reject-2"
+	final := fixture.check(test, owner, "POST", path+"/decisions", decision, 200, "")
+	if final.Status != "rejected" || final.Review == nil || final.Review.By != first.Draft.ReviewerID {
+		test.Fatalf("rejected plan: %+v", final)
+	}
+	revision.Expected = decision.Expected
+	fixture.check(test, requester, "POST", path+"/revisions", revision, 409, "plan_closed")
+	var requests, revisions, decisions, notes, entries, leaks int
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM plan_requests),(SELECT count(*) FROM plan_revisions),
+		(SELECT count(*) FROM plan_decisions),(SELECT count(*) FROM notifications WHERE kind='plan'),
+		(SELECT count(*) FROM audit_log WHERE target=$1),(SELECT count(*) FROM audit_log WHERE detail::text LIKE '%订单汇总%')`, "plan:"+first.PlanID).
+		Scan(&requests, &revisions, &decisions, &notes, &entries, &leaks); err != nil ||
+		requests != 1 || revisions != 2 || decisions != 2 || notes != 4 || entries != 4 || leaks != 0 {
+		test.Fatalf("persisted request/revisions/decisions/notifications/audits/leaks: %d/%d/%d/%d/%d/%d, %v", requests, revisions, decisions, notes, entries, leaks, err)
+	}
+	verified, err := audit.Verify(test.Context(), fixture.pool)
+	if err != nil || !verified.OK {
+		test.Fatalf("audit chain: %+v %v", verified, err)
+	}
+	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanRollbackAndRevocation(test *testing.T) {
+	fixture := newPlanFixture(test)
+	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "演练核对", Target: "汇总", Environment: "测试"}, IdempotencyKey: "atomic-1"}
+	exec := func(statement string, args ...any) {
+		test.Helper()
+		if _, err := fixture.pool.Exec(test.Context(), statement, args...); err != nil {
+			test.Fatal(err)
+		}
+	}
+	blockInbox := `ALTER TABLE notifications ADD CONSTRAINT no_new_plan_notes CHECK (kind<>'plan') NOT VALID`
+	openInbox := `ALTER TABLE notifications DROP CONSTRAINT no_new_plan_notes`
+	exec(blockInbox)
+	fixture.check(test, requester, "POST", "/api/v3/requests", input, 500, "internal")
+	var count int
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM plan_requests)+(SELECT count(*) FROM plan_revisions)+(SELECT count(*) FROM audit_log WHERE action LIKE 'plan.%')`).Scan(&count); err != nil || count != 0 {
+		test.Fatalf("failed request did not roll back: %d %v", count, err)
+	}
+	exec(openInbox)
+	plan := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	path := "/api/v3/plans/" + plan.PlanID
+	decision := plans.Decision{Expected: plans.Expected{Revision: 1, Digest: plan.Digest}, Decision: "reject", Reason: "停止", IdempotencyKey: "atomic-decision"}
+	exec(blockInbox)
+	fixture.check(test, owner, "POST", path+"/decisions", decision, 500, "internal")
+	stillPending := fixture.check(test, requester, "GET", path, nil, 200, "")
+	if stillPending.Review != nil || stillPending.Status != "pending_review" {
+		test.Fatalf("failed decision was persisted: %+v", stillPending)
+	}
+	exec(openInbox)
+	exec(`UPDATE users SET team='elsewhere' WHERE username='requester'`)
+	fixture.check(test, requester, "GET", path, nil, 404, "plan_not_found")
+	exec(`UPDATE bots SET owner_id=(SELECT id FROM users WHERE username='teammate') WHERE name='plan-demo'`)
+	fixture.check(test, owner, "POST", path+"/decisions", decision, 404, "plan_not_found")
+	fixture.check(test, fixture.login(test, "teammate"), "GET", path, nil, 404, "plan_not_found")
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE plan_revisions SET digest='changed'`); err == nil {
+		test.Fatal("stored revision was mutable")
+	}
+	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanExpiryAndRestart(test *testing.T) {
+	fixture := newPlanFixture(test)
+	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核对", Target: "订单", Environment: "测试"}, IdempotencyKey: "live"}
+	live := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	var planID, requestID, digest string
+	past := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	err := pgx.BeginFunc(test.Context(), fixture.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(test.Context(), `INSERT INTO plan_requests(requested_by,bot_id,team,current_revision,idempotency_key,submission_digest)
+			SELECT requested_by,bot_id,team,1,'expired',submission_digest FROM plan_requests WHERE id=$1 RETURNING id,plan_id`, live.RequestID).
+			Scan(&requestID, &planID); err != nil {
+			return err
+		}
+		data, err := json.Marshal([]any{requestID, planID, live.RequestedBy, 1, past, live.Draft})
+		if err != nil {
+			return err
+		}
+		digest = ids.SHA256(string(data))
+		_, err = tx.Exec(test.Context(), `INSERT INTO plan_revisions(plan_id,revision,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,digest,expires_at,created_at)
+			SELECT $1,1,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,$2,$3,$3::timestamptz-interval '24 hours'
+			FROM plan_revisions WHERE plan_id=$4 AND revision=1`, planID, digest, past, live.PlanID)
+		return err
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	fixture.server.Close()
+	fixture.server = httptest.NewServer(api.New(fixture.pool, modelgw.New(fixture.pool, nil), nil, nil, false).Handler())
+	test.Cleanup(fixture.server.Close)
+	path := "/api/v3/plans/" + planID
+	expired := fixture.check(test, requester, "GET", path, nil, 200, "")
+	if expired.Status != "expired" || expired.Review != nil || expired.Digest != digest {
+		test.Fatalf("expired snapshot after restart: %+v", expired)
+	}
+	for _, action := range []string{"return", "reject", "approve"} {
+		fixture.check(test, owner, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: 1, Digest: digest},
+			Decision: action, Reason: "已到期", IdempotencyKey: action}, 409, "plan_closed")
+	}
+	next := fixture.check(test, requester, "POST", path+"/revisions", plans.Revision{Details: input.Details, Expected: plans.Expected{Revision: 1, Digest: digest}}, 201, "")
+	if next.Status != "pending_review" || next.Revision != 2 || next.Digest == digest {
+		test.Fatalf("new revision needs its own review: %+v", next)
+	}
+	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanUnassignedReviewers(test *testing.T) {
+	fixture := newPlanFixture(test)
+	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
+	outsider := fixture.login(test, "admin")
+	makeInput := func(key, target, environment string) plans.Submission {
+		return plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "合成值班摘要", Target: target, Environment: environment}, IdempotencyKey: key}
+	}
+	assertHeld := func(client *http.Client, plan plans.Plan, status string) {
+		test.Helper()
+		if plan.Status != status || plan.Draft.ReviewerID != "" {
+			test.Errorf("expected unassigned %s, got %s, reviewer %q", status, plan.Status, plan.Draft.ReviewerID)
+		}
+		path := "/api/v3/plans/" + plan.PlanID
+		fixture.check(test, client, "GET", path, nil, 200, "")
+		for _, decision := range []string{"reject", "return", "approve"} {
+			fixture.check(test, client, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: 1, Digest: plan.Digest},
+				Decision: decision, Reason: "本人代批不生效", IdempotencyKey: decision}, 403, "not_reviewer")
+		}
+		var notes, reviewers, audits int
+		if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM notifications WHERE link=$1),
+			(SELECT count(reviewer_id) FROM plan_revisions WHERE plan_id=$2),(SELECT count(*) FROM audit_log WHERE target=$3)`,
+			path+"?revision=1", plan.PlanID, "plan:"+plan.PlanID).Scan(&notes, &reviewers, &audits); err != nil || notes != 0 || reviewers != 0 || audits != 1 {
+			test.Errorf("unassigned notes/reviewers/audits: %d/%d/%d, %v", notes, reviewers, audits, err)
+		}
+	}
+	ownPlan := fixture.check(test, owner, "POST", "/api/v3/requests", makeInput("self", "示例", "测试"), 201, "")
+	assertHeld(owner, ownPlan, "awaiting_reviewer")
+	ambiguous := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("unclear", "", ""), 201, "")
+	assertHeld(requester, ambiguous, "needs_clarification")
+	if len(ambiguous.Draft.Questions) != 2 {
+		test.Errorf("missing clarification questions: %+v", ambiguous.Draft)
+	}
+	fixture.check(test, owner, "GET", "/api/v3/plans/"+ambiguous.PlanID, nil, 404, "plan_not_found")
+	revision := plans.Revision{Expected: plans.Expected{Revision: 1, Digest: ambiguous.Digest}, Details: makeInput("", "示例", "本地").Details}
+	resolved := fixture.check(test, requester, "POST", "/api/v3/plans/"+ambiguous.PlanID+"/revisions", revision, 201, "")
+	if resolved.Status != "pending_review" || resolved.Draft.ReviewerID == "" || resolved.Review != nil {
+		test.Fatalf("clarification must start a new non-executing review: %+v", resolved)
+	}
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE bots SET owner_id=(SELECT id FROM users WHERE username='admin') WHERE name='plan-demo'`); err != nil {
+		test.Fatal(err)
+	}
+	crossTeam := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross", "示例", "本地"), 201, "")
+	assertHeld(requester, crossTeam, "awaiting_reviewer")
+	unfinished := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross-unknown", "", "本地"), 201, "")
+	assertHeld(requester, unfinished, "needs_clarification")
+	for _, plan := range []plans.Plan{crossTeam, unfinished, resolved} {
+		fixture.check(test, outsider, "GET", "/api/v3/plans/"+plan.PlanID, nil, 404, "plan_not_found")
+	}
+	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanIntakeReplayAfterBotChange(test *testing.T) {
+	fixture := newPlanFixture(test)
+	requester := fixture.login(test, "requester")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "重投同一需求", Target: "摘要", Environment: "合成"}, IdempotencyKey: "first"}
+	const duplicates = 5
+	var group sync.WaitGroup
+	responses := make(chan planResponse, duplicates)
+	for range duplicates {
+		group.Go(func() {
+			status, response, err := fixture.call(requester, "POST", "/api/v3/requests", "", input)
+			if err != nil || status != 201 {
+				test.Errorf("concurrent intake: %d %+v %v", status, response.Error, err)
+			}
+			responses <- response
+		})
+	}
+	group.Wait()
+	close(responses)
+	var first plans.Plan
+	for response := range responses {
+		if first.PlanID == "" {
+			first = response.Plan
+		} else if response.PlanID != first.PlanID || response.Digest != first.Digest {
+			test.Fatalf("same submission was not deduplicated")
+		}
+	}
+	for _, modification := range []string{`UPDATE bots SET status='paused'`, `UPDATE bots SET status='running', expires_at=now()-interval '1 hour'`} {
+		if _, err := fixture.pool.Exec(test.Context(), modification); err != nil {
+			test.Fatal(err)
+		}
+		replayed := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+		if replayed.PlanID != first.PlanID || replayed.Digest != first.Digest {
+			test.Fatalf("replay lost original plan: %+v", replayed)
+		}
+		newRequest := input
+		newRequest.IdempotencyKey = "new"
+		fixture.check(test, requester, "POST", "/api/v3/requests", newRequest, 409, "bot_unavailable")
+		conflict := input
+		conflict.Target = "另一个目标"
+		fixture.check(test, requester, "POST", "/api/v3/requests", conflict, 409, "key_conflict")
+		conflict = input
+		conflict.Bot = "another-bot"
+		fixture.check(test, requester, "POST", "/api/v3/requests", conflict, 409, "key_conflict")
+	}
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE users SET team='other' WHERE username='requester'`); err != nil {
+		test.Fatal(err)
+	}
+	fixture.check(test, requester, "POST", "/api/v3/requests", input, 404, "plan_not_found")
+	var count int
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM plan_requests)+(SELECT count(*) FROM plan_revisions)+
+		(SELECT count(*) FROM notifications)+(SELECT count(*) FROM audit_log WHERE action='plan.revision.create')`).Scan(&count); err != nil || count != 4 {
+		test.Fatalf("expected one request, revision, notice and audit entry: %d %v", count, err)
+	}
+	fixture.assertNoExecution(test)
+}
