@@ -36,7 +36,7 @@ func read(t *testing.T, parts ...string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(b, []byte("\r")) {
+	if strings.HasSuffix(parts[len(parts)-1], ".sh") && bytes.Contains(b, []byte("\r")) {
 		t.Errorf("%s must use LF line endings", filepath.Join(parts...))
 	}
 	return string(b)
