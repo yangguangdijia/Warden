@@ -230,6 +230,7 @@ func (s *Server) Handler() http.Handler {
 	api.Handle("GET /api/sandboxes", h(s.listSandboxes))
 	api.Handle("GET /api/sandbox-sessions/{id}/cast", h(s.getCast))
 	api.Handle("GET /api/models", h(s.modelsUsage))
+	modelGovernanceRoutes(api, modelGovernanceDB{pool: s.pool, gateway: s.models})
 	api.Handle("GET /api/audit", h(s.listAudit))
 	api.Handle("GET /api/audit/verify", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		if !u.Has("admin") && !u.Has("security") && !u.Has("auditor") {
