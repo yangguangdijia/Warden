@@ -266,9 +266,8 @@ func (s *Server) Handler() http.Handler {
 	s.watchRoutes(mux, api)
 	s.insightRoutes(api)
 	api.Handle("POST /api/estop", h(s.estop))
-	api.Handle("POST /mcp", h(s.mcp))
 	mux.Handle("/api/", s.requireUser(api))
-	mux.Handle("/mcp", s.requireUser(api))
+	mux.Handle("/mcp", s.requireUser(s.mcpHandler()))
 	if s.web != nil {
 		files := http.FileServerFS(s.web)
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

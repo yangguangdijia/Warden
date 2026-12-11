@@ -110,7 +110,7 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 - **core** 提供工作台、审批、任务调度和模型网关，任务与审计记录存入 PostgreSQL。
 - **工具网关** 按请求人、Bot 负责人和 Charter 的共同权限检查资源范围，再按风险决定是否放行。模型只提出意图，不直接调用目标系统。
 - **可选模型**通过 `WARDEN_MODELS` 接入 OpenAI 兼容端点；留空使用基于角色预案的离线模型。离线结果用于演示和测试，不代表通用模型能力。
-- **自动化入口**包括 REST、Webhook 和 MCP。MCP 可按账号权限派发任务和查看结果，不提供审批操作。
+- **自动化入口**包括 REST、Webhook 和 MCP。MCP 提供按账号权限过滤的只读观察；直接派发受 P0 闸门阻断，不提供审批或命令执行。
 
 当前是**预览版**。已覆盖独立 PostgreSQL、浏览器和模拟集群中的核心流程；本版未部署到云机。真实 Kubernetes、S1 沙箱、TLS 和高可用需要分别验收。完整 Gym、多租户、企业身份接入与 S2/S3 不在本版范围内。
 
@@ -141,6 +141,12 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 - **旁路封口**：`tasks.Insert` 强制要求有效 `grant_id`；聊天（`postMessage`）、直接任务入口（`CreateTask`）、MCP（`delegate_task` / `dispatch_mission`）、任务网络（`missions.Create`）、技能派发（`skills.Dispatch`）、周期任务（`schedules.Tick`）、值守派工（`watch.process`）和协作委派（`bot.delegate`）均已关闭直接无授权入队。
 
 在只用于测试的数据库设置 `WARDEN_TEST_DATABASE_URL`，从仓库根目录执行 `go test ./... -count=1 -v`。若输出中出现 `SKIP`（例如 `WARDEN_TEST_DATABASE_URL not set`），不可视为 PostgreSQL 17 实库验收通过。详见[未发布说明：P0 执行授权闭环](docs/releases/unreleased-p0-execution-grant.md)与[候选预览说明](docs/releases/v0.2.4-preview.md)。
+
+### MCP 接入（未发布分支）
+
+将支持 Streamable HTTP 的 MCP 客户端指向 `http://<warden-host>/mcp`，使用 Warden API token 的 `Authorization: Bearer <token>`，或使用已有登录会话 cookie。生产环境应通过可信 TLS 终止保护令牌。所有 POST、GET、DELETE 均需认证，SDK 会话绑定创建者的用户 ID；30 分钟空闲过期后需重新连接。
+
+`list_bots`、`match_bots`、`get_mission`、`get_task`、`list_approvals` 仅按当前用户权限观察。`dispatch_mission` 和 `delegate_task` 保留兼容名称，但始终返回 `direct_dispatch_blocked`；审批决策及命令执行不通过 MCP 暴露。协议版本由官方 SDK 协商，未启用 SSE 事件重放。依赖固定为 `github.com/modelcontextprotocol/go-sdk v1.9.1`，许可处于 MIT 向 Apache-2.0 过渡期，详见[未发布说明](docs/releases/unreleased-p1-mcp-sdk.md)。
 
 ## 开发验证
 

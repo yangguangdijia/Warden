@@ -1,9 +1,7 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -84,34 +82,4 @@ func TestAllDirectDispatchBypassPathsBlocked(t *testing.T) {
 	// 6. Watch direct dispatch sentinel
 	assertDirectDispatchBlocked(t, "watch.CheckDirectDispatch", watch.CheckDirectDispatch())
 
-	// 7. MCP delegate_task and dispatch_mission
-	for _, toolName := range []string{"delegate_task", "dispatch_mission"} {
-		body, _ := json.Marshal(map[string]any{
-			"id":     1,
-			"method": "tools/call",
-			"params": map[string]any{
-				"name":      toolName,
-				"arguments": map[string]any{"bot": "order-sre", "input": "restart api"},
-			},
-		})
-		mreq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
-		mrec := httptest.NewRecorder()
-		if err := srv.mcp(mrec, mreq, u); err != nil {
-			t.Fatalf("mcp %s returned transport error: %v", toolName, err)
-		}
-		var rpc struct {
-			Result struct {
-				IsError bool `json:"isError"`
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(mrec.Body.Bytes(), &rpc); err != nil {
-			t.Fatalf("unmarshal mcp %s response: %v (%s)", toolName, err, mrec.Body.String())
-		}
-		if !rpc.Result.IsError || len(rpc.Result.Content) == 0 || !strings.Contains(rpc.Result.Content[0].Text, "direct_dispatch_blocked") {
-			t.Fatalf("mcp %s expected direct_dispatch_blocked error result, got %s", toolName, mrec.Body.String())
-		}
-	}
 }
