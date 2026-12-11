@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/redact"
@@ -93,6 +94,7 @@ func CleanRef(r Ref) Ref {
 type Spec struct {
 	BotID, RequestedBy, Source, Input                       string
 	Title, ConversationID, MissionID, DelegatedBy, SignalID string
+	GrantID                                                 string
 	Actor, OnBehalfOf                                       string
 	BotVersion, Depth                                       int
 	DependsOn                                               []string
@@ -113,7 +115,11 @@ func nullable(s string) any {
 }
 
 // Insert creates the task inside tx, records its "created" event and audits it.
+// Under P0 execution governance, every task MUST carry a valid, active/issued ExecutionGrant.
 func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
+	if !grants.IsUUID(s.GrantID) {
+		return "", grants.GrantRequiredError()
+	}
 	input := strings.TrimSpace(s.Input)
 	if input == "" || len([]rune(input)) > MaxInput {
 		return "", httpx.Errf(http.StatusBadRequest, "bad_input", "任务内容不能为空且不超过 %d 字", MaxInput)
@@ -127,6 +133,9 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	if s.Source == "watch" && s.IntentInput == nil {
 		return "", httpx.Errf(400, "bad_input", "值守任务缺少可信意图文本")
 	}
+	if tx == nil {
+		return "", httpx.Errf(http.StatusInternalServerError, "tx_required", "任务入队必须在数据库事务中执行")
+	}
 	if err := tx.QueryRow(ctx, `SELECT b.name, b.current_version, u.username FROM bots b, users u WHERE b.id=$1 AND u.id=$2`,
 		s.BotID, s.RequestedBy).Scan(&botName, &current, &requester); err != nil {
 		return "", httpx.Errf(http.StatusNotFound, "not_found", "Bot 或发起人不存在")
@@ -134,6 +143,18 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	version := s.BotVersion
 	if version == 0 {
 		version = current
+	}
+	var grantValid bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM execution_grants
+		WHERE id=$1 AND bot_id=$2 AND bot_version=$3 AND requested_by=$4
+		  AND task_id IS NULL AND status IN ('issued','active')
+		  AND revoked_at IS NULL AND expires_at > clock_timestamp() AND executions_used < max_executions
+	)`, s.GrantID, s.BotID, version, s.RequestedBy).Scan(&grantValid); err != nil {
+		return "", err
+	}
+	if !grantValid {
+		return "", grants.GrantRequiredError()
 	}
 	status := "queued"
 	if len(s.DependsOn) > 0 {
@@ -156,14 +177,14 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 		return "", httpx.Errf(http.StatusBadRequest, "bad_input", "任务内容不能为空且不超过 %d 字", MaxInput)
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO tasks(bot_id, bot_version, conversation_id, requested_by, source, title, input, status,
-		mission_id, depends_on, delegated_by, depth, trust_cap, scope_cap, context, signal_id, intent_input)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text[]::uuid[],$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
+		mission_id, depends_on, delegated_by, depth, trust_cap, scope_cap, context, signal_id, intent_input, grant_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text[]::uuid[],$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
 		s.BotID, version, nullable(s.ConversationID), s.RequestedBy, s.Source, title, input, status,
-		nullable(s.MissionID), deps, nullable(s.DelegatedBy), s.Depth, s.TrustCap, scopeCap, refs, nullable(s.SignalID), s.IntentInput).Scan(&id); err != nil {
+		nullable(s.MissionID), deps, nullable(s.DelegatedBy), s.Depth, s.TrustCap, scopeCap, refs, nullable(s.SignalID), s.IntentInput, s.GrantID).Scan(&id); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id, kind, data) VALUES ($1,'created',$2)`, id,
-		map[string]any{"by": requester, "source": s.Source, "status": status}); err != nil {
+		map[string]any{"by": requester, "source": s.Source, "status": status, "grantId": s.GrantID}); err != nil {
 		return "", err
 	}
 	actor, behalf := s.Actor, s.OnBehalfOf
@@ -173,7 +194,7 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	if behalf == "" && !strings.HasPrefix(actor, "user:") {
 		behalf = requester
 	}
-	detail := map[string]any{"bot": botName, "version": version, "source": s.Source, "input": input}
+	detail := map[string]any{"bot": botName, "version": version, "source": s.Source, "input": input, "grantId": s.GrantID}
 	for k, v := range map[string]string{"mission": s.MissionID, "delegatedBy": s.DelegatedBy, "signal": s.SignalID} {
 		if v != "" {
 			detail[k] = v

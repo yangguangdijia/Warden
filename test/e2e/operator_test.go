@@ -110,32 +110,25 @@ func TestOperatorFlow(t *testing.T) {
 	if dec.Status != "approved" {
 		t.Fatalf("审批状态 %s", dec.Status)
 	}
-	for _, relay := range []bool{false, true} {
-		var created struct {
-			Mission struct {
-				ID    string
-				Tasks []struct {
-					ID, Status string
-					DependsOn  []string
-				}
-			}
-		}
-		applicant.call(t, "POST", "/api/missions", object{"input": "只读检查 order 命名空间 Pod 状态", "tasks": []object{{"bot": name}, {"bot": name}}, "relay": relay}, "", 201, &created)
-		m := created.Mission
-		if len(m.Tasks) != 2 || m.ID == "" {
-			t.Fatal("任务网络未返回两个子任务")
-		}
-		if relay && (len(m.Tasks[1].DependsOn) != 1 || m.Tasks[1].DependsOn[0] != m.Tasks[0].ID || m.Tasks[1].Status != "blocked") {
-			t.Fatal("接力任务没有等待上游")
-		}
-		if !relay && m.Tasks[1].Status != "queued" {
-			t.Fatal("并行任务未入队")
-		}
-		var detail struct{ Tasks []object }
-		applicant.call(t, "GET", "/api/missions/"+m.ID, nil, "", 200, &detail)
-		if len(detail.Tasks) != 2 {
-			t.Fatal("任务网络详情不完整")
-		}
+	var plan struct {
+		PlanID   string `json:"planId"`
+		Revision int    `json:"revision"`
+		Digest   string `json:"digest"`
+		Status   string `json:"status"`
+	}
+	admin.call(t, "POST", "/api/v3/requests", object{"bot": name, "input": "只读检查 order 命名空间 Pod 状态", "target": "lab/order", "environment": "test", "steps": []string{"k8s.read.pods"}, "idempotencyKey": name}, "", 201, &plan)
+	if plan.Status != "pending_review" || plan.PlanID == "" || plan.Digest == "" {
+		t.Fatalf("invalid plan: %+v", plan)
+	}
+	decision := object{"expectedRevision": plan.Revision, "digest": plan.Digest, "decision": "approve", "idempotencyKey": name, "grant": object{"stepAllowlist": []string{"k8s.read.pods"}, "maxExecutions": 1}}
+	admin.call(t, "POST", "/api/v3/plans/"+plan.PlanID+"/decisions", decision, "", 403, nil)
+	var approved struct {
+		TaskID string                      `json:"taskId"`
+		Grant  struct{ ID, TaskID string } `json:"grant"`
+	}
+	applicant.call(t, "POST", "/api/v3/plans/"+plan.PlanID+"/decisions", decision, "", 200, &approved)
+	if approved.TaskID == "" || approved.Grant.ID == "" || approved.Grant.TaskID != approved.TaskID {
+		t.Fatalf("missing grant/task binding: %+v", approved)
 	}
 	var rule struct {
 		HookPath, Token string
@@ -162,24 +155,18 @@ func TestOperatorFlow(t *testing.T) {
 		return reply.Outcomes[0]
 	}
 	one := hook("1", "f1")
-	if one.TaskID == "" || one.Status != "dispatched" {
-		t.Fatalf("未派工: %s", one.Status)
+	if one.TaskID != "" || one.Status != "blocked" || one.SignalID == "" {
+		t.Fatalf("ungranted signal was not blocked: %+v", one)
 	}
-	if replay := hook("1", "f1"); !replay.Duplicate || replay.TaskID != one.TaskID {
-		t.Fatal("重投产生不同任务")
-	}
-	if d := hook("2", "f1"); d.Status != "deduplicated" {
-		t.Fatalf("相同指纹应去重: %s", d.Status)
-	}
-	if hook("3", "f2").Status != "dispatched" || hook("4", "f3").Status != "rate_limited" {
-		t.Fatal("每小时派工上限未生效")
+	if replay := hook("1", "f1"); !replay.Duplicate || replay.SignalID != one.SignalID || replay.TaskID != "" {
+		t.Fatal("blocked signal replay changed identity or created a task")
 	}
 	var digest struct{ Hours int }
 	applicant.call(t, "GET", "/api/digest?hours=24", nil, "", 200, &digest)
 	if digest.Hours != 24 {
 		t.Fatalf("晨报窗口 %d", digest.Hours)
 	}
-	applicant.call(t, "POST", "/api/tasks/"+one.TaskID+"/control", object{"action": "pause"}, "", 200, nil)
+	applicant.call(t, "POST", "/api/tasks/"+approved.TaskID+"/control", object{"action": "pause"}, "", 200, nil)
 	var report struct {
 		Interventions int
 		ByBot         []object
