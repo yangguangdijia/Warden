@@ -91,6 +91,16 @@ func Event(ctx context.Context, pool *pgxpool.Pool, taskID, kind string, step *i
 	if data == nil {
 		data = map[string]any{}
 	}
+	if trace := httpx.TraceIDFromContext(ctx); trace != "" {
+		copyData := make(map[string]any, len(data)+1)
+		for k, v := range data {
+			copyData[k] = v
+		}
+		if _, exists := copyData["trace_id"]; !exists {
+			copyData["trace_id"] = trace
+		}
+		data = copyData
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO task_events(task_id, kind, step_idx, data) VALUES ($1,$2,$3,$4)`, taskID, kind, step, data); err != nil {
 		slog.Error("task event", "err", err)
 	}
@@ -192,7 +202,11 @@ func (h *Harness) setStatus(ctx context.Context, t *task, status, errMsg string)
 			}
 		}
 		// 审计咨询锁总在最后获取（全局锁顺序：任务网络 → 审批 → 任务 → 审计）。
-		return audit.Append(ctx, tx, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester, Action: "task." + status, Target: "task:" + t.ID, Detail: map[string]any{"error": errMsg}})
+		if err := audit.Append(ctx, tx, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester, Action: "task." + status, Target: "task:" + t.ID, Detail: map[string]any{"error": errMsg}}); err != nil {
+			return err
+		}
+		_, err := tasks.Delivery(ctx, tx, t.ID, status)
+		return err
 	})
 	if err != nil {
 		slog.Error("更新任务状态失败", "task", t.ID, "err", err)
@@ -217,10 +231,30 @@ func (h *Harness) say(ctx context.Context, t *task, content string, evidence any
 }
 
 func (h *Harness) process(ctx context.Context, id string) {
+	var err error
+	ctx, err = tasks.TraceContext(ctx, h.pool, id)
+	if err != nil {
+		slog.Error("load task trace", "task", id, "err", err)
+		return
+	}
 	t, err := h.load(ctx, id)
 	if err != nil {
 		slog.Error("load task", "task", id, "err", err)
-		_, _ = h.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_until=NULL, finished_at=now() WHERE id=$1`, id, err.Error())
+		loadErr := err
+		err = pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+			result, err := tx.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_owner='', lease_until=NULL, finished_at=now(), updated_at=now() WHERE id=$1 AND status IN ('planning','running')`, id, loadErr.Error())
+			if err != nil || result.RowsAffected() == 0 {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO task_events(task_id,kind,data) VALUES ($1,'status',$2)`, id, map[string]any{"status": "failed", "error": loadErr.Error()}); err != nil {
+				return err
+			}
+			_, err = tasks.Delivery(ctx, tx, id, "failed")
+			return err
+		})
+		if err != nil {
+			slog.Error("fail unloaded task", "task", id, "err", err)
+		}
 		return
 	}
 	defer func() {
