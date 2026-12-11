@@ -18,8 +18,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
 	"github.com/yangguangdijia/warden/core/modelgw"
+	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/roles"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/gateway"
@@ -35,13 +37,40 @@ type Harness struct {
 	pool    *pgxpool.Pool
 	models  *modelgw.Gateway
 	gw      *httpx.Client
+	gate    *grants.Gate
+	grants  grants.Authorizer
 	worker  string
 	catalog map[string]gateway.ToolInfo
 }
 
-// New creates a worker.
+// New creates a worker with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client) *Harness {
-	return &Harness{pool: pool, models: models, gw: gw, worker: "core-" + ids.UUID()[:8]}
+	gate := grants.FailClosedGate()
+	var auth grants.Authorizer
+	if pool != nil {
+		auth = &grants.PGStore{Pool: pool, Gate: gate}
+	}
+	return &Harness{pool: pool, models: models, gw: gw, gate: gate, grants: auth, worker: "core-" + ids.UUID()[:8]}
+}
+
+// WithGate configures the execution gate (and updates the default PG authorizer if present).
+func (h *Harness) WithGate(gate *grants.Gate) *Harness {
+	if gate == nil {
+		gate = grants.FailClosedGate()
+	}
+	h.gate = gate
+	if pg, ok := h.grants.(*grants.PGStore); ok {
+		pg.Gate = gate
+	} else if h.grants == nil && h.pool != nil {
+		h.grants = &grants.PGStore{Pool: h.pool, Gate: gate}
+	}
+	return h
+}
+
+// WithAuthorizer configures a custom ExecutionGrant authorizer (e.g., for isolated tests).
+func (h *Harness) WithAuthorizer(auth grants.Authorizer) *Harness {
+	h.grants = auth
+	return h
 }
 
 // Step is a persisted plan step.
@@ -72,18 +101,18 @@ type Entry struct {
 }
 
 type task struct {
-	ID, BotID, BotName, Input, Status, Control, ConvID, Requester, Role string
-	BotVersion                                                          int
-	Trust                                                               int
-	Charter                                                             *charter.Charter
-	Prompt                                                              string
-	RoleSpec                                                            *roles.Role
-	Notes                                                               Notes
-	RequestedBy, MissionID                                              string
-	Depth, LastStep                                                     int
-	Context                                                             []tasks.Ref
-	IntentInput                                                         *string
-	HasPlan                                                             bool
+	ID, BotID, BotName, Team, Input, Status, Control, ConvID, Requester, Role string
+	BotVersion                                                                int
+	Trust                                                                     int
+	Charter                                                                   *charter.Charter
+	Prompt                                                                    string
+	RoleSpec                                                                  *roles.Role
+	Notes                                                                     Notes
+	RequestedBy, MissionID, GrantID                                           string
+	Depth, LastStep                                                           int
+	Context                                                                   []tasks.Ref
+	IntentInput                                                               *string
+	HasPlan                                                                   bool
 }
 
 // Event appends to the task timeline.
@@ -116,15 +145,55 @@ func (h *Harness) Run(ctx context.Context) {
 }
 
 func (h *Harness) claim(ctx context.Context) (string, error) {
+	if !h.gate.Enabled() || h.pool == nil {
+		return "", nil
+	}
 	var id string
 	err := h.pool.QueryRow(ctx, `UPDATE tasks SET lease_owner=$1, lease_until=now() + interval '10 minutes',
 		status = CASE WHEN status='queued' THEN 'planning' ELSE status END, started_at=coalesce(started_at, now()), updated_at=now()
-		WHERE id = (SELECT id FROM tasks WHERE status='queued' OR (status IN ('planning','running') AND (lease_until IS NULL OR lease_until < now()))
-		            ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id`, h.worker).Scan(&id)
+		WHERE id = (
+			SELECT t.id FROM tasks t
+			JOIN execution_grants g ON g.id = t.grant_id
+			JOIN bots b ON b.id = t.bot_id
+			WHERE (t.status='queued' OR (t.status IN ('planning','running') AND (t.lease_until IS NULL OR t.lease_until < now())))
+			  AND g.status IN ('issued','active')
+			  AND g.revoked_at IS NULL
+			  AND g.expires_at > clock_timestamp()
+			  AND g.executions_used < g.max_executions
+			  AND NOT EXISTS (
+				  SELECT 1 FROM estops e
+				  WHERE e.active AND (e.scope='global' OR (e.scope='bot' AND e.target=b.id::text) OR (e.scope='team' AND b.team<>'' AND e.target=b.team))
+			  )
+			ORDER BY t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1
+		) RETURNING id`, h.worker).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	return id, err
+}
+
+// VerifyTaskGrant checks fail-closed gate, live E-Stop, and ExecutionGrant validity before worker execution.
+func (h *Harness) VerifyTaskGrant(ctx context.Context, taskID, botID string, botVersion int, requestedBy, team, grantID, toolName string) (grants.AuthorizeResult, error) {
+	if !h.gate.Enabled() {
+		return grants.AuthorizeResult{Allowed: false, Code: "execution_disabled", Reason: "执行授权门禁默认关闭（fail-closed）"}, nil
+	}
+	if h.grants == nil || grantID == "" {
+		return grants.AuthorizeResult{Allowed: false, Code: "execution_grant_required", Reason: "任务缺少有效的 ExecutionGrant，禁止 Worker 执行"}, nil
+	}
+	var tool policy.Tool
+	if toolName != "" {
+		tool = policy.Tool{Name: toolName, Risk: h.risk(toolName)}
+	}
+	return h.grants.Authorize(ctx, grants.AuthorizeRequest{
+		GrantID:     grantID,
+		TaskID:      taskID,
+		BotID:       botID,
+		BotVersion:  botVersion,
+		RequestedBy: requestedBy,
+		Team:        team,
+		Tool:        tool,
+		Consume:     false,
+	})
 }
 
 func (h *Harness) load(ctx context.Context, id string) (*task, error) {
@@ -132,11 +201,11 @@ func (h *Harness) load(ctx context.Context, id string) (*task, error) {
 	var yaml string
 	var notes, plan, refs []byte
 	var conv *string
-	err := h.pool.QueryRow(ctx, `SELECT t.bot_id, t.bot_version, t.input, t.status, t.control, t.conversation_id, u.username, b.name, b.role, b.trust_level,
-		c.yaml, v.prompt, t.notes, t.plan, t.requested_by::text, coalesce(t.mission_id::text,''), t.depth,t.context,t.intent_input
+	err := h.pool.QueryRow(ctx, `SELECT t.bot_id, t.bot_version, t.input, t.status, t.control, t.conversation_id, u.username, b.name, b.team, b.role, b.trust_level,
+		c.yaml, v.prompt, t.notes, t.plan, t.requested_by::text, coalesce(t.mission_id::text,''), coalesce(t.grant_id::text,''), t.depth,t.context,t.intent_input
 		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by
 		JOIN bot_versions v ON v.bot_id=t.bot_id AND v.version=t.bot_version JOIN charters c ON c.id=v.charter_id WHERE t.id=$1`, id).
-		Scan(&t.BotID, &t.BotVersion, &t.Input, &t.Status, &t.Control, &conv, &t.Requester, &t.BotName, &t.Role, &t.Trust, &yaml, &t.Prompt, &notes, &plan, &t.RequestedBy, &t.MissionID, &t.Depth, &refs, &t.IntentInput)
+		Scan(&t.BotID, &t.BotVersion, &t.Input, &t.Status, &t.Control, &conv, &t.Requester, &t.BotName, &t.Team, &t.Role, &t.Trust, &yaml, &t.Prompt, &notes, &plan, &t.RequestedBy, &t.MissionID, &t.GrantID, &t.Depth, &refs, &t.IntentInput)
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +268,15 @@ func (h *Harness) setStatus(ctx context.Context, t *task, status, errMsg string)
 		return
 	}
 	if changed && final {
-		if err := h.gw.Do(ctx, "POST", "/v1/tasks/"+t.ID+"/finish", map[string]any{"reason": status}, nil); err != nil {
-			slog.Warn("释放任务资源失败", "task", t.ID, "err", err)
+		if h.grants != nil {
+			if err := h.grants.CompleteTaskGrant(ctx, t.ID, "system:harness", status); err != nil {
+				slog.Warn("收口任务执行授权失败", "task", t.ID, "err", err)
+			}
+		}
+		if h.gw != nil {
+			if err := h.gw.Do(ctx, "POST", "/v1/tasks/"+t.ID+"/finish", map[string]any{"reason": status}, nil); err != nil {
+				slog.Warn("释放任务资源失败", "task", t.ID, "err", err)
+			}
 		}
 	}
 }
@@ -229,6 +305,14 @@ func (h *Harness) process(ctx context.Context, id string) {
 			h.setStatus(ctx, t, "failed", fmt.Sprint(r))
 		}
 	}()
+	if authRes, aerr := h.VerifyTaskGrant(ctx, t.ID, t.BotID, t.BotVersion, t.RequestedBy, t.Team, t.GrantID, ""); aerr != nil || !authRes.Allowed {
+		reason := authRes.Reason
+		if aerr != nil {
+			reason = aerr.Error()
+		}
+		h.setStatus(ctx, t, "stopped", "执行授权校验未通过: "+reason)
+		return
+	}
 	if !t.HasPlan {
 		if err := h.plan(ctx, t); err != nil {
 			h.setStatus(ctx, t, "failed", "规划失败: "+err.Error())
@@ -248,6 +332,14 @@ func (h *Harness) process(ctx context.Context, id string) {
 			continue
 		}
 		if stop := h.control(ctx, t); stop {
+			return
+		}
+		if authRes, aerr := h.VerifyTaskGrant(ctx, t.ID, t.BotID, t.BotVersion, t.RequestedBy, t.Team, t.GrantID, ""); aerr != nil || !authRes.Allowed {
+			reason := authRes.Reason
+			if aerr != nil {
+				reason = aerr.Error()
+			}
+			h.setStatus(ctx, t, "stopped", "执行授权校验未通过: "+reason)
 			return
 		}
 		outcome := h.runStep(ctx, t, s)
@@ -536,7 +628,7 @@ func (h *Harness) offlineCalls(t *task, s *Step) []call {
 }
 
 func (h *Harness) risk(tool string) string {
-	if h.catalog == nil {
+	if h.catalog == nil && h.gw != nil {
 		var out struct {
 			Tools []gateway.ToolInfo `json:"tools"`
 		}

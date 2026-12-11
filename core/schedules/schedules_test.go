@@ -38,12 +38,12 @@ func TestDispatchGuards(t *testing.T) {
 		}
 	}
 	list, err := svc.List(ctx, user)
-	if err != nil || len(list) != 1 || list[0].LastTask == "" {
-		t.Fatalf("dispatch: %+v %v", list, err)
+	if err != nil || len(list) != 1 || list[0].LastTask != "" || !list[0].Enabled || list[0].Reason == "" {
+		t.Fatalf("blocked dispatch: %+v %v", list, err)
 	}
-	var guarded bool
-	if err := pool.QueryRow(ctx, `SELECT requested_by=$2 AND trust_cap=1 AND intent_input='' AND source='schedule' FROM tasks WHERE id=$1`, list[0].LastTask, user).Scan(&guarded); err != nil || !guarded {
-		t.Fatalf("missing dispatch limits: %v", err)
+	var audits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='schedule.dispatch.blocked' AND target=$1 AND detail->>'code'='direct_dispatch_blocked'`, "schedule:"+id).Scan(&audits); err != nil || audits != 1 {
+		t.Fatalf("blocked audits: %d %v", audits, err)
 	}
 	exec(`UPDATE users SET team='elsewhere' WHERE id=$1`, user)
 	due()
@@ -55,7 +55,7 @@ func TestDispatchGuards(t *testing.T) {
 		t.Fatalf("not suspended: %+v %v", list, err)
 	}
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("expected exactly one dispatch; got %d: %v", count, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected no dispatch; got %d: %v", count, err)
 	}
 }

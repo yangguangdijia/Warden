@@ -15,12 +15,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/metrics"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
-	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/core/watch"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -36,12 +36,22 @@ type Server struct {
 	missions     *missions.Service
 	watch        *watch.Service
 	metrics      *metrics.Service
+	gate         *grants.Gate
 	secureCookie bool
 }
 
-// New builds the API server.
+// New builds the API server with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
-	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, secureCookie: secureCookie}
+	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie}
+}
+
+// WithExecutionGate sets the execution authorization gate (nil defaults to fail-closed).
+func (s *Server) WithExecutionGate(gate *grants.Gate) *Server {
+	if gate == nil {
+		gate = grants.FailClosedGate()
+	}
+	s.gate = gate
+	return s
 }
 
 // rows runs a query and returns each row as a JSON-friendly map.
@@ -390,31 +400,10 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request, u *bots
 	return ok(w, map[string]any{"conversation": conv, "messages": msgs})
 }
 
-// CreateTask enqueues work for a Bot on behalf of a user.
+// CreateTask blocks direct task creation under P0 governance; all execution must flow through
+// /api/v3/requests -> approval -> ExecutionGrant issuance.
 func (s *Server) CreateTask(ctx context.Context, u *bots.User, botRef, convID, input, source string) (string, error) {
-	b, err := s.bots.Get(ctx, botRef)
-	if err != nil {
-		return "", err
-	}
-	if err := s.canSeeBot(ctx, u, b.ID); err != nil {
-		return "", err
-	}
-	if b.Status != "running" {
-		return "", httpx.Errf(http.StatusConflict, "bot_not_running", "Bot 当前状态为 %s，不能接收任务", b.Status)
-	}
-	var id string
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var err error
-		id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: b.ID, BotVersion: b.Version, RequestedBy: u.ID, Source: source, Input: input, ConversationID: convID})
-		if err != nil {
-			return err
-		}
-		if convID != "" {
-			_, err = tx.Exec(ctx, `INSERT INTO messages(conversation_id, task_id, role, content) VALUES ($1,$2,'user',$3)`, convID, id, strings.TrimSpace(input))
-		}
-		return err
-	})
-	return id, err
+	return "", grants.DirectDispatchBlockedError("api.CreateTask:" + source)
 }
 
 func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, u *bots.User) error {
@@ -422,16 +411,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, u *bots.Use
 	if err := httpx.Decode(r, 1<<16, &req); err != nil {
 		return err
 	}
-	var botID string
-	if err := s.pool.QueryRow(r.Context(), `SELECT bot_id FROM conversations WHERE id::text=$1 AND user_id=$2`, r.PathValue("id"), u.ID).Scan(&botID); err != nil {
-		return httpx.Errf(http.StatusNotFound, "not_found", "对话不存在")
-	}
-	id, err := s.CreateTask(r.Context(), u, botID, r.PathValue("id"), req.Content, "chat")
-	if err != nil {
-		return err
-	}
-	httpx.JSON(w, http.StatusCreated, map[string]any{"taskId": id})
-	return nil
+	return grants.DirectDispatchBlockedError("api.postMessage")
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request, u *bots.User) error {
@@ -693,27 +673,46 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 	default:
 		return httpx.Errf(http.StatusBadRequest, "bad_scope", "scope 只能是 global/team/bot")
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO estops(scope, target, active, reason, actor) VALUES ($1,$2,$3,$4,$5)
-		ON CONFLICT (scope, target) DO UPDATE SET active=$3, reason=$4, actor=$5, updated_at=now()`, req.Scope, req.Target, req.Active, req.Reason, u.Username); err != nil {
-		return err
-	}
 	stopped := []string{}
-	if req.Active {
-		rows, err := s.pool.Query(ctx, `UPDATE tasks t SET control='stop' FROM bots b WHERE b.id=t.bot_id AND t.status IN ('blocked','queued','planning','running','waiting_approval','paused')
-			AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND b.team=$2)) RETURNING t.id::text`, req.Scope, req.Target)
-		if err != nil {
+	revokedGrants := []string{}
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO estops(scope, target, active, reason, actor) VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (scope, target) DO UPDATE SET active=$3, reason=$4, actor=$5, updated_at=now()`, req.Scope, req.Target, req.Active, req.Reason, u.Username); err != nil {
 			return err
 		}
-		stopped, _ = pgx.CollectRows(rows, pgx.RowTo[string])
+		if req.Active {
+			var err error
+			revokedGrants, err = grants.RevokeByEStopTx(ctx, tx, req.Scope, req.Target, "user:"+u.Username, req.Reason)
+			if err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx, `UPDATE tasks t SET control='stop' FROM bots b WHERE b.id=t.bot_id AND t.status IN ('blocked','queued','planning','running','waiting_approval','paused')
+				AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND b.team=$2)) RETURNING t.id::text`, req.Scope, req.Target)
+			if err != nil {
+				return err
+			}
+			stopped, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+		}
+		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + u.Username, Action: map[bool]string{true: "estop.activate", false: "estop.release"}[req.Active],
+			Target: req.Scope + ":" + req.Target, Detail: map[string]any{"reason": req.Reason, "tasks": stopped, "revokedGrants": revokedGrants}})
+	}); err != nil {
+		return err
+	}
+	if req.Active {
 		for _, id := range stopped {
-			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
+			if s.gw != nil {
+				_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
+			}
 			_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('blocked','queued','waiting_approval','paused')`, id)
-			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "estop"}, nil)
+			if s.gw != nil {
+				_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "estop"}, nil)
+			}
 		}
 	}
-	_ = audit.Record(ctx, s.pool, audit.Entry{Actor: "user:" + u.Username, Action: map[bool]string{true: "estop.activate", false: "estop.release"}[req.Active],
-		Target: req.Scope + ":" + req.Target, Detail: map[string]any{"reason": req.Reason, "tasks": stopped}})
-	return ok(w, map[string]any{"ok": true, "stoppedTasks": len(stopped)})
+	return ok(w, map[string]any{"ok": true, "stoppedTasks": len(stopped), "revokedGrants": len(revokedGrants)})
 }
 
 // json helper used by MCP.

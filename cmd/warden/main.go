@@ -17,6 +17,7 @@ import (
 
 	"github.com/yangguangdijia/warden/broker"
 	"github.com/yangguangdijia/warden/core/api"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
@@ -133,15 +134,17 @@ func runCore(ctx context.Context) error {
 	if models.Offline() {
 		slog.Warn("WARDEN_MODELS 未配置，使用内置离线确定性模型")
 	}
+	execGate := grants.GateFromEnv()
+	slog.Info("execution grant gate", "enabled", execGate.Enabled())
 	gw := httpx.NewClient(env("WARDEN_GATEWAY_URL", "http://localhost:8081"), must("WARDEN_GATEWAY_TOKEN"), 15*time.Minute)
 	workers := 2
 	fmt.Sscan(env("WARDEN_WORKERS", "2"), &workers)
 	for i := 0; i < workers; i++ {
-		go harness.New(pool, models, gw).Run(ctx)
+		go harness.New(pool, models, gw).WithGate(execGate).Run(ctx)
 	}
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
 	go (schedules.Service{Pool: pool}).Run(ctx)
-	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true")
+	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true").WithExecutionGate(execGate)
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)
 	return httpx.Serve(ctx, addr, srv.Handler())
@@ -152,10 +155,13 @@ func runGateway(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	execGate := grants.GateFromEnv()
+	slog.Info("gateway execution grant gate", "enabled", execGate.Enabled())
 	g, err := gateway.New(pool, gateway.Config{
 		Broker:     httpx.NewClient(env("WARDEN_BROKER_URL", "http://localhost:8082"), must("WARDEN_BROKER_TOKEN"), 5*time.Minute),
 		Sandboxd:   httpx.NewClient(env("WARDEN_SANDBOXD_URL", "http://localhost:8083"), must("WARDEN_SANDBOXD_TOKEN"), 20*time.Minute),
 		MaxSandbox: 1,
+		Gate:       execGate,
 	})
 	if err != nil {
 		return err

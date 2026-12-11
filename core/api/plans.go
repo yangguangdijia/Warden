@@ -5,12 +5,14 @@ import (
 	"strconv"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
 func (server *Server) planRoutes(mux *http.ServeMux) {
-	service := plans.Service{Pool: server.pool}
+	service := plans.Service{Pool: server.pool, Gate: server.gate}
+	grantStore := &grants.PGStore{Pool: server.pool, Gate: server.gate}
 	mux.Handle("POST /api/v3/requests", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		var input plans.Submission
 		if err := httpx.Decode(request, 1<<16, &input); err != nil {
@@ -64,5 +66,48 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 			return err
 		}
 		return ok(response, plan)
+	}))
+	mux.Handle("GET /api/v3/grants/{id}", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		grant, err := grantStore.Get(request.Context(), server.pool, request.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		if grant.RequestedBy != user.ID && grant.IssuedByUserID != user.ID && !user.Has("admin") && !user.Has("security") {
+			if err := server.canSeeBot(request.Context(), user, grant.BotID); err != nil {
+				return httpx.Errf(http.StatusNotFound, "grant_not_found", "执行授权不存在")
+			}
+		}
+		return ok(response, grant)
+	}))
+	mux.Handle("POST /api/v3/grants/{id}/revoke", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		if request.Header.Get("Authorization") != "" {
+			return httpx.Errf(http.StatusForbidden, "human_session_required", "请使用本人登录会话撤销执行授权，API 令牌不能代人操作")
+		}
+		var input struct {
+			Reason string `json:"reason"`
+		}
+		if err := httpx.Decode(request, 1<<14, &input); err != nil {
+			return err
+		}
+		existing, err := grantStore.Get(request.Context(), server.pool, request.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		if existing.IssuedByUserID != user.ID && !user.Has("admin") && !user.Has("security") {
+			return httpx.Errf(http.StatusForbidden, "forbidden", "只有签发负责人、管理员或安全可以撤销执行授权")
+		}
+		revoked, err := grantStore.Revoke(request.Context(), grants.RevokeRequest{
+			GrantID: existing.ID,
+			Actor:   "user:" + user.Username,
+			Reason:  input.Reason,
+		})
+		if err != nil {
+			return err
+		}
+		if revoked.TaskID != "" && server.gw != nil {
+			_ = server.gw.Do(request.Context(), "POST", "/v1/tasks/"+revoked.TaskID+"/freeze", nil, nil)
+			_ = server.gw.Do(request.Context(), "POST", "/v1/tasks/"+revoked.TaskID+"/finish", map[string]any{"reason": "grant_revoked"}, nil)
+		}
+		return ok(response, revoked)
 	}))
 }

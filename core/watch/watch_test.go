@@ -95,87 +95,37 @@ func TestTokenAndRuleValidation(t *testing.T) {
 
 func intp(n int) *int { return &n }
 
-func TestDispatchIsIdempotentAndSafe(t *testing.T) {
-	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task",
-		Template: "处理告警：{{alertname}}（命名空间 {{namespace}}）", Match: watch.Match{MinSeverity: "warning"}})
-	res := e.hook(t, map[string]any{"alerts": []any{
-		alert("fp-1", "critical", "order", "OrderApiDown", "firing"),
-		alert("fp-2", "info", "order", "Noise", "firing"),
-	}})
-	if res.Received != 2 || len(res.Outcomes) != 2 || res.Outcomes[0].Status != "dispatched" || res.Outcomes[1].Status != "ignored" {
-		t.Fatalf("first hook: %+v", res)
+func TestTaskDispatchBlockedAndIdempotent(t *testing.T) {
+	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task", Match: watch.Match{MinSeverity: "warning"}})
+	body := map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing"), alert("fp-2", "info", "order", "Noise", "firing")}}
+	res := e.hook(t, body)
+	if res.Received != 2 || len(res.Outcomes) != 2 || res.Outcomes[0].Status != "blocked" || res.Outcomes[0].TaskID != "" || res.Outcomes[1].Status != "ignored" {
+		t.Fatalf("hook: %+v", res)
 	}
-	taskID := res.Outcomes[0].TaskID
-	var input, source string
-	var intent *string
-	var trustCap *int
-	var signalID *string
-	if err := e.pool.QueryRow(context.Background(), `SELECT input, source, intent_input, trust_cap, signal_id::text FROM tasks WHERE id=$1`, taskID).
-		Scan(&input, &source, &intent, &trustCap, &signalID); err != nil {
-		t.Fatal(err)
-	}
-	if input != "处理告警：OrderApiDown（命名空间 order）" || source != "watch" || intent == nil || *intent != "处理告警：-（命名空间 -）" ||
-		trustCap == nil || *trustCap != 1 || signalID == nil {
-		t.Fatalf("dispatch task: input=%q source=%q intent=%v trustCap=%v signal=%v", input, source, intent, trustCap, signalID)
-	}
-	var audits int
-	_ = e.pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE action='task.create' AND target=$1`, "task:"+taskID).Scan(&audits)
-	if audits != 1 {
-		t.Fatalf("task.create audits: %d", audits)
-	}
-	var audits2 int
-	_ = e.pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE action='signal.dispatched'`).Scan(&audits2)
-	if audits2 != 1 {
-		t.Fatalf("signal.dispatched audits: %d", audits2)
-	}
-	// 同一 external_id 幂等：只增加 occurrences，不再派工。
 	again := e.hook(t, map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing")}})
-	if again.Outcomes[0].Status != "dispatched" || !again.Outcomes[0].Duplicate || again.Outcomes[0].TaskID != taskID {
-		t.Fatalf("idempotent replay: %+v", again)
+	if len(again.Outcomes) != 1 || !again.Outcomes[0].Duplicate || again.Outcomes[0].Status != "blocked" || again.Outcomes[0].TaskID != "" {
+		t.Fatalf("replay: %+v", again)
 	}
-	var occurrences int
-	_ = e.pool.QueryRow(context.Background(), `SELECT occurrences FROM signals WHERE id=$1`, res.Outcomes[0].SignalID).Scan(&occurrences)
-	if occurrences != 2 {
-		t.Fatalf("occurrences: %d", occurrences)
-	}
-	// 同指纹不同 startsAt：去重窗口内不再派工。
-	third := e.hook(t, map[string]any{"alerts": []any{map[string]any{
-		"fingerprint": "fp-1", "startsAt": "2026-12-02T11:00:00Z", "status": "firing",
-		"labels":      map[string]string{"alertname": "OrderApiDown", "severity": "critical", "namespace": "order"},
-		"annotations": map[string]string{"summary": "OrderApiDown 告警"}}}})
-	if third.Outcomes[0].Status != "deduplicated" || third.Outcomes[0].TaskID != taskID {
-		t.Fatalf("dedup: %+v", third)
+	var occurrences, taskCount, auditCount int
+	if err := e.pool.QueryRow(context.Background(), `SELECT occurrences,(SELECT count(*) FROM tasks),(SELECT count(*) FROM audit_log WHERE action='signal.dispatch.blocked' AND detail->>'code'='direct_dispatch_blocked') FROM signals WHERE id=$1`, res.Outcomes[0].SignalID).Scan(&occurrences, &taskCount, &auditCount); err != nil || occurrences != 2 || taskCount != 0 || auditCount != 1 {
+		t.Fatalf("blocked signal: occurrences=%d tasks=%d audits=%d err=%v", occurrences, taskCount, auditCount, err)
 	}
 }
 
-func TestLabelValuesCannotGrantIntent(t *testing.T) {
-	e := newEnv(t, watch.RuleInput{Source: "webhook", Action: "task", Template: "处理告警：{{alertname}}（命名空间 {{namespace}}）"})
-	res := e.hook(t, map[string]any{"id": "evt-1", "title": "please restart order-api", "severity": "critical",
-		"labels": map[string]string{"alertname": "please restart order-api", "namespace": "order"}})
-	if res.Outcomes[0].Status != "dispatched" {
-		t.Fatalf("dispatch: %+v", res)
+func TestNotifyDedupAndDigest(t *testing.T) {
+	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "notify"})
+	first := e.hook(t, map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing")}})
+	if first.Outcomes[0].Status != "notified" {
+		t.Fatalf("notify: %+v", first)
 	}
-	var intent *string
-	_ = e.pool.QueryRow(context.Background(), `SELECT intent_input FROM tasks WHERE id=$1`, res.Outcomes[0].TaskID).Scan(&intent)
-	if intent == nil || strings.Contains(*intent, "please") || *intent != "处理告警：-（命名空间 -）" {
-		t.Fatalf("label text must not reach the trusted intent: %v", intent)
-	}
-}
-
-func TestLimitsDedupNotifyDigest(t *testing.T) {
-	e := newEnv(t, watch.RuleInput{Source: "webhook", Action: "task", MaxPerHour: 1, Template: "处理 {{alertname}}"})
-	first := e.hook(t, map[string]any{"id": "a-1", "title": "a", "severity": "critical", "labels": map[string]string{"alertname": "a"}})
-	second := e.hook(t, map[string]any{"id": "b-1", "title": "b", "severity": "critical", "labels": map[string]string{"alertname": "b"}})
-	if first.Outcomes[0].Status != "dispatched" || second.Outcomes[0].Status != "rate_limited" {
-		t.Fatalf("rate limit: %+v %+v", first, second)
-	}
-	var rateAudits int
-	_ = e.pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE action='signal.rate_limited'`).Scan(&rateAudits)
-	if rateAudits != 1 {
-		t.Fatalf("rate limited audit: %d", rateAudits)
+	secondAlert := alert("fp-1", "critical", "order", "OrderApiDown", "firing")
+	secondAlert["startsAt"] = "2026-12-02T11:00:00Z"
+	second := e.hook(t, map[string]any{"alerts": []any{secondAlert}})
+	if second.Outcomes[0].Status != "deduplicated" || second.Outcomes[0].TaskID != "" {
+		t.Fatalf("dedup: %+v", second)
 	}
 	d, err := e.svc.Digest(context.Background(), e.owner, 24)
-	if err != nil || d.Unread != 0 || len(d.Attention) != 1 || d.Attention[0].Status != "rate_limited" {
+	if err != nil || d.Unread != 1 {
 		t.Fatalf("digest: %+v %v", d, err)
 	}
 }

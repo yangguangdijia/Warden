@@ -122,7 +122,7 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 
 | 要做的事 | API 与预期结果 |
 | --- | --- |
-| 提交需求 | `POST /api/v3/requests`：传 `bot`、`input`、`idempotencyKey`，可填 `target`、`environment`。响应包含 `requestId`、`planId`、`revision`、`digest`、`status`。项目成员可提交，未分组的 Bot 仅负责人可提交。 |
+| 提交需求 | `POST /api/v3/requests`：传 `bot`、`input`、`idempotencyKey`，可填 `target`、`environment`、`steps` 和 `targetScope`。执行授权要求显式提供待审工具步骤；目标范围以结构化 `targetScope` 为准。响应包含 `requestId`、`planId`、`revision`、`digest`、`status`。项目成员可提交，未分组的 Bot 仅负责人可提交。 |
 | 看方案及历史 | `GET /api/v3/plans/{id}`：用 `planId` 读取当前方案，`?revision=1` 读取指定版本。仅仍有权的发起人和该版本指派且仍在任的同团队 Bot 负责人可读。其他成员和没有相应权限的平台管理员不能凭链接读取。 |
 | 退回或拒绝 | 指派的独立评审人用本人登录会话 `POST /api/v3/plans/{id}/decisions`，传 `expectedRevision`、`digest`、`idempotencyKey`、`decision`（`return` 或 `reject`）和 `reason`。发起人不能自评，API 令牌不能代人决定。同一有效决定重试不会重复写入；退回为 `changes_requested`，拒绝为终态 `rejected`。 |
 | 提交修订 | 发起人 `POST /api/v3/plans/{id}/revisions`，传 `expectedRevision`、`digest` 和完整的 `input`、`target`、`environment`。返回新版本和摘要，旧版可查，旧版决定返回 `409`。每版有效期 24 小时。修订或补充材料不等于授权。 |
@@ -131,9 +131,16 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 
 站内通知固定指向当时的修订。重复提交相同内容和幂等键不会创建第二份需求；Bot 后来暂停或过期，仍有历史读取权限的发起人也可用原键取回原方案。
 
-**不能批准执行。** 即使有权的独立评审人针对有效待审版本提交 `approve`，也返回 `409 execution_grant_unavailable`，不会记录成功批准、派工、调用业务工具或发放凭据租约。聊天、MCP、任务网络、技能、值守、周期和委派仍沿用原流程；这不是它们的审批开关。前端、部署方式及生产变更边界均未改变。
+**默认不开启执行（Fail-Closed）。** 本分支在 V3 需求评审基线之上实现了 **P0 执行授权闭环（`ExecutionGrant`）**，但执行门禁 `WARDEN_EXECUTION_ENABLED` 默认关闭（`false`）。未显式开启时，即使有权的独立评审人对有效待审版本提交 `approve`，仍返回 `409 execution_grant_unavailable`，不会签发授权、派工或调用业务工具；Worker 不会认领任务，Gateway 也会拒绝工具执行。
 
-在只用于测试的数据库设置 `WARDEN_TEST_DATABASE_URL`，从仓库根目录执行 `go test ./core/api -run TestV3Plan -count=1 -v`。测试自己创建隔离 schema、合成账号和 Bot，通过真实 HTTP 登录演练提交、退回、修订和拒绝；若看到 `SKIP`，不能视为数据库验收通过。[候选预览说明](docs/releases/v0.2.4-preview.md)
+### P0 执行授权闭环（未发布分支）
+
+- **原子化 `Approve -> Grant -> Enqueue`**：显式设置 `WARDEN_EXECUTION_ENABLED=true` 后，受派独立评审人通过本人登录会话对当前有效待审修订提交 `approve`，在同一事务内原子完成「写入批准决定 → 签发绑定 `(plan_id, revision, digest, bot_version)` 的 `ExecutionGrant` → 写入带 `grant_id` 的任务 → 反向绑定 `task_id` → 写哈希链审计与站内通知」。任一步骤失败全部回滚，不存在半成品批准或无授权入队任务。
+- **最小权限与防重放**：`ExecutionGrant` 强制显式非空 `stepAllowlist`（禁止空列表、通配 `*`、红线工具及超 Charter 工具）、受 `Charter ∩ Owner ∩ Requester ∩ Grant` 交集收窄的 `targetScope`、有界 TTL（1m–24h 且不超过方案有效期）及 `maxExecutions` 额度；支持 `idempotencyKey` 幂等、单次消费追踪（`execution_grant_uses`）与终态不可逆保护触发器。
+- **撤销与急停联动**：新增 `GET /api/v3/grants/{id}` 与 `POST /api/v3/grants/{id}/revoke`（仅本人登录会话，API 令牌不可代操作）；触发急停（E-Stop）时同事务撤销作用域内所有未终态 `ExecutionGrant`，并在 Worker 与 Gateway 实时拦截。
+- **旁路封口**：`tasks.Insert` 强制要求有效 `grant_id`；聊天（`postMessage`）、直接任务入口（`CreateTask`）、MCP（`delegate_task` / `dispatch_mission`）、任务网络（`missions.Create`）、技能派发（`skills.Dispatch`）、周期任务（`schedules.Tick`）、值守派工（`watch.process`）和协作委派（`bot.delegate`）均已关闭直接无授权入队。
+
+在只用于测试的数据库设置 `WARDEN_TEST_DATABASE_URL`，从仓库根目录执行 `go test ./... -count=1 -v`。若输出中出现 `SKIP`（例如 `WARDEN_TEST_DATABASE_URL not set`），不可视为 PostgreSQL 17 实库验收通过。详见[未发布说明：P0 执行授权闭环](docs/releases/unreleased-p0-execution-grant.md)与[候选预览说明](docs/releases/v0.2.4-preview.md)。
 
 ## 开发验证
 

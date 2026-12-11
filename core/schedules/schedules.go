@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -111,16 +112,14 @@ func (s Service) Tick(ctx context.Context) error {
 				}
 				return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", Action: "schedule.suspend", Target: "schedule:" + id})
 			}
-			cap := 1
-			intent := ""
-			task, err := tasks.Insert(ctx, tx, tasks.Spec{RequestedBy: uid, BotID: bot, Input: in, Source: "schedule", TrustCap: &cap, IntentInput: &intent, Actor: "system:scheduler", OnBehalfOf: user})
-			if err != nil {
+			// P0 bypass closure: scheduled runs cannot enqueue ungranted tasks directly.
+			_ = bot
+			_ = in
+			const blockedReason = "直接派发已关闭：周期任务需经由计划审批与 ExecutionGrant 授权"
+			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_reason=$2,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, blockedReason); err != nil {
 				return err
 			}
-			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_task=$2,last_reason='',next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, task); err != nil {
-				return err
-			}
-			return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.dispatch", Target: "schedule:" + id, Detail: map[string]any{"task": task}})
+			return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.dispatch.blocked", Target: "schedule:" + id, Detail: map[string]any{"reason": blockedReason, "code": "direct_dispatch_blocked"}})
 		})
 		if err != nil {
 			return err
@@ -131,6 +130,12 @@ func (s Service) Tick(ctx context.Context) error {
 	}
 	return nil
 }
+
+// CheckDirectDispatch returns the P0 bypass-closure error for direct schedule task dispatch.
+func CheckDirectDispatch() error {
+	return grants.DirectDispatchBlockedError("schedules.Tick")
+}
+
 func (s Service) Run(ctx context.Context) {
 	timer := time.NewTicker(15 * time.Second)
 	defer timer.Stop()

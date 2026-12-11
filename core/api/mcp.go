@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/yangguangdijia/warden/core/bots"
-	"github.com/yangguangdijia/warden/core/missions"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
@@ -80,20 +80,8 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request, u *bots.User) error
 		}
 		return reply(text(list, false), 0, "")
 	case "dispatch_mission":
-		req := missions.Request{Input: str("input")}
-		req.Relay, _ = a["relay"].(bool)
-		if list, okList := a["bots"].([]any); okList {
-			for _, v := range list {
-				if name, _ := v.(string); name != "" {
-					req.Tasks = append(req.Tasks, missions.Item{Bot: name})
-				}
-			}
-		}
-		m, err := s.missions.Create(ctx, u, req, "mcp")
-		if err != nil {
-			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
-		}
-		return reply(text(m, false), 0, "")
+		err := grants.DirectDispatchBlockedError("mcp.dispatch_mission")
+		return reply(text(map[string]any{"code": "direct_dispatch_blocked", "error": err.Error()}, true), 0, "")
 	case "get_mission":
 		d, err := s.missionDetail(ctx, u, str("id"))
 		if err != nil {
@@ -107,11 +95,8 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request, u *bots.User) error
 		}
 		return reply(text(list, false), 0, "")
 	case "delegate_task":
-		id, err := s.CreateTask(ctx, u, str("bot"), "", str("input"), "mcp")
-		if err != nil {
-			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
-		}
-		return reply(text(map[string]any{"taskId": id, "status": "queued"}, false), 0, "")
+		err := grants.DirectDispatchBlockedError("mcp.delegate_task")
+		return reply(text(map[string]any{"code": "direct_dispatch_blocked", "error": err.Error()}, true), 0, "")
 	case "get_task":
 		if err := s.canSeeTask(ctx, u, str("id")); err != nil {
 			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")

@@ -55,10 +55,12 @@ func setup(t *testing.T) (pgx.Tx, string, string, func()) {
 func TestInsertQueuedAndAudited(t *testing.T) {
 	tx, bot, user, done := setup(t)
 	ctx := context.Background()
-	id, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: "  " + strings.Repeat("查", 70) + "  "})
+	grant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}})
+	id, err := tasks.Insert(ctx, tx, tasks.Spec{GrantID: grant.ID, BotID: bot, RequestedBy: user, Source: "chat", Input: "  " + strings.Repeat("查", 70) + "  "})
 	if err != nil {
 		t.Fatal(err)
 	}
+	testdb.BindGrant(t, tx, grant, id)
 	var status, title string
 	var version, depth int
 	if err := tx.QueryRow(ctx, `SELECT status, title, bot_version, depth FROM tasks WHERE id=$1`, id).Scan(&status, &title, &version, &depth); err != nil {
@@ -79,13 +81,17 @@ func TestInsertQueuedAndAudited(t *testing.T) {
 func TestInsertBlockedCapsAndRefs(t *testing.T) {
 	tx, bot, user, done := setup(t)
 	ctx := context.Background()
-	up, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "mission", Input: "上游"})
+	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}}
+	upGrant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, scope)
+	up, err := tasks.Insert(ctx, tx, tasks.Spec{GrantID: upGrant.ID, BotID: bot, RequestedBy: user, Source: "mission", Input: "上游"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	testdb.BindGrant(t, tx, upGrant, up)
+	grant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, scope)
 	trust := 1
 	capScope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}}
-	id, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "delegation", Input: "下游",
+	id, err := tasks.Insert(ctx, tx, tasks.Spec{GrantID: grant.ID, BotID: bot, RequestedBy: user, Source: "delegation", Input: "下游",
 		DependsOn: []string{up}, Depth: 1, TrustCap: &trust, ScopeCap: &capScope, Actor: "bot:order-sre",
 		Context: []tasks.Ref{{Kind: "delegation", Source: "task:" + up, Bot: "order-sre",
 			Text:   "password=supersecret123 " + strings.Repeat("长", 2100),
@@ -93,6 +99,7 @@ func TestInsertBlockedCapsAndRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testdb.BindGrant(t, tx, grant, id)
 	var status string
 	var deps []string
 	var depth int
@@ -127,8 +134,9 @@ func TestInsertBlockedCapsAndRefs(t *testing.T) {
 func TestInsertRejectsBadInput(t *testing.T) {
 	tx, bot, user, done := setup(t)
 	defer done()
+	grant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}})
 	for _, in := range []string{"   ", strings.Repeat("x", tasks.MaxInput+1)} {
-		_, err := tasks.Insert(context.Background(), tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: in})
+		_, err := tasks.Insert(context.Background(), tx, tasks.Spec{GrantID: grant.ID, BotID: bot, RequestedBy: user, Source: "chat", Input: in})
 		var he *httpx.Error
 		if !errors.As(err, &he) || he.Code != "bad_input" {
 			t.Fatalf("input len %d: err=%v", len(in), err)
