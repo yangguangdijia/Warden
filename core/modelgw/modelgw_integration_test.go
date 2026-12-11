@@ -153,7 +153,10 @@ func TestIntegrationTimeoutReleasesBudget(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
 			return
 		}
 		reply(w, "ok")
