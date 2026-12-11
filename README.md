@@ -98,7 +98,7 @@ ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 user@your-server
 
 需要 S1 沙箱的代码复核时，在专用 Linux 主机上部署完整 Compose 栈。用 `stat -c %g /var/run/docker.sock` 查 Docker 套接字组，将结果填入 `DOCKER_GID`，再运行 `wcompose --profile build build` 和 `wcompose up -d --wait`。`sandboxd` 能访问 Docker 套接字，应按宿主机级权限管理。
 
-升级前备份 PostgreSQL 并试恢复，保留旧镜像和凭据加密主密钥。回退程序不等于回退数据库。详见[运行与验收手册](docs/operations-p1.md)。
+生产部署资产包含 [systemd 安装指南](deploy/systemd/README.md)、[Helm Chart](deploy/helm/warden/) 和 [部署、备份恢复及回退手册](deploy/RUNBOOK.md)。升级前备份 PostgreSQL 并试恢复，保留旧镜像和凭据加密主密钥。回退程序不等于回退数据库；上述新资产的真实主机和集群验收范围以手册为准。
 
 ## 架构与边界
 
