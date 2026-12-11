@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
 	"github.com/yangguangdijia/warden/internal/redact"
@@ -48,7 +51,7 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-type sandbox struct {
+type sandboxState struct {
 	ID        string    `json:"id"`
 	Container string    `json:"-"`
 	Volume    string    `json:"-"`
@@ -68,70 +71,174 @@ type pooled struct {
 
 // Server is the sandbox daemon.
 type Server struct {
-	docker   *docker
-	images   map[string]bool
-	poolSize int
-	mu       sync.Mutex
-	boxes    map[string]*sandbox
-	pool     map[string][]pooled
+	reconcileMu        sync.Mutex
+	db                 *pgxpool.Pool
+	docker             *docker
+	client             dockerClient
+	store              ownershipStore
+	engineID, daemonID string
+	hostLock           HostLocker
+	lockPath           string
+	startupMu          sync.Mutex
+	started            bool
+	resourceMu         sync.Mutex
+	resources          map[string]*sync.Mutex
+	images             map[string]bool
+	poolSize           int
+	mu                 sync.Mutex
+	boxes              map[string]*sandboxState
+	pool               map[string][]pooled
 }
 
 // Config for the daemon.
 type Config struct {
+	DB           *pgxpool.Pool
 	DockerSocket string
 	Images       []string // allow-listed sandbox images
 	PoolSize     int      // warm containers per image
+	LockPath     string
 }
 
 // New creates the daemon.
 func New(cfg Config) *Server {
-	s := &Server{docker: newDocker(cfg.DockerSocket), images: map[string]bool{}, poolSize: cfg.PoolSize,
-		boxes: map[string]*sandbox{}, pool: map[string][]pooled{}}
+	s := &Server{db: cfg.DB, docker: newDocker(cfg.DockerSocket), images: map[string]bool{}, poolSize: cfg.PoolSize,
+		boxes: map[string]*sandboxState{}, pool: map[string][]pooled{}}
+	s.client = s.docker
+	if cfg.DB != nil {
+		s.store = &pgOwnershipStore{pool: cfg.DB}
+	}
+	s.lockPath = cfg.LockPath
+	s.resources = map[string]*sync.Mutex{}
 	for _, img := range cfg.Images {
 		s.images[img] = true
 	}
 	return s
 }
 
-const labelKey = "io.warden.sandbox"
-
-func (s *Server) newContainer(ctx context.Context, image string, l Limits, labels map[string]string) (pooled, error) {
-	name := "warden-sbx-" + strings.ReplaceAll(ids.UUID(), "-", "")[:16]
-	labels[labelKey] = "1"
-	if err := s.docker.createVolume(ctx, name, labels); err != nil {
-		return pooled{}, err
+// Start must complete before the HTTP server accepts requests.
+func (s *Server) Start(ctx context.Context) error {
+	s.startupMu.Lock()
+	defer s.startupMu.Unlock()
+	if s.started {
+		return fmt.Errorf("sandbox daemon already started")
 	}
-	id, err := s.docker.create(ctx, name, containerSpec(image, name, l, labels))
+	if s.db == nil || s.store == nil || s.client == nil || strings.TrimSpace(s.lockPath) == "" {
+		return fmt.Errorf("sandbox daemon requires database, Docker, and host lock path")
+	}
+	lock := NewHostLock(s.lockPath)
+	if err := lock.Acquire(); err != nil {
+		return err
+	}
+	if err := s.db.Ping(ctx); err != nil {
+		_ = lock.Release()
+		return fmt.Errorf("sandbox database unavailable: %w", err)
+	}
+	engine, err := s.client.engineInfo(ctx)
 	if err != nil {
-		_ = s.docker.removeVolume(ctx, name)
-		return pooled{}, err
+		_ = lock.Release()
+		return err
 	}
-	if err := s.docker.start(ctx, id); err != nil {
-		_ = s.docker.remove(ctx, id)
-		_ = s.docker.removeVolume(ctx, name)
-		return pooled{}, err
+	s.hostLock, s.engineID, s.daemonID = lock, engine, ids.UUID()
+	if _, err := s.reconcile(ctx); err != nil {
+		s.hostLock = nil
+		_ = lock.Release()
+		return fmt.Errorf("startup reconciliation: %w", err)
 	}
-	return pooled{container: id, volume: name}, nil
+	s.started = true
+	return nil
 }
 
-// Refill keeps the warm pool at the configured size; it runs in the background.
+// Close releases the host lock only after requests and maintenance have stopped.
+func (s *Server) Close() error {
+	s.startupMu.Lock()
+	defer s.startupMu.Unlock()
+	if !s.started {
+		return nil
+	}
+	s.started = false
+	return s.hostLock.Release()
+}
+
+func (s *Server) ready() error {
+	s.startupMu.Lock()
+	defer s.startupMu.Unlock()
+	if !s.started || s.store == nil || s.client == nil {
+		return fmt.Errorf("sandbox daemon not started")
+	}
+	return nil
+}
+
+func (s *Server) resourceLock(id string) *sync.Mutex {
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	if s.resources == nil {
+		s.resources = map[string]*sync.Mutex{}
+	}
+	if s.resources[id] == nil {
+		s.resources[id] = &sync.Mutex{}
+	}
+	return s.resources[id]
+}
+
+const labelKey = "io.warden.sandbox"
+
+func (s *Server) newContainer(ctx context.Context, image string, l Limits, sandboxID, taskID, botID string) (*ownershipRecord, error) {
+	uid := "ctr-" + ids.UUID()
+	name := "warden-sbx-" + strings.ReplaceAll(ids.UUID(), "-", "")
+	rec := &ownershipRecord{ContainerUID: uid, EngineID: s.engineID, OwnerDaemonID: s.daemonID, VolumeName: name, Image: image, SandboxID: sandboxID, TaskID: taskID, BotID: botID, Limits: l, State: "creating", CreatedAt: time.Now().UTC()}
+	if err := s.store.InsertCreating(ctx, *rec); err != nil {
+		return nil, err
+	}
+	labels := map[string]string{labelKey: "1", "io.warden.schema": "v2", "io.warden.engine_id": s.engineID, "io.warden.daemon_id": s.daemonID, "io.warden.container_uid": uid, "io.warden.volume": name}
+	// A failed or canceled Docker request can complete later; leave its record quarantined.
+	if err := s.client.createVolume(ctx, name, labels); err != nil {
+		return nil, err
+	}
+	id, err := s.client.create(ctx, name, containerSpec(image, name, l, labels))
+	if err != nil {
+		return nil, err
+	}
+	if err = s.client.start(ctx, id); err != nil {
+		return nil, err
+	}
+	state := "pooled"
+	if sandboxID != "" {
+		state = "claimed"
+	}
+	if err = s.store.CompleteCreating(ctx, s.engineID, uid, id, state); err != nil {
+		return nil, err
+	}
+	rec.DockerContainerID, rec.State = id, state
+	return rec, nil
+}
+
+// Refill keeps the current daemon's warm pool at the configured size.
 func (s *Server) Refill(ctx context.Context) {
+	if err := s.ready(); err != nil {
+		return
+	}
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	if s.poolSize <= 0 {
 		return
 	}
-	for img := range s.images {
-		s.mu.Lock()
-		need := s.poolSize - len(s.pool[img])
-		s.mu.Unlock()
-		for i := 0; i < need; i++ {
-			p, err := s.newContainer(ctx, img, DefaultLimits, map[string]string{"io.warden.pool": "1"})
-			if err != nil {
-				slog.Warn("warm pool refill failed", "image", img, "err", err)
+	snap, err := s.store.Snapshot(ctx)
+	if err != nil {
+		slog.Warn("warm pool snapshot failed", "err", err)
+		return
+	}
+	for image := range s.images {
+		count := 0
+		for _, rec := range snap.Containers {
+			if rec.EngineID == s.engineID && rec.OwnerDaemonID == s.daemonID && rec.Image == image && rec.State == "pooled" {
+				count++
+			}
+		}
+		for ; count < s.poolSize; count++ {
+			if _, err := s.newContainer(ctx, image, DefaultLimits, "", "", ""); err != nil {
+				slog.Warn("warm pool refill failed", "image", image, "err", err)
 				break
 			}
-			s.mu.Lock()
-			s.pool[img] = append(s.pool[img], p)
-			s.mu.Unlock()
 		}
 	}
 }
@@ -139,20 +246,21 @@ func (s *Server) Refill(ctx context.Context) {
 // Reap destroys sandboxes that exceeded their maximum lifetime.
 func (s *Server) Reap(ctx context.Context) {
 	s.mu.Lock()
-	var expired []*sandbox
+	var expired []string
 	for _, b := range s.boxes {
 		if time.Since(b.CreatedAt) > time.Duration(b.Limits.MaxSeconds)*time.Second {
-			expired = append(expired, b)
+			expired = append(expired, b.ID)
 		}
 	}
 	s.mu.Unlock()
-	for _, b := range expired {
-		slog.Warn("sandbox exceeded lifetime, destroying", "id", b.ID)
-		s.destroy(ctx, b)
+	for _, id := range expired {
+		if _, _, err := s.finish(ctx, id, false); err != nil {
+			slog.Warn("sandbox reap failed", "id", id, "err", err)
+		}
 	}
 }
 
-func (s *Server) get(id string) (*sandbox, error) {
+func (s *Server) get(id string) (*sandboxState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.boxes[id]
@@ -163,10 +271,11 @@ func (s *Server) get(id string) (*sandbox, error) {
 }
 
 type createReq struct {
-	TaskID string `json:"taskId"`
-	BotID  string `json:"botId"`
-	Image  string `json:"image"`
-	Limits Limits `json:"limits"`
+	SandboxID string `json:"sandboxId"`
+	TaskID    string `json:"taskId"`
+	BotID     string `json:"botId"`
+	Image     string `json:"image"`
+	Limits    Limits `json:"limits"`
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
@@ -177,29 +286,78 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 	if !s.images[req.Image] {
 		return httpx.Errf(http.StatusBadRequest, "image_not_allowed", "镜像 %s 不在沙箱白名单中", req.Image)
 	}
-	l := req.Limits.withDefaults()
-	var p pooled
-	s.mu.Lock()
-	if list := s.pool[req.Image]; len(list) > 0 && l == DefaultLimits {
-		p, s.pool[req.Image] = list[0], list[1:]
+	if err := s.ready(); err != nil {
+		return err
 	}
-	s.mu.Unlock()
-	warm := p.container != ""
-	if !warm {
-		var err error
-		p, err = s.newContainer(r.Context(), req.Image, l, map[string]string{"io.warden.task": req.TaskID})
-		if err != nil {
-			return err
+	id := req.SandboxID
+	if id == "" {
+		id = "sbx-" + ids.UUID()[:13]
+	}
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	lock := s.resourceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	l := req.Limits.withDefaults()
+	rec, err := s.store.GetBySandbox(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	warm := false
+	if rec != nil {
+		if rec.State != "claimed" || rec.EngineID != s.engineID || rec.Image != req.Image || rec.TaskID != req.TaskID || rec.BotID != req.BotID || rec.Limits != l {
+			return fmt.Errorf("sandbox %s cannot be claimed in state %s", id, rec.State)
+		}
+	} else {
+		if l == DefaultLimits {
+			rec, err = s.store.ClaimPooled(r.Context(), s.engineID, s.daemonID, req.Image, id, req.TaskID, req.BotID, l)
+			if err != nil {
+				return err
+			}
+			warm = rec != nil
+		}
+		if rec == nil {
+			rec, err = s.newContainer(r.Context(), req.Image, l, id, req.TaskID, req.BotID)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	b := &sandbox{ID: "sbx-" + ids.UUID()[:13], Container: p.container, Volume: p.volume, TaskID: req.TaskID, BotID: req.BotID,
-		Image: req.Image, Limits: l, Status: "running", CreatedAt: time.Now().UTC()}
+	createdAt := rec.CreatedAt
+	if rec.ClaimedAt != nil {
+		createdAt = *rec.ClaimedAt
+	}
+	b := &sandboxState{ID: id, Container: rec.DockerContainerID, Volume: rec.VolumeName, TaskID: rec.TaskID, BotID: rec.BotID, Image: rec.Image, Limits: rec.Limits, Status: "running", CreatedAt: createdAt}
 	s.mu.Lock()
-	s.boxes[b.ID] = b
+	if s.boxes[id] == nil {
+		s.boxes[id] = b
+	}
 	s.mu.Unlock()
-	go s.Refill(context.Background())
-	httpx.JSON(w, http.StatusCreated, map[string]any{"id": b.ID, "warm": warm, "limits": l, "level": "S1"})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "warm": warm, "limits": l, "level": "S1"})
 	return nil
+}
+
+func (s *Server) active(ctx context.Context, id string) (*sandboxState, func(), error) {
+	if err := s.ready(); err != nil {
+		return nil, nil, err
+	}
+	lock := s.resourceLock(id)
+	lock.Lock()
+	rec, err := s.store.GetBySandbox(ctx, id)
+	if err != nil {
+		lock.Unlock()
+		return nil, nil, err
+	}
+	if rec == nil || rec.State != "claimed" || rec.EngineID != s.engineID {
+		lock.Unlock()
+		return nil, nil, fmt.Errorf("sandbox %s is not claimed", id)
+	}
+	b, err := s.get(id)
+	if err != nil {
+		lock.Unlock()
+		return nil, nil, err
+	}
+	return b, lock.Unlock, nil
 }
 
 type execReq struct {
@@ -241,10 +399,11 @@ func buildCast(cmd string, events [][3]any, width int) string {
 }
 
 func (s *Server) exec(w http.ResponseWriter, r *http.Request) error {
-	b, err := s.get(r.PathValue("id"))
+	b, unlock, err := s.active(r.Context(), r.PathValue("id"))
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	var req execReq
 	if err := httpx.Decode(r, 1<<16, &req); err != nil {
 		return err
@@ -259,19 +418,19 @@ func (s *Server) exec(w http.ResponseWriter, r *http.Request) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.Status == "frozen" {
-		if err := s.docker.unpause(r.Context(), b.Container); err != nil {
+		if err := s.client.unpause(r.Context(), b.Container); err != nil {
 			return err
 		}
 		b.Status = "running"
 	}
 	start := time.Now()
-	out, err := s.docker.exec(r.Context(), b.Container, []string{"/bin/sh", "-c", req.Command}, timeout, maxOutput)
+	out, err := s.client.exec(r.Context(), b.Container, []string{"/bin/sh", "-c", req.Command}, timeout, maxOutput)
 	if err != nil {
 		return err
 	}
 	if out.TimedOut {
 		// Docker cannot kill a single exec; the sandbox is killed to stop runaway processes.
-		_ = s.docker.kill(context.Background(), b.Container)
+		_ = s.client.kill(context.Background(), b.Container)
 		b.Status = "killed"
 	}
 	b.Execs++
@@ -287,22 +446,23 @@ func (s *Server) exec(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) archive(w http.ResponseWriter, r *http.Request) error {
-	b, err := s.get(r.PathValue("id"))
+	b, unlock, err := s.active(r.Context(), r.PathValue("id"))
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	sub := r.URL.Query().Get("dir")
 	if !regexp.MustCompile(`^[A-Za-z0-9._-]{0,64}$`).MatchString(sub) || sub == "." || sub == ".." {
 		return httpx.Errf(http.StatusBadRequest, "bad_path", "dir 无效")
 	}
 	path := "/workspace"
 	if sub != "" {
-		if _, err := s.docker.exec(r.Context(), b.Container, []string{"mkdir", "-p", "/workspace/" + sub}, 10*time.Second, 1024); err != nil {
+		if _, err := s.client.exec(r.Context(), b.Container, []string{"mkdir", "-p", "/workspace/" + sub}, 10*time.Second, 1024); err != nil {
 			return err
 		}
 		path += "/" + sub
 	}
-	if err := s.docker.putArchive(r.Context(), b.Container, path, http.MaxBytesReader(w, r.Body, 512<<20)); err != nil {
+	if err := s.client.putArchive(r.Context(), b.Container, path, http.MaxBytesReader(w, r.Body, 512<<20)); err != nil {
 		return err
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "path": path})
@@ -311,17 +471,24 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) setPaused(pause bool) http.HandlerFunc {
 	return httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-		b, err := s.get(r.PathValue("id"))
+		b, unlock, err := s.active(r.Context(), r.PathValue("id"))
 		if err != nil {
 			return err
 		}
+		defer unlock()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		switch {
 		case pause && b.Status == "running":
-			err, b.Status = s.docker.pause(r.Context(), b.Container), "frozen"
+			err = s.client.pause(r.Context(), b.Container)
+			if err == nil {
+				b.Status = "frozen"
+			}
 		case !pause && b.Status == "frozen":
-			err, b.Status = s.docker.unpause(r.Context(), b.Container), "running"
+			err = s.client.unpause(r.Context(), b.Container)
+			if err == nil {
+				b.Status = "running"
+			}
 		}
 		if err != nil {
 			return err
@@ -331,48 +498,174 @@ func (s *Server) setPaused(pause bool) http.HandlerFunc {
 	})
 }
 
-func (s *Server) destroy(ctx context.Context, b *sandbox) []string {
-	var files []string
-	if b.Status == "frozen" {
-		_ = s.docker.unpause(ctx, b.Container)
+func (s *Server) finish(ctx context.Context, id string, collect bool) ([]string, time.Time, error) {
+	if err := s.ready(); err != nil {
+		return nil, time.Time{}, err
 	}
-	if b.Status != "killed" {
-		if out, err := s.docker.exec(ctx, b.Container, []string{"/bin/sh", "-c",
-			"cd /workspace && find . -path ./repo/.git -prune -o -type f -newer /proc/1/cmdline -print 2>/dev/null | head -500"}, 20*time.Second, 64<<10); err == nil {
-			for _, f := range strings.Split(strings.TrimSpace(string(out.Stdout)), "\n") {
-				if f != "" {
-					files = append(files, f)
-				}
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	lock := s.resourceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	rec, err := s.store.GetBySandbox(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if rec == nil {
+		return nil, time.Time{}, httpx.Errf(http.StatusNotFound, "sandbox_not_found", "沙箱 %s 不存在", id)
+	}
+	if rec.EngineID != s.engineID {
+		return nil, rec.CreatedAt, fmt.Errorf("sandbox belongs to another Docker engine")
+	}
+	if rec.State == "destroyed" {
+		return nil, rec.CreatedAt, nil
+	}
+	if rec.OwnerDaemonID != s.daemonID && (rec.State == "creating" || rec.State == "destroying") {
+		return nil, rec.CreatedAt, fmt.Errorf("sandbox %s has an ambiguous predecessor operation and is quarantined", id)
+	}
+	if rec.State == "creating" || (rec.State == "destroying" && !rec.DeleteRetryable) {
+		return nil, rec.CreatedAt, fmt.Errorf("sandbox %s has an ambiguous %s operation and is quarantined", id, rec.State)
+	}
+	if rec.State == "claimed" && rec.OwnerDaemonID != s.daemonID {
+		ok, err := s.store.Adopt(ctx, s.engineID, rec.ContainerUID, rec.OwnerDaemonID, s.daemonID)
+		if err != nil {
+			return nil, rec.CreatedAt, err
+		}
+		if !ok {
+			return nil, rec.CreatedAt, fmt.Errorf("sandbox adoption failed")
+		}
+	}
+	ok, err := s.store.MarkDestroying(ctx, s.engineID, rec.ContainerUID)
+	if err != nil {
+		return nil, rec.CreatedAt, err
+	}
+	if !ok {
+		return nil, rec.CreatedAt, fmt.Errorf("sandbox destruction transition failed")
+	}
+	if err := s.prepareDelete(ctx, rec, "sandbox.finish.destroyed"); err != nil {
+		return nil, rec.CreatedAt, err
+	}
+	var files []string
+	s.mu.Lock()
+	box := s.boxes[id]
+	s.mu.Unlock()
+	if collect && rec.State != "destroying" && box != nil && box.Status == "frozen" {
+		if err := s.deleteDockerCall(ctx, rec, func() error { return s.client.unpause(ctx, rec.DockerContainerID) }); err != nil {
+			return nil, rec.CreatedAt, err
+		}
+	}
+	if collect && rec.State != "destroying" && (box == nil || box.Status != "killed") && rec.DockerContainerID != "" {
+		var out *execOutput
+		if err := s.setDeleteRetryable(ctx, rec, false); err != nil {
+			return nil, rec.CreatedAt, err
+		}
+		err := func() error {
+			var err error
+			out, err = s.client.exec(ctx, rec.DockerContainerID, []string{"/bin/sh", "-c", "cd /workspace && find . -path ./repo/.git -prune -o -type f -newer /proc/1/cmdline -print 2>/dev/null | head -500"}, 20*time.Second, 64<<10)
+			return err
+		}()
+		if err != nil {
+			return nil, rec.CreatedAt, fmt.Errorf("collect sandbox files: %w", err)
+		}
+		for _, f := range strings.Split(strings.TrimSpace(string(out.Stdout)), "\n") {
+			if f != "" {
+				files = append(files, f)
 			}
 		}
 	}
-	if err := s.docker.remove(ctx, b.Container); err != nil {
-		slog.Error("remove sandbox container", "id", b.ID, "err", err)
+	if rec.DockerContainerID == "" || rec.VolumeName == "" {
+		return nil, rec.CreatedAt, fmt.Errorf("sandbox resource identity missing")
 	}
-	if err := s.docker.removeVolume(ctx, b.Volume); err != nil {
-		slog.Error("remove sandbox volume", "id", b.ID, "err", err)
+	if err := s.deleteDockerCall(ctx, rec, func() error { return s.client.remove(ctx, rec.DockerContainerID) }); err != nil {
+		return nil, rec.CreatedAt, fmt.Errorf("remove sandbox container: %w", err)
+	}
+	if err := s.deleteDockerCall(ctx, rec, func() error { return s.client.removeVolume(ctx, rec.VolumeName) }); err != nil {
+		return nil, rec.CreatedAt, fmt.Errorf("remove sandbox volume: %w", err)
+	}
+	if err := s.setDeleteRetryable(ctx, rec, true); err != nil {
+		return nil, rec.CreatedAt, err
+	}
+	if err := s.finalizeDelete(ctx, rec); err != nil {
+		return nil, rec.CreatedAt, err
 	}
 	s.mu.Lock()
-	delete(s.boxes, b.ID)
+	delete(s.boxes, id)
 	s.mu.Unlock()
-	return files
+	return files, rec.CreatedAt, nil
+}
+
+type deleteRetryStore interface {
+	SetDeleteRetryable(context.Context, string, string, string, bool) error
+	PrepareDelete(context.Context, string, string, string, audit.Entry) error
+	MarkDestroyedAndAudit(context.Context, string, string, string) error
+	TransferPooledForDeletion(context.Context, string, string, string, string) (bool, error)
+}
+
+func deletionAudit(rec *ownershipRecord, action string) audit.Entry {
+	if rec.DeleteAudit != nil {
+		return *rec.DeleteAudit
+	}
+	target := "container:" + rec.ContainerUID
+	if rec.SandboxID != "" {
+		target = "sandbox:" + rec.SandboxID
+	}
+	return audit.Entry{Actor: "system:sandboxd", Action: action, Target: target, Detail: map[string]any{"container_uid": rec.ContainerUID, "container_id": rec.DockerContainerID, "volume": rec.VolumeName, "engine_id": rec.EngineID, "owner_daemon_id": rec.OwnerDaemonID}}
+}
+
+func (s *Server) prepareDelete(ctx context.Context, rec *ownershipRecord, action string) error {
+	store, ok := s.store.(deleteRetryStore)
+	if !ok {
+		return fmt.Errorf("ownership store does not support safe deletion")
+	}
+	return store.PrepareDelete(ctx, s.engineID, rec.ContainerUID, s.daemonID, deletionAudit(rec, action))
+}
+
+func (s *Server) finalizeDelete(ctx context.Context, rec *ownershipRecord) error {
+	store, ok := s.store.(deleteRetryStore)
+	if !ok {
+		return fmt.Errorf("ownership store does not support safe deletion")
+	}
+	return store.MarkDestroyedAndAudit(ctx, s.engineID, rec.ContainerUID, s.daemonID)
+}
+
+func (s *Server) setDeleteRetryable(ctx context.Context, rec *ownershipRecord, retryable bool) error {
+	store, ok := s.store.(deleteRetryStore)
+	if !ok {
+		return fmt.Errorf("ownership store does not support safe delete retry")
+	}
+	return store.SetDeleteRetryable(ctx, s.engineID, rec.ContainerUID, s.daemonID, retryable)
+}
+
+func (s *Server) deleteDockerCall(ctx context.Context, rec *ownershipRecord, call func() error) error {
+	if err := s.setDeleteRetryable(ctx, rec, false); err != nil {
+		return err
+	}
+	err := call()
+	if err != nil && IsDeterministicDockerError(err) {
+		if markErr := s.setDeleteRetryable(ctx, rec, true); markErr != nil {
+			return fmt.Errorf("Docker call failed: %w; retry marker: %v", err, markErr)
+		}
+	}
+	return err
 }
 
 func (s *Server) delete(w http.ResponseWriter, r *http.Request) error {
-	b, err := s.get(r.PathValue("id"))
+	id := r.PathValue("id")
+	files, created, err := s.finish(r.Context(), id, true)
 	if err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	files := s.destroy(r.Context(), b)
-	httpx.JSON(w, http.StatusOK, map[string]any{"id": b.ID, "files": files, "seconds": time.Since(b.CreatedAt).Seconds()})
+	seconds := 0.0
+	if !created.IsZero() {
+		seconds = time.Since(created).Seconds()
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"id": id, "files": files, "seconds": seconds})
 	return nil
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) error {
 	s.mu.Lock()
-	boxes := make([]*sandbox, 0, len(s.boxes))
+	boxes := make([]*sandboxState, 0, len(s.boxes))
 	for _, b := range s.boxes {
 		boxes = append(boxes, b)
 	}
@@ -386,7 +679,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) error {
 		item := map[string]any{"id": b.ID, "taskId": b.TaskID, "botId": b.BotID, "image": b.Image, "status": b.Status,
 			"createdAt": b.CreatedAt, "execs": b.Execs, "limits": b.Limits, "level": "S1"}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		if st, err := s.docker.stats(ctx, b.Container); err == nil {
+		if st, err := s.client.stats(ctx, b.Container); err == nil {
 			item["memoryBytes"] = st.MemoryStats.Usage
 			item["pids"] = st.PidsStats.Current
 		}
@@ -397,32 +690,18 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// Cleanup removes containers left over from a previous run (no in-memory owner).
-func (s *Server) Cleanup(ctx context.Context) {
-	var list []struct {
-		Id     string
-		Labels map[string]string
-		Mounts []struct{ Name string }
-	}
-	filters := `{"label":["` + labelKey + `=1"]}`
-	if err := s.docker.json(ctx, "GET", "/containers/json?all=true&filters="+urlQuery(filters), nil, &list); err != nil {
-		slog.Warn("sandbox cleanup failed", "err", err)
-		return
-	}
-	for _, c := range list {
-		_ = s.docker.remove(ctx, c.Id)
-		for _, m := range c.Mounts {
-			_ = s.docker.removeVolume(ctx, m.Name)
-		}
-	}
-	if len(list) > 0 {
-		slog.Info("removed orphaned sandboxes", "count", len(list))
-	}
-}
-
 // Handler returns the HTTP API.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.Handle("POST /v1/reconcile", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		report, err := s.ReconcileWithReport(r.Context())
+		if err != nil {
+			httpx.JSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "report": report})
+			return nil
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "report": report})
+		return nil
+	}))
 	mux.Handle("POST /v1/sandboxes", httpx.Handler(s.create))
 	mux.Handle("GET /v1/sandboxes", httpx.Handler(s.list))
 	mux.Handle("POST /v1/sandboxes/{id}/exec", httpx.Handler(s.exec))
@@ -435,7 +714,6 @@ func (s *Server) Handler() http.Handler {
 
 // Run starts background maintenance.
 func (s *Server) Run(ctx context.Context) {
-	s.Cleanup(ctx)
 	s.Refill(ctx)
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
@@ -444,6 +722,7 @@ func (s *Server) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			s.Cleanup(ctx)
 			s.Reap(ctx)
 			s.Refill(ctx)
 		}

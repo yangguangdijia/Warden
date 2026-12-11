@@ -24,18 +24,18 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/critic"
 	"github.com/yangguangdijia/warden/core/policy"
+	"github.com/yangguangdijia/warden/core/sandbox"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
 	"github.com/yangguangdijia/warden/internal/redact"
-	"github.com/yangguangdijia/warden/sandboxd"
 )
 
 // Config for the gateway.
 type Config struct {
 	Broker        *httpx.Client
-	Sandboxd      *httpx.Client
+	Sandbox       sandbox.SandboxProvider
 	LockWait      time.Duration
 	MaxSandbox    int // highest sandbox level provided by this deployment (S1 in M0)
 	VerifyTimeout time.Duration
@@ -45,8 +45,9 @@ type Config struct {
 // Gateway serves tool invocations.
 type Gateway struct {
 	pool          *pgxpool.Pool
+	lifecycle     sandboxLifecycleDB
 	broker        *httpx.Client
-	sbx           *httpx.Client
+	sbx           sandbox.SandboxProvider
 	maxSandbox    int
 	lockWait      time.Duration
 	verifyTimeout time.Duration
@@ -67,9 +68,10 @@ type leaseRef struct {
 
 // New builds a gateway with the built-in connectors.
 func New(pool *pgxpool.Pool, cfg Config) (*Gateway, error) {
-	g := &Gateway{pool: pool, broker: cfg.Broker, sbx: cfg.Sandboxd, maxSandbox: cfg.MaxSandbox,
+	g := &Gateway{pool: pool, broker: cfg.Broker, sbx: cfg.Sandbox, maxSandbox: cfg.MaxSandbox,
 		verifyTimeout: cfg.VerifyTimeout, pollEvery: cfg.PollEvery, tools: map[string]*Tool{},
 		schemas: map[string]*jsonschema.Schema{}, leases: map[string]leaseRef{}, boxes: map[string]string{}}
+	g.lifecycle = postgresLifecycleDB{pool}
 	g.lockWait = cfg.LockWait
 	if g.lockWait == 0 {
 		g.lockWait = 10 * time.Second
@@ -712,34 +714,64 @@ func (g *Gateway) lease(ctx context.Context, t *taskCtx, conn string, write bool
 }
 
 func (g *Gateway) sandbox(ctx context.Context, t *taskCtx) (string, error) {
-	g.mu.Lock()
-	id := g.boxes[t.ID]
-	g.mu.Unlock()
-	if id != "" {
-		return id, nil
+	conn, err := g.lifecycle.Acquire(ctx)
+	if err != nil {
+		return "", err
 	}
-	if err := g.pool.QueryRow(ctx, `SELECT id FROM sandboxes WHERE task_id=$1 AND destroyed_at IS NULL LIMIT 1`, t.ID).Scan(&id); err == nil {
+	defer conn.Release()
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(727011, hashtext($1))`, t.ID).Scan(&locked); err != nil {
+		return "", err
+	}
+	if !locked {
+		return "", errors.New("sandbox claim already in progress")
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		if err := conn.QueryRow(unlockCtx, `SELECT pg_advisory_unlock(727011, hashtext($1))`, t.ID).Scan(&unlocked); err != nil || !unlocked {
+			conn.Discard()
+		}
+	}()
+	var id, status, image, botID string
+	if err := conn.QueryRow(ctx, `SELECT s.id, s.status, s.image, s.bot_id::text FROM sandboxes s JOIN tasks t ON t.id=s.task_id WHERE s.task_id=$1 AND s.destroyed_at IS NULL AND t.finished_at IS NULL LIMIT 1`, t.ID).Scan(&id, &status, &image, &botID); err == nil {
+		if status == "running" {
+			g.mu.Lock()
+			g.boxes[t.ID] = id
+			g.mu.Unlock()
+			return id, nil
+		}
+		if status != "claiming" {
+			return "", fmt.Errorf("sandbox %s is not ready: %s", id, status)
+		}
+		if g.sbx == nil {
+			return "", errors.New("sandbox provider is not configured")
+		}
+		retryTask := *t
+		retryTask.Image, retryTask.BotID = image, botID
+		out, err := claimPublishedSandbox(ctx, conn, g.sbx, &retryTask, id, true)
+		if err != nil {
+			return "", err
+		}
 		g.mu.Lock()
-		g.boxes[t.ID] = id
+		g.boxes[t.ID] = out.ID
 		g.mu.Unlock()
-		return id, nil
+		return out.ID, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
 	}
 	if t.Image == "" {
 		return "", errors.New("角色未配置沙箱镜像")
 	}
-	var out struct {
-		ID     string          `json:"id"`
-		Limits sandboxd.Limits `json:"limits"`
+	if g.sbx == nil {
+		return "", errors.New("sandbox provider is not configured")
 	}
-	limits := sandboxd.Limits{}
-	if err := g.sbx.Do(ctx, "POST", "/v1/sandboxes", map[string]any{"taskId": t.ID, "botId": t.BotID, "image": t.Image, "limits": limits}, &out); err != nil {
-		return "", fmt.Errorf("创建沙箱失败: %w", err)
-	}
-	if _, err := g.pool.Exec(ctx, `INSERT INTO sandboxes(id, task_id, bot_id, level, image, status, limits) VALUES ($1,$2,$3,'S1',$4,'running',$5)`,
-		out.ID, t.ID, t.BotID, t.Image, out.Limits); err != nil {
+	out, err := publishSandbox(ctx, conn, g.sbx, t)
+	if err != nil {
 		return "", err
 	}
-	_ = audit.Record(ctx, g.pool, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester.Name, Action: "sandbox.create",
+	g.lifecycle.Audit(ctx, audit.Entry{Actor: "bot:" + t.BotName, OnBehalfOf: t.Requester.Name, Action: "sandbox.create",
 		Target: "sandbox:" + out.ID, Detail: map[string]any{"task": t.ID, "image": t.Image, "level": "S1", "limits": out.Limits, "network": "none"}})
 	g.mu.Lock()
 	g.boxes[t.ID] = out.ID
@@ -747,12 +779,15 @@ func (g *Gateway) sandbox(ctx context.Context, t *taskCtx) (string, error) {
 	return out.ID, nil
 }
 
-func (g *Gateway) execSandbox(ctx context.Context, t *taskCtx, sbx, cmd string, timeout int) (*sandboxd.ExecResult, error) {
-	var res sandboxd.ExecResult
-	if err := g.sbx.Do(ctx, "POST", "/v1/sandboxes/"+sbx+"/exec", map[string]any{"command": cmd, "timeoutSec": timeout, "actor": "bot:" + t.BotName}, &res); err != nil {
+func (g *Gateway) execSandbox(ctx context.Context, t *taskCtx, sbx, cmd string, timeout int) (*sandbox.ExecResult, error) {
+	if g.sbx == nil {
+		return nil, errors.New("sandbox provider is not configured")
+	}
+	res, err := g.sbx.Exec(ctx, sbx, sandbox.ExecRequest{Command: cmd, TimeoutSec: timeout, Actor: "bot:" + t.BotName})
+	if err != nil {
 		return nil, err
 	}
-	if _, err := g.pool.Exec(ctx, `INSERT INTO sandbox_sessions(sandbox_id, task_id, actor, command, exit_code, duration_ms, recording) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+	if _, err := g.lifecycle.Exec(ctx, `INSERT INTO sandbox_sessions(sandbox_id, task_id, actor, command, exit_code, duration_ms, recording) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 		sbx, t.ID, "bot:"+t.BotName, cmd, res.ExitCode, res.DurationMs, res.Cast); err != nil {
 		slog.Error("record sandbox session", "err", err)
 	}
@@ -775,17 +810,11 @@ func (g *Gateway) pipeArchive(ctx context.Context, lease, repo, ref, sbx string)
 		return 0, fmt.Errorf("检出失败: %s", strings.TrimSpace(string(b)))
 	}
 	counter := &countReader{r: resp.Body}
-	put, _ := http.NewRequestWithContext(ctx, "PUT", g.sbx.Base+"/v1/sandboxes/"+sbx+"/archive?dir=repo", counter)
-	put.Header.Set("Authorization", "Bearer "+g.sbx.Token)
-	put.Header.Set("Content-Type", "application/x-tar")
-	presp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(put)
-	if err != nil {
-		return 0, err
+	if g.sbx == nil {
+		return 0, errors.New("sandbox provider is not configured")
 	}
-	defer presp.Body.Close()
-	if presp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(presp.Body, 4096))
-		return 0, fmt.Errorf("写入沙箱失败: %s", strings.TrimSpace(string(b)))
+	if err := g.sbx.Archive(ctx, sbx, "repo", counter); err != nil {
+		return 0, err
 	}
 	return counter.n, nil
 }
@@ -805,7 +834,7 @@ func (c *countReader) Read(p []byte) (int, error) {
 func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
 	unlock := g.lockTask(taskID)
 	defer unlock()
-	if _, err := g.pool.Exec(ctx, `DELETE FROM resource_locks WHERE task_id=$1`, taskID); err != nil {
+	if _, err := g.lifecycle.Exec(ctx, `DELETE FROM resource_locks WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
 	g.mu.Lock()
@@ -816,7 +845,7 @@ func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
 		}
 	}
 	g.mu.Unlock()
-	rows, err := g.pool.Query(ctx, `SELECT id, bot_id, created_at FROM sandboxes WHERE task_id=$1 AND destroyed_at IS NULL`, taskID)
+	rows, err := g.lifecycle.Query(ctx, `SELECT id, bot_id, created_at FROM sandboxes WHERE task_id=$1 AND destroyed_at IS NULL`, taskID)
 	if err != nil {
 		return err
 	}
@@ -834,16 +863,17 @@ func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
 	}
 	rows.Close()
 	for _, b := range boxes {
-		var out struct {
-			Files []string `json:"files"`
+		if g.sbx == nil {
+			return errors.New("sandbox provider is not configured")
 		}
-		if err := g.sbx.Do(ctx, "DELETE", "/v1/sandboxes/"+b.id, nil, &out); err != nil {
-			slog.Warn("destroy sandbox", "id", b.id, "err", err)
+		out, err := g.sbx.Finish(ctx, b.id)
+		if err != nil {
+			return fmt.Errorf("destroy sandbox %s: %w", b.id, err)
 		}
 		secs := time.Since(b.at).Seconds()
-		_, _ = g.pool.Exec(ctx, `UPDATE sandboxes SET status='destroyed', destroyed_at=now(), files=$2, destroy_reason=$3 WHERE id=$1`, b.id, orEmptyList(out.Files), reason)
-		_, _ = g.pool.Exec(ctx, `INSERT INTO usage_ledger(bot_id, task_id, kind, sandbox_seconds) VALUES ($1,$2,'sandbox',$3)`, b.bot, taskID, secs)
-		_ = audit.Record(ctx, g.pool, audit.Entry{Actor: "system:gateway", Action: "sandbox.destroy", Target: "sandbox:" + b.id,
+		_, _ = g.lifecycle.Exec(ctx, `UPDATE sandboxes SET status='destroyed', destroyed_at=now(), files=$2, destroy_reason=$3 WHERE id=$1`, b.id, orEmptyList(out.Files), reason)
+		_, _ = g.lifecycle.Exec(ctx, `INSERT INTO usage_ledger(bot_id, task_id, kind, sandbox_seconds) VALUES ($1,$2,'sandbox',$3)`, b.bot, taskID, secs)
+		g.lifecycle.Audit(ctx, audit.Entry{Actor: "system:gateway", Action: "sandbox.destroy", Target: "sandbox:" + b.id,
 			Detail: map[string]any{"task": taskID, "reason": reason, "files": orEmptyList(out.Files), "seconds": int(secs)}})
 	}
 	return g.broker.Do(ctx, "POST", "/v1/leases/revoke", map[string]any{"taskId": taskID}, nil)
@@ -859,7 +889,7 @@ func orEmptyList(s []string) []string {
 func (g *Gateway) freeze(pause bool) http.HandlerFunc {
 	return httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
-		rows, err := g.pool.Query(r.Context(), `SELECT id FROM sandboxes WHERE task_id=$1 AND destroyed_at IS NULL`, id)
+		rows, err := g.lifecycle.Query(r.Context(), `SELECT id FROM sandboxes WHERE task_id=$1 AND destroyed_at IS NULL`, id)
 		if err != nil {
 			return err
 		}
@@ -867,15 +897,24 @@ func (g *Gateway) freeze(pause bool) http.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		action, status := "resume", "running"
+		status := "running"
 		if pause {
-			action, status = "pause", "frozen"
+			status = "frozen"
 		}
 		for _, s := range list {
-			if err := g.sbx.Do(r.Context(), "POST", "/v1/sandboxes/"+s+"/"+action, nil, nil); err != nil {
+			if g.sbx == nil {
+				return errors.New("sandbox provider is not configured")
+			}
+			var err error
+			if pause {
+				err = g.sbx.Pause(r.Context(), s)
+			} else {
+				err = g.sbx.Resume(r.Context(), s)
+			}
+			if err != nil {
 				return err
 			}
-			_, _ = g.pool.Exec(r.Context(), `UPDATE sandboxes SET status=$2 WHERE id=$1`, s, status)
+			_, _ = g.lifecycle.Exec(r.Context(), `UPDATE sandboxes SET status=$2 WHERE id=$1`, s, status)
 		}
 		httpx.JSON(w, http.StatusOK, map[string]any{"sandboxes": list, "status": status})
 		return nil
@@ -915,8 +954,11 @@ func (g *Gateway) Handler() http.Handler {
 		return nil
 	}))
 	mux.Handle("GET /v1/sandboxes", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-		var out map[string]any
-		if err := g.sbx.Do(r.Context(), "GET", "/v1/sandboxes", nil, &out); err != nil {
+		if g.sbx == nil {
+			return errors.New("sandbox provider is not configured")
+		}
+		out, err := g.sbx.List(r.Context())
+		if err != nil {
 			return err
 		}
 		httpx.JSON(w, http.StatusOK, out)
