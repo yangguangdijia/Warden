@@ -116,6 +116,12 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 
 [安全边界](docs/security.md) · [影子期和审批前检查](docs/shadow-critic.md) · [技能版本](docs/skills.md) · [设计与路线图](docs/design/warden-design-v2.md)
 
+## 长期记忆治理
+
+长期记忆通过 `/api/memory/` 的后端治理接口管理：候选须经人工审核才可召回，召回必须指定 scope，过期记忆不返回。审核人可拒绝候选或显式替代同 scope、同 key 的现有记忆。遗忘会擦除正文并保留墓碑，阻止相同内容重新进入待审队列。
+
+**恢复前务必独立保存最新墓碑清单。** 从旧数据库备份恢复后，管理员或安全人员须在开放服务前重放该清单，才能擦除备份中已遗忘的内容；旧备份本身不会自动获得后来产生的墓碑。墓碑包含内容哈希和范围等元数据，需按敏感数据保护。接口与限制见[未发布说明](docs/releases/unreleased-p2-memory-governance.md)。
+
 ## 开发验证
 
 用 Go 1.26 运行 `go build ./...` 和 `go test ./...`。设置 `WARDEN_TEST_DATABASE_URL` 后执行数据库用例，地址必须指向支持创建 schema 的可丢弃实例。
