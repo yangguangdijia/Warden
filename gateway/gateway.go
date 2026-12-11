@@ -763,6 +763,7 @@ func (g *Gateway) execSandbox(ctx context.Context, t *taskCtx, sbx, cmd string, 
 func (g *Gateway) pipeArchive(ctx context.Context, lease, repo, ref, sbx string) (int64, error) {
 	body, _ := json.Marshal(map[string]any{"leaseId": lease, "repo": repo, "ref": ref})
 	req, _ := http.NewRequestWithContext(ctx, "POST", g.broker.Base+"/v1/git/archive", bytes.NewReader(body))
+	httpx.SetTraceHeader(req)
 	req.Header.Set("Authorization", "Bearer "+g.broker.Token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
@@ -776,6 +777,7 @@ func (g *Gateway) pipeArchive(ctx context.Context, lease, repo, ref, sbx string)
 	}
 	counter := &countReader{r: resp.Body}
 	put, _ := http.NewRequestWithContext(ctx, "PUT", g.sbx.Base+"/v1/sandboxes/"+sbx+"/archive?dir=repo", counter)
+	httpx.SetTraceHeader(put)
 	put.Header.Set("Authorization", "Bearer "+g.sbx.Token)
 	put.Header.Set("Content-Type", "application/x-tar")
 	presp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(put)
@@ -922,5 +924,5 @@ func (g *Gateway) Handler() http.Handler {
 		httpx.JSON(w, http.StatusOK, out)
 		return nil
 	}))
-	return mux
+	return httpx.Trace(mux)
 }

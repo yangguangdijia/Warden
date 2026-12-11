@@ -430,7 +430,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v1/sandboxes/{id}/pause", s.setPaused(true))
 	mux.Handle("POST /v1/sandboxes/{id}/resume", s.setPaused(false))
 	mux.Handle("DELETE /v1/sandboxes/{id}", httpx.Handler(s.delete))
-	return mux
+	return httpx.Trace(mux)
 }
 
 // Run starts background maintenance.

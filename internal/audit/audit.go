@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/internal/db"
+	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
 const genesis = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -68,6 +69,16 @@ func Append(ctx context.Context, q db.Querier, e Entry) error {
 	e.Seq = seq + 1
 	e.PrevHash = prev
 	e.At = time.Now().UTC().Truncate(time.Microsecond)
+	if traceID := httpx.TraceIDFromContext(ctx); traceID != "" {
+		if _, exists := e.Detail["trace_id"]; !exists {
+			detail := make(map[string]any, len(e.Detail)+1)
+			for k, v := range e.Detail {
+				detail[k] = v
+			}
+			detail["trace_id"] = traceID
+			e.Detail = detail
+		}
+	}
 	detail, err := canonicalDetail(e.Detail)
 	if err != nil {
 		return err
