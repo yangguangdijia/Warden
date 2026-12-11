@@ -16,6 +16,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/harness"
+	"github.com/yangguangdijia/warden/core/memory"
 	"github.com/yangguangdijia/warden/core/metrics"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
@@ -37,11 +38,17 @@ type Server struct {
 	watch        *watch.Service
 	metrics      *metrics.Service
 	secureCookie bool
+	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
 }
 
 // New builds the API server.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
 	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, secureCookie: secureCookie}
+}
+
+// SetMemoryRecall installs the optional semantic recall provider before serving requests.
+func (s *Server) SetMemoryRecall(recall func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)) {
+	s.mem0Recall = recall
 }
 
 // rows runs a query and returns each row as a JSON-friendly map.

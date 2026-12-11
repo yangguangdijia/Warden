@@ -39,6 +39,9 @@ services:
       WARDEN_GATEWAY_TOKEN: ${WARDEN_GATEWAY_TOKEN:?}
       WARDEN_MODELS: ${WARDEN_MODELS:-}
       WARDEN_SECURE_COOKIE: ${WARDEN_SECURE_COOKIE:-false}
+      WARDEN_MEM0_URL: ${WARDEN_MEM0_URL:-}
+      WARDEN_MEM0_TOKEN: ${WARDEN_MEM0_TOKEN:-}
+      WARDEN_MEM0_TIMEOUT: ${WARDEN_MEM0_TIMEOUT:-}
     ports: ["127.0.0.1:8080:8080"]
     healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"], interval: 10s}
     networks: [data, control, egress]
@@ -80,6 +83,21 @@ services:
     cap_drop: [ALL]
     depends_on: {core: {condition: service_started}}
     networks: [control]
+
+  # 需提供 digest 固定的已审核镜像及内部 LLM、embedder、向量存储；本机未实测。
+  mem0:
+    image: ${MEM0_IMAGE:-warden/mem0-sidecar:unconfigured}
+    profiles: [mem0]
+    environment:
+      MEM0_TELEMETRY: "false"
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "1"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+    networks: [control]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
 
   # 构建沙箱镜像（只构建，不运行）
   sandbox-ops:
