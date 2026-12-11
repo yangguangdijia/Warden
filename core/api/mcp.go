@@ -1,16 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/grants"
-	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
-// MCP exposes a controlled subset over JSON-RPC 2.0 (Streamable HTTP, single response).
-// Clients can delegate and observe. Approval and command execution are not exposed.
 var mcpTools = []map[string]any{
 	{"name": "dispatch_mission", "description": "派发任务网络：指定一个或多个 Bot，或不指定时自动匹配；relay=true 时按顺序接力", "inputSchema": map[string]any{
 		"type": "object", "required": []string{"input"}, "properties": map[string]any{
@@ -29,90 +30,82 @@ var mcpTools = []map[string]any{
 	{"name": "list_approvals", "description": "列出待我处理的审批（审批需在 Warden 管理端完成）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 }
 
-func (s *Server) mcp(w http.ResponseWriter, r *http.Request, u *bots.User) error {
-	var req struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		} `json:"params"`
+// mcpHandler relies on requireUser to authenticate every request before it reaches
+// the SDK. The SDK's token identity binds each stateful session to its owner.
+func (s *Server) mcpHandler() http.Handler {
+	return s.mcpHandlerWithMiddleware()
+}
+
+func (s *Server) mcpHandlerWithMiddleware(middleware ...mcp.Middleware) http.Handler {
+	server := mcp.NewServer(&mcp.Implementation{Name: "warden", Version: "0.2.0"}, nil)
+	server.AddReceivingMiddleware(middleware...)
+	for _, definition := range mcpTools {
+		name := definition["name"].(string)
+		tool := &mcp.Tool{Name: name, Description: definition["description"].(string), InputSchema: definition["inputSchema"]}
+		mcp.AddTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+			if req.Extra == nil || req.Extra.TokenInfo == nil {
+				return mcpText(map[string]any{"error": "unauthenticated"}, true), nil, nil
+			}
+			u, _ := req.Extra.TokenInfo.Extra["user"].(*bots.User)
+			if u == nil || u.ID == "" || u.ID != req.Extra.TokenInfo.UserID {
+				return mcpText(map[string]any{"error": "unauthenticated"}, true), nil, nil
+			}
+			return s.callMCPTool(ctx, u, name, args), nil, nil
+		})
 	}
-	if err := httpx.Decode(r, 1<<16, &req); err != nil {
-		return err
-	}
-	reply := func(result any, code int, msg string) error {
-		out := map[string]any{"jsonrpc": "2.0", "id": req.ID}
-		if msg != "" {
-			out["error"] = map[string]any{"code": code, "message": msg}
-		} else {
-			out["result"] = result
+	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{SessionTimeout: 30 * time.Minute, MaxRequestBodyBytes: 1 << 16, PropagateRequestCancellation: true})
+	bridge := auth.RequireBearerToken(func(ctx context.Context, _ string, _ *http.Request) (*auth.TokenInfo, error) {
+		u := userFrom(ctx)
+		if u == nil || u.ID == "" {
+			return nil, auth.ErrInvalidToken
 		}
-		if req.ID == nil {
-			w.WriteHeader(http.StatusAccepted)
-			return nil
+		return &auth.TokenInfo{UserID: u.ID, Extra: map[string]any{"user": u}}, nil
+	}, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(transport)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if userFrom(r.Context()) == nil {
+			http.Error(w, "unauthenticated", http.StatusUnauthorized)
+			return
 		}
-		return ok(w, out)
+		// Authentication already happened in requireUser, including cookie sessions.
+		// A synthetic header lets the SDK attach its private session-owner identity.
+		r = r.Clone(r.Context())
+		r.Header.Set("Authorization", "Bearer authenticated")
+		bridge.ServeHTTP(w, r)
+	})
+}
+
+func mcpText(v any, isError bool) *mcp.CallToolResult {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "internal error"}}}
 	}
-	text := func(v any, isErr bool) map[string]any {
-		b, _ := json.MarshalIndent(v, "", "  ")
-		return map[string]any{"content": []map[string]any{{"type": "text", "text": string(b)}}, "isError": isErr}
-	}
-	switch req.Method {
-	case "initialize":
-		return reply(map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]any{"name": "warden", "version": "0.2.0"},
-			"capabilities": map[string]any{"tools": map[string]any{}}}, 0, "")
-	case "notifications/initialized", "ping":
-		return reply(map[string]any{}, 0, "")
-	case "tools/list":
-		return reply(map[string]any{"tools": mcpTools}, 0, "")
-	case "tools/call":
-	default:
-		return reply(nil, -32601, "method not found")
-	}
-	ctx, a := r.Context(), req.Params.Arguments
+	return &mcp.CallToolResult{IsError: isError, Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}
+}
+
+func (s *Server) callMCPTool(ctx context.Context, u *bots.User, name string, a map[string]any) *mcp.CallToolResult {
 	str := func(k string) string { v, _ := a[k].(string); return v }
-	switch req.Params.Name {
+	var v any
+	var err error
+	switch name {
+	case "dispatch_mission", "delegate_task":
+		err = grants.DirectDispatchBlockedError("mcp." + name)
+		return mcpText(map[string]any{"code": "direct_dispatch_blocked", "error": err.Error()}, true)
 	case "list_bots":
-		list, err := s.rows(ctx, `SELECT b.name, b.display_name, b.role, b.status, b.trust_level FROM bots b WHERE b.status='running' AND `+visibleBot, vis(u)...)
-		if err != nil {
-			return err
-		}
-		return reply(text(list, false), 0, "")
-	case "dispatch_mission":
-		err := grants.DirectDispatchBlockedError("mcp.dispatch_mission")
-		return reply(text(map[string]any{"code": "direct_dispatch_blocked", "error": err.Error()}, true), 0, "")
+		v, err = s.rows(ctx, `SELECT b.name, b.display_name, b.role, b.status, b.trust_level FROM bots b WHERE b.status='running' AND `+visibleBot, vis(u)...)
 	case "get_mission":
-		d, err := s.missionDetail(ctx, u, str("id"))
-		if err != nil {
-			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
-		}
-		return reply(text(d, false), 0, "")
+		v, err = s.missionDetail(ctx, u, str("id"))
 	case "match_bots":
-		list, err := s.missions.Match(ctx, u, str("input"))
-		if err != nil {
-			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
-		}
-		return reply(text(list, false), 0, "")
-	case "delegate_task":
-		err := grants.DirectDispatchBlockedError("mcp.delegate_task")
-		return reply(text(map[string]any{"code": "direct_dispatch_blocked", "error": err.Error()}, true), 0, "")
+		v, err = s.missions.Match(ctx, u, str("input"))
 	case "get_task":
-		if err := s.canSeeTask(ctx, u, str("id")); err != nil {
-			return reply(text(map[string]any{"error": err.Error()}, true), 0, "")
+		if err = s.canSeeTask(ctx, u, str("id")); err == nil {
+			v, err = s.row(ctx, `SELECT id, title, status, confidence, result, error, created_at, finished_at FROM tasks WHERE id::text=$1`, str("id"))
 		}
-		t, err := s.row(ctx, `SELECT id, title, status, confidence, result, error, created_at, finished_at FROM tasks WHERE id::text=$1`, str("id"))
-		if err != nil {
-			return err
-		}
-		return reply(text(t, false), 0, "")
 	case "list_approvals":
-		list, err := s.rows(ctx, `SELECT a.id, a.title, a.kind, a.required, a.created_at FROM approvals a LEFT JOIN bots b ON b.id=a.bot_id
-			WHERE a.status='pending' AND ($1 OR b.owner_id=$2::uuid)`, u.Has("admin") || u.Has("security"), u.ID)
-		if err != nil {
-			return err
-		}
-		return reply(text(list, false), 0, "")
+		v, err = s.rows(ctx, `SELECT a.id, a.title, a.kind, a.required, a.created_at FROM approvals a LEFT JOIN bots b ON b.id=a.bot_id
+   WHERE a.status='pending' AND ($1 OR b.owner_id=$2::uuid)`, u.Has("admin") || u.Has("security"), u.ID)
 	}
-	return reply(nil, -32602, "unknown tool")
+	if err != nil {
+		return mcpText(map[string]any{"error": "operation failed or resource not found"}, true)
+	}
+	return mcpText(v, false)
 }
