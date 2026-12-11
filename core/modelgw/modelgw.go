@@ -239,27 +239,30 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 			errs = append(errs, p.Name+": 限流")
 			continue
 		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		var reservationID string
 		if enabled {
 			amount, err := estimateBudgetMicro(req, p)
 			if err != nil {
+				cancel()
 				return nil, fmt.Errorf("estimate budget: %w", err)
 			}
 			reservationID = ids.UUID()
-			err = g.ReserveBudget(ctx, BudgetReservation{ID: reservationID, BotID: req.BotID, TaskID: req.TaskID, AmountMicro: amount}, req.BudgetCNY)
+			err = g.ReserveBudget(attemptCtx, BudgetReservation{ID: reservationID, BotID: req.BotID, TaskID: req.TaskID, AmountMicro: amount}, req.BudgetCNY)
 			if errors.Is(err, ErrBudget) {
+				cancel()
 				budgetDenied = true
 				errs = append(errs, p.Name+": budget exhausted")
 				continue
 			}
 			if err != nil {
+				cancel()
 				return nil, fmt.Errorf("reserve budget: %w", err)
 			}
 		}
 		start := time.Now()
-		callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		// A reservation covers retries only if unsuccessful 429/5xx attempts are not billed by the provider.
-		r, callErr := g.call(callCtx, p, req)
+		r, callErr := g.call(attemptCtx, p, req)
 		cancel()
 		latency := time.Since(start)
 		if callErr != nil {
