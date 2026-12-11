@@ -14,8 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/tasks"
-	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
@@ -130,75 +130,8 @@ func validate(items []Item, relay bool) ([]Item, error) {
 	return out, nil
 }
 
-// Create validates the request and writes the mission and its tasks in one transaction.
+// Create is blocked for direct ungranted dispatch under P0 governance.
+// Mission tasks must obtain approved ExecutionGrants through /api/v3/requests.
 func (s *Service) Create(ctx context.Context, u *bots.User, req Request, source string) (*Created, error) {
-	input := strings.TrimSpace(req.Input)
-	if input == "" || len([]rune(input)) > tasks.MaxInput {
-		return nil, bad("bad_input", "任务需求不能为空且不超过 %d 字", tasks.MaxInput)
-	}
-	items := req.Tasks
-	if req.Auto || len(items) == 0 {
-		list, err := s.Match(ctx, u, input)
-		if err != nil {
-			return nil, err
-		}
-		items = nil
-		for _, c := range list {
-			items = append(items, Item{Bot: c.Name})
-		}
-	}
-	items, err := validate(items, req.Relay)
-	if err != nil {
-		return nil, err
-	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = tasks.Clip(input, 60)
-	}
-	out := &Created{Title: title, Status: "running"}
-	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `INSERT INTO missions(title, input, requested_by, source) VALUES ($1,$2,$3,$4) RETURNING id::text`,
-			title, input, u.ID, source).Scan(&out.ID); err != nil {
-			return err
-		}
-		ids := make([]string, len(items))
-		for i, it := range items {
-			var botID, status string
-			if err := tx.QueryRow(ctx, `SELECT b.id::text, b.status FROM bots b WHERE b.name=$4 AND `+visibleBot,
-				append(vis(u), it.Bot)...).Scan(&botID, &status); err != nil {
-				if !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-				return bad("bot_not_found", "Bot %s 不存在或你无权使用", it.Bot)
-			}
-			if status != "running" {
-				return httpx.Errf(http.StatusConflict, "bot_not_running", "Bot %s 当前状态为 %s，不能接收任务", it.Bot, status)
-			}
-			content := strings.TrimSpace(it.Input)
-			if content == "" {
-				content = input
-			}
-			deps := []string{}
-			for _, d := range it.DependsOn {
-				deps = append(deps, ids[d])
-			}
-			id, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: botID, RequestedBy: u.ID, Source: "mission", Input: content,
-				MissionID: out.ID, DependsOn: deps})
-			if err != nil {
-				return err
-			}
-			ids[i] = id
-			st := "queued"
-			if len(deps) > 0 {
-				st = "blocked"
-			}
-			out.Tasks = append(out.Tasks, CreatedTask{ID: id, Bot: it.Bot, Status: st, DependsOn: deps})
-		}
-		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + u.Username, Action: "mission.create", Target: "mission:" + out.ID,
-			Detail: map[string]any{"title": title, "tasks": len(items), "auto": req.Auto || len(req.Tasks) == 0, "relay": req.Relay, "source": source}})
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return nil, grants.DirectDispatchBlockedError("missions.Create:" + source)
 }

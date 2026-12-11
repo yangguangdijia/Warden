@@ -74,20 +74,30 @@ func (e *apiEnv) call(t *testing.T, token, method, path string, body any, out an
 func TestMissionAPI(t *testing.T) {
 	e, token := newAPI(t)
 	alice, carol, dave := token("alice"), token("carol"), token("dave")
-	var created struct {
-		Mission struct {
-			ID    string `json:"id"`
-			Tasks []struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"tasks"`
-		} `json:"mission"`
+	var blocked struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
 	}
-	if code := e.call(t, alice, "POST", "/api/missions", map[string]any{"input": "order 命名空间 Pod 重启", "relay": true,
-		"tasks": []map[string]any{{"bot": "order-sre"}, {"bot": "order-sre"}}}, &created); code != 201 || len(created.Mission.Tasks) != 2 {
-		t.Fatalf("create: %d %+v", code, created)
+	if code := e.call(t, alice, "POST", "/api/missions", map[string]any{"input": "order", "tasks": []map[string]any{{"bot": "order-sre"}}}, &blocked); code != 409 || blocked.Error.Code != "direct_dispatch_blocked" {
+		t.Fatalf("create: %d %+v", code, blocked)
 	}
-	id := created.Mission.ID
+	var count int
+	if err := e.pool.QueryRow(context.Background(), `SELECT count(*) FROM missions`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("blocked create wrote missions: %d %v", count, err)
+	}
+	var id string
+	err := e.pool.QueryRow(context.Background(), `INSERT INTO missions(title,input,requested_by,source) SELECT 'fixture','x',id,'web' FROM users WHERE username='alice' RETURNING id::text`).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, status := range []string{"queued", "blocked"} {
+		_, err = e.pool.Exec(context.Background(), `INSERT INTO tasks(bot_id,bot_version,requested_by,source,title,input,status,mission_id,created_at) SELECT b.id,1,u.id,'mission','fixture','x',$2,$1,now()+$3*interval '1 second' FROM bots b,users u WHERE b.name='order-sre' AND u.username='alice'`, id, status, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if code := e.call(t, dave, "GET", "/api/missions/"+id, nil, nil); code != 404 {
 		t.Fatalf("invisible mission: %d", code)
 	}

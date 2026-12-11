@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -16,10 +15,8 @@ import (
 	"github.com/yangguangdijia/warden/core/api"
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
-	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/skills"
-	"github.com/yangguangdijia/warden/gateway"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/testdb"
@@ -145,14 +142,10 @@ func TestSkillsLifecycle(t *testing.T) {
 	if err = e.review(e.reviewer, rejected, "reject"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.send(e.owner, rejected, "reject-01", "order")
-	code(t, err, 409)
 	newer := e.propose(t, []string{e.seed(t, e.bot, "order", events), e.seed(t, e.bot, "order", events), e.seed(t, e.bot, "test", events)})
 	if err = e.review(e.reviewer, newer, "approve"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.send(e.owner, r, "obsolete-1", "order")
-	code(t, err, 409)
 	rb := func(u *bots.User, from, to int) error {
 		return e.s.Rollback(e.ctx, u, e.bot, r.ID, skills.Rollback{From: from, To: to, Reason: "restore verified path"})
 	}
@@ -162,172 +155,54 @@ func TestSkillsLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	code(t, rb(e.owner, 3, 0), 409)
-	_, err = e.send(e.outsider, r, "foreign-01", "order")
-	code(t, err, 404)
-	_, err = e.send(e.member, r, "scope-001", "other")
-	code(t, err, 403)
-	_, err = e.send(e.member, r, "input-001", "../bad")
-	code(t, err, 400)
-	const n = 6
-	rs := make([]skills.Receipt, n)
-	errs := make([]error, n)
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Add(1)
-		go func() { defer wg.Done(); rs[i], errs[i] = e.send(e.member, r, "request-123", "order") }()
-	}
-	wg.Wait()
-	fresh := 0
-	for i, res := range rs {
-		if errs[i] != nil || res.TaskID == "" || res.TaskID != rs[0].TaskID {
-			t.Fatalf("retry %d: %+v %v", i, res, errs[i])
-		}
-		if !res.Existing {
-			fresh++
+	for _, u := range []*bots.User{e.owner, e.member, e.outsider} {
+		receipt, err := e.send(u, r, "request-123", "order")
+		var he *httpx.Error
+		if receipt.TaskID != "" || !errors.As(err, &he) || he.Status != 409 || he.Code != "direct_dispatch_blocked" {
+			t.Fatalf("dispatch: %+v %v", receipt, err)
 		}
 	}
-	if fresh != 1 {
-		t.Fatal("duplicate task", fresh)
+	var count int
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM tasks WHERE source='skill'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("skill tasks: %d %v", count, err)
 	}
-	_, err = e.send(e.member, r, "request-123", "test")
-	code(t, err, 409)
-	e.exec(t, `INSERT INTO estops(scope,target,active,reason,actor)VALUES('global','*',true,'test','test')`)
-	_, err = e.send(e.owner, r, "stopped-01", "order")
-	code(t, err, 403)
-	e.exec(t, `DELETE FROM estops`)
-	e.exec(t, `UPDATE bots SET status='paused' WHERE id=$1`, e.bot)
-	_, err = e.send(e.owner, r, "paused-01", "order")
-	code(t, err, 409)
-	e.exec(t, `UPDATE bots SET status='running',current_version=2 WHERE id=$1`, e.bot)
-	_, err = e.send(e.owner, r, "drift-001", "order")
-	code(t, err, 409)
 	if err = rb(e.owner, 1, 0); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.send(e.member, r, "off-0001", "order")
-	code(t, err, 409)
 	log, err := audit.Verify(e.ctx, e.pool)
 	if err != nil || !log.OK {
 		t.Fatal(log, err)
 	}
 }
 
-// Production HTTP routes -> PostgreSQL queue -> unchanged harness -> real gateway.
-// Only the credential broker / upstream Kubernetes service is replaced by a loopback fixture.
-func TestSkillsHTTPWorkerGateway(t *testing.T) {
+func TestSkillsHTTPDispatchBlocked(t *testing.T) {
 	e := setup(t)
-	var mu sync.Mutex
-	var paths []string
-	finished := make(chan struct{}, 2)
-	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/leases":
-			httpx.JSON(w, 200, map[string]any{"leaseId": "fixture", "expiresAt": time.Now().Add(time.Hour)})
-		case "/v1/proxy":
-			var in struct{ Method, Path string }
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Method != "GET" {
-				t.Errorf("unexpected proxy request: %+v %v", in, err)
-			}
-			mu.Lock()
-			paths = append(paths, in.Path)
-			mu.Unlock()
-			body := `{"items":[]}`
-			if in.Path == "/api/v1/namespaces/test/pods" {
-				body = `{"items":[{"metadata":{"name":"sample"},"status":{"phase":"Pending","reason":"OOMKilled","containerStatuses":[{"name":"app","ready":false,"restartCount":2,"state":{"waiting":{"reason":"OOMKilled"}}}]}}]}`
-			}
-			httpx.JSON(w, 200, map[string]any{"status": 200, "body": body})
-		case "/v1/leases/revoke":
-			httpx.JSON(w, 200, map[string]any{})
-			finished <- struct{}{}
-		default:
-			t.Errorf("unexpected broker path: %s", r.URL.Path)
-			w.WriteHeader(404)
-		}
-	}))
-	defer broker.Close()
-	g, err := gateway.New(e.pool, gateway.Config{Broker: httpx.NewClient(broker.URL, "", time.Second)})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected gateway call: %s", r.URL.Path) }))
+	defer gw.Close()
+	core := api.New(e.pool, modelgw.New(e.pool, nil), httpx.NewClient(gw.URL, "", time.Second), nil, false)
+	r := e.propose(t, e.ids)
+	if err := e.review(e.reviewer, r, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := api.CreateToken(e.ctx, core, e.member.Username, "fixture", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gs := httptest.NewServer(g.Handler())
-	defer gs.Close()
-	gw := httpx.NewClient(gs.URL, "", time.Second)
-	models := modelgw.New(e.pool, nil)
-	core := api.New(e.pool, models, gw, nil, false)
-	handler := core.Handler()
-	base := "/api/bots/" + e.bot + "/skills"
-	req := func(u *bots.User, path, method string, in, out any, want int) {
-		t.Helper()
-		b, _ := json.Marshal(in)
-		r := httptest.NewRequest(method, path, bytes.NewReader(b))
-		if u != nil {
-			token, err := api.CreateToken(e.ctx, core, u.Username, "fixture", 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.Header.Set("Authorization", "Bearer "+token)
-		}
-		resp := httptest.NewRecorder()
-		handler.ServeHTTP(resp, r)
-		if resp.Code != want {
-			t.Fatalf("%s %s: %d %s", method, path, resp.Code, resp.Body.String())
-		}
-		if out != nil {
-			if err := json.Unmarshal(resp.Body.Bytes(), out); err != nil {
-				t.Fatal(err)
-			}
-		}
+	body, _ := json.Marshal(skills.Dispatch{Version: r.Version, RequestKey: "worker-001", Params: skills.Params{Cluster: "lab", Namespace: "test"}})
+	req := httptest.NewRequest("POST", "/api/bots/"+e.bot+"/skills/"+r.ID+"/dispatch", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	core.Handler().ServeHTTP(rec, req)
+	var result struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
 	}
-	req(nil, base, "GET", nil, nil, 401)
-	req(e.outsider, base, "GET", nil, nil, 404)
-	var ref skills.Ref
-	req(e.owner, base, "POST", skills.Proposal{Name: "inspect", TaskIDs: e.ids}, &ref, 201)
-	review := skills.Review{Version: 1, Digest: ref.Digest, Decision: "approve", Reason: "verified"}
-	req(e.owner, base+"/"+ref.ID+"/review", "POST", review, nil, 403)
-	req(e.reviewer, base+"/"+ref.ID+"/review", "POST", review, nil, 200)
-	var receipt skills.Receipt
-	send := skills.Dispatch{Version: 1, RequestKey: "worker-001", Params: skills.Params{Cluster: "lab", Namespace: "test"}}
-	req(e.member, base+"/"+ref.ID+"/dispatch", "POST", send, &receipt, 201)
-	req(e.member, base+"/"+ref.ID+"/dispatch", "POST", send, nil, 200)
-	var before int
-	if err = e.pool.QueryRow(e.ctx, `SELECT count(*) FROM tool_calls WHERE task_id=$1`, receipt.TaskID).Scan(&before); err != nil || before != 0 {
-		t.Fatal("dispatch must not invoke tools", before, err)
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 409 || result.Error.Code != "direct_dispatch_blocked" {
+		t.Fatalf("dispatch: %d %s %v", rec.Code, rec.Body.String(), err)
 	}
-	runOne := func() {
-		t.Helper()
-		ctx, cancel := context.WithCancel(e.ctx)
-		done := make(chan struct{})
-		go func() { defer close(done); harness.New(e.pool, models, gw).Run(ctx) }()
-		defer func() { cancel(); <-done }()
-		select {
-		case <-finished:
-		case <-time.After(15 * time.Second):
-			t.Fatal("worker did not finish")
-		}
-	}
-	runOne()
-	mu.Lock()
-	got := slices.Clone(paths)
-	mu.Unlock()
-	if !slices.Equal(got, []string{"/api/v1/namespaces/test/pods", "/api/v1/namespaces/test/events"}) {
-		t.Fatalf("broker reads: %v", got)
-	}
-	var verified, callCount, planning int
-	var status string
-	if err = e.pool.QueryRow(e.ctx, `SELECT status,(SELECT count(*) FROM task_steps WHERE task_id=t.id AND verified AND status='done'),(SELECT count(*) FROM tool_calls WHERE task_id=t.id AND status='ok' AND decision='allow'),(SELECT count(*) FROM usage_ledger WHERE task_id=t.id AND purpose IN ('plan','step')) FROM tasks t WHERE id=$1`, receipt.TaskID).Scan(&status, &verified, &callCount, &planning); err != nil || status != "completed" || verified != 2 || callCount != 2 || planning != 0 {
-		t.Fatalf("worker status=%s verified=%d calls=%d modelPlanOrStep=%d err=%v", status, verified, callCount, planning, err)
-	}
-	// The approval is not a policy exemption: revoke requester scope AFTER enqueue.
-	send.RequestKey = "worker-002"
-	req(e.member, base+"/"+ref.ID+"/dispatch", "POST", send, &receipt, 201)
-	e.exec(t, `UPDATE users SET scopes='{}' WHERE id=$1`, e.member.ID)
-	runOne()
-	if err = e.pool.QueryRow(e.ctx, `SELECT status,(SELECT count(*) FROM tool_calls WHERE task_id=t.id AND status='denied') FROM tasks t WHERE id=$1`, receipt.TaskID).Scan(&status, &callCount); err != nil || status != "needs_human" || callCount != 1 {
-		t.Fatalf("live denial: %s %d %v", status, callCount, err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(paths) != 2 {
-		t.Fatalf("denied call reached broker: %v", paths)
+	var count int
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM tasks WHERE source='skill'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("skill tasks: %d %v", count, err)
 	}
 }

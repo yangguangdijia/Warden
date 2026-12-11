@@ -23,6 +23,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/critic"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
@@ -34,12 +35,14 @@ import (
 
 // Config for the gateway.
 type Config struct {
-	Broker        *httpx.Client
-	Sandboxd      *httpx.Client
-	LockWait      time.Duration
-	MaxSandbox    int // highest sandbox level provided by this deployment (S1 in M0)
-	VerifyTimeout time.Duration
-	PollEvery     time.Duration
+	Broker          *httpx.Client
+	Sandboxd        *httpx.Client
+	LockWait        time.Duration
+	MaxSandbox      int // highest sandbox level provided by this deployment (S1 in M0)
+	VerifyTimeout   time.Duration
+	PollEvery       time.Duration
+	Gate            *grants.Gate
+	GrantAuthorizer grants.Authorizer
 }
 
 // Gateway serves tool invocations.
@@ -51,6 +54,8 @@ type Gateway struct {
 	lockWait      time.Duration
 	verifyTimeout time.Duration
 	pollEvery     time.Duration
+	gate          *grants.Gate
+	grantAuth     grants.Authorizer
 	tools         map[string]*Tool
 	order         []string
 	schemas       map[string]*jsonschema.Schema
@@ -58,6 +63,11 @@ type Gateway struct {
 	leases        map[string]leaseRef
 	boxes         map[string]string // task -> sandbox id
 	taskLocks     sync.Map
+	// Optional seams for isolated unit/contract tests without a live PostgreSQL instance.
+	loadTaskFn func(ctx context.Context, id string) (*taskCtx, error)
+	estopFn    func(ctx context.Context, t *taskCtx) (string, error)
+	recordFn   func(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, approval string)
+	auditFn    func(ctx context.Context, t *taskCtx, tool *Tool, args Args, res *InvokeResult, approvedBy string)
 }
 
 type leaseRef struct {
@@ -66,10 +76,19 @@ type leaseRef struct {
 }
 
 // New builds a gateway with the built-in connectors.
+// Execution gate defaults strictly to fail-closed (disabled) when cfg.Gate is nil.
 func New(pool *pgxpool.Pool, cfg Config) (*Gateway, error) {
+	gate := cfg.Gate
+	if gate == nil {
+		gate = grants.FailClosedGate()
+	}
+	auth := cfg.GrantAuthorizer
+	if auth == nil && pool != nil {
+		auth = &grants.PGStore{Pool: pool, Gate: gate}
+	}
 	g := &Gateway{pool: pool, broker: cfg.Broker, sbx: cfg.Sandboxd, maxSandbox: cfg.MaxSandbox,
-		verifyTimeout: cfg.VerifyTimeout, pollEvery: cfg.PollEvery, tools: map[string]*Tool{},
-		schemas: map[string]*jsonschema.Schema{}, leases: map[string]leaseRef{}, boxes: map[string]string{}}
+		verifyTimeout: cfg.VerifyTimeout, pollEvery: cfg.PollEvery, gate: gate, grantAuth: auth,
+		tools: map[string]*Tool{}, schemas: map[string]*jsonschema.Schema{}, leases: map[string]leaseRef{}, boxes: map[string]string{}}
 	g.lockWait = cfg.LockWait
 	if g.lockWait == 0 {
 		g.lockWait = 10 * time.Second
@@ -140,7 +159,7 @@ type taskCtx struct {
 	ShadowPeriod                                             *string
 	CurrentVersion                                           int
 	ID, BotID, BotName, Team, Status, BotStatus, Role, Image string
-	MissionID, Input, Title, SignalID                        string
+	MissionID, Input, Title, SignalID, GrantID               string
 	Depth                                                    int
 	TrustCap                                                 *int
 	ScopeCap                                                 *charter.Scope
@@ -152,6 +171,9 @@ type taskCtx struct {
 }
 
 func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
+	if g.loadTaskFn != nil {
+		return g.loadTaskFn(ctx, id)
+	}
 	t := &taskCtx{ID: id}
 	var yaml string
 	var ownerScopes, reqScopes []byte
@@ -159,7 +181,7 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 	var roleSpec map[string]any
 	err := g.pool.QueryRow(ctx, `
 		SELECT t.status, t.bot_id, t.bot_version, b.name, b.team, b.status, b.trust_level, b.role, c.yaml,
-		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec, coalesce(t.mission_id::text,''), t.input, t.title, coalesce(t.signal_id::text,''), t.depth, t.trust_cap, t.scope_cap, t.context, t.intent_input
+		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec, coalesce(t.mission_id::text,''), t.input, t.title, coalesce(t.signal_id::text,''), coalesce(t.grant_id::text,''), t.depth, t.trust_cap, t.scope_cap, t.context, t.intent_input
 		       , sp.id, b.current_version
 		FROM tasks t JOIN bots b ON b.id=t.bot_id
 		LEFT JOIN shadow_periods sp ON sp.bot_id=b.id AND sp.superseded_at IS NULL AND sp.promoted_at IS NULL
@@ -168,7 +190,7 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 		JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=t.requested_by
 		JOIN roles r ON r.name=b.role
 		WHERE t.id=$1`, id).Scan(&t.Status, &t.BotID, &t.BotVersion, &t.BotName, &t.Team, &t.BotStatus, &t.Trust, &t.Role, &yaml,
-		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput, &t.ShadowPeriod, &t.CurrentVersion)
+		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.GrantID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput, &t.ShadowPeriod, &t.CurrentVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "task_not_found", "任务 %s 不存在", id)
 	}
@@ -197,6 +219,9 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 }
 
 func (g *Gateway) estop(ctx context.Context, t *taskCtx) (string, error) {
+	if g.estopFn != nil {
+		return g.estopFn(ctx, t)
+	}
 	var reason string
 	err := g.pool.QueryRow(ctx, `SELECT reason FROM estops WHERE active AND (
 		(scope='global') OR (scope='bot' AND target=$1) OR (scope='team' AND target=$2 AND $2<>'')) LIMIT 1`, t.BotID, t.Team).Scan(&reason)
@@ -329,12 +354,55 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	}
 	args := Args(req.Args)
 	target := tool.Target(args)
-	if tool.Connection != nil {
+	if tool.Connection != nil && g.pool != nil {
 		target.Prod = g.isProd(ctx, tool.Connection(args))
 	}
 	stop, err := g.estop(ctx, t)
 	if err != nil {
 		return nil, err
+	}
+	if !g.gate.Enabled() {
+		res.Decision = policy.Deny
+		res.Reasons = []string{"execution_disabled", "执行授权门禁默认关闭（fail-closed）"}
+		res.Error = "执行授权门禁默认关闭（fail-closed）"
+		rec("denied", "")
+		return res, nil
+	}
+	if stop != "" {
+		res.Decision = policy.Deny
+		res.Reasons = []string{"estop_active", "急停生效: " + stop}
+		res.Error = "急停生效: " + stop
+		rec("denied", "")
+		return res, nil
+	}
+	if g.grantAuth == nil || t.GrantID == "" {
+		res.Decision = policy.Deny
+		res.Reasons = []string{"execution_grant_required", "任务缺少有效的 ExecutionGrant，禁止执行工具"}
+		res.Error = "任务缺少有效的 ExecutionGrant，禁止执行工具"
+		rec("denied", "")
+		return res, nil
+	}
+	grantReq := grants.AuthorizeRequest{
+		GrantID:      t.GrantID,
+		TaskID:       t.ID,
+		BotID:        t.BotID,
+		BotVersion:   t.BotVersion,
+		RequestedBy:  t.Requester.ID,
+		Team:         t.Team,
+		Tool:         policy.Tool{Name: tool.Name, Risk: tool.Risk, MinSandbox: tool.MinSandbox},
+		Target:       target,
+		InvocationID: res.ToolCallID,
+	}
+	grantRes, err := g.grantAuth.Authorize(ctx, grantReq)
+	if err != nil {
+		return nil, err
+	}
+	if !grantRes.Allowed {
+		res.Decision = policy.Deny
+		res.Reasons = []string{grantRes.Code, grantRes.Reason}
+		res.Error = grantRes.Reason
+		rec("denied", "")
+		return res, nil
 	}
 	in := g.policyInput(t, tool, target, stop)
 	if tool.Risk != policy.RiskRead {
@@ -463,6 +531,18 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 			return res, nil
 		}
 	}
+	grantReq.Consume = true
+	grantRes, err = g.grantAuth.Authorize(ctx, grantReq)
+	if err != nil {
+		return nil, err
+	}
+	if !grantRes.Allowed {
+		res.Decision = policy.Deny
+		res.Reasons = []string{grantRes.Code, grantRes.Reason}
+		res.Error = grantRes.Reason
+		rec("denied", res.ApprovalID)
+		return res, nil
+	}
 	out, err := tool.Run(env, args, plan)
 	if env.Sandbox != "" {
 		res.Reasons = append(res.Reasons, "sandbox:"+env.Sandbox)
@@ -507,6 +587,13 @@ func normalize(v map[string]any) any {
 }
 
 func (g *Gateway) record(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, approval string) {
+	if g.recordFn != nil {
+		g.recordFn(ctx, t, req, res, approval)
+		return
+	}
+	if g.pool == nil {
+		return
+	}
 	var approvalID any
 	if approval != "" {
 		approvalID = approval
@@ -554,6 +641,13 @@ func orDeny(s string) string {
 }
 
 func (g *Gateway) auditCall(ctx context.Context, t *taskCtx, tool *Tool, args Args, res *InvokeResult, approvedBy string) {
+	if g.auditFn != nil {
+		g.auditFn(ctx, t, tool, args, res, approvedBy)
+		return
+	}
+	if g.pool == nil {
+		return
+	}
 	if tool.Risk == policy.RiskRead && res.Status == "ok" {
 		return // read calls are kept in tool_calls; the audit chain holds actions and decisions
 	}
@@ -845,6 +939,11 @@ func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
 		_, _ = g.pool.Exec(ctx, `INSERT INTO usage_ledger(bot_id, task_id, kind, sandbox_seconds) VALUES ($1,$2,'sandbox',$3)`, b.bot, taskID, secs)
 		_ = audit.Record(ctx, g.pool, audit.Entry{Actor: "system:gateway", Action: "sandbox.destroy", Target: "sandbox:" + b.id,
 			Detail: map[string]any{"task": taskID, "reason": reason, "files": orEmptyList(out.Files), "seconds": int(secs)}})
+	}
+	if g.grantAuth != nil {
+		if err := g.grantAuth.CompleteTaskGrant(ctx, taskID, "system:gateway", reason); err != nil {
+			slog.Warn("complete task grant", "task", taskID, "err", err)
+		}
 	}
 	return g.broker.Do(ctx, "POST", "/v1/leases/revoke", map[string]any{"taskId": taskID}, nil)
 }

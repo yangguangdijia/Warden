@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -70,7 +71,7 @@ func newP1(t *testing.T, trust int) *p1env {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(broker.Close)
-	g, err := New(pool, Config{Broker: httpx.NewClient(broker.URL, "t", 5*time.Second), LockWait: 300 * time.Millisecond})
+	g, err := New(pool, Config{Gate: grants.NewGate(true), Broker: httpx.NewClient(broker.URL, "t", 5*time.Second), LockWait: 300 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,12 @@ func (e *p1env) task(t *testing.T, mod func(*tasks.Spec)) string {
 	var id string
 	if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
 		var err error
+		grant := testdb.Grant(t, tx, e.bot, e.owner, []string{"fake.change", "fake.norollback", "fake.drain"}, charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}})
+		s.GrantID = grant.ID
 		id, err = tasks.Insert(ctx, tx, s)
+		if err == nil {
+			testdb.BindGrant(t, tx, grant, id)
+		}
 		return err
 	}); err != nil {
 		t.Fatal(err)

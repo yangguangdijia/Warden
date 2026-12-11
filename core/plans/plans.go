@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
@@ -20,8 +22,10 @@ type Details struct {
 
 type Submission struct {
 	Details
-	Bot            string `json:"bot"`
-	IdempotencyKey string `json:"idempotencyKey"`
+	Steps          []string       `json:"steps,omitempty"`
+	TargetScope    *charter.Scope `json:"targetScope,omitempty"`
+	Bot            string         `json:"bot"`
+	IdempotencyKey string         `json:"idempotencyKey"`
 }
 
 type Expected struct {
@@ -32,24 +36,35 @@ type Expected struct {
 type Revision struct {
 	Expected
 	Details
+	Steps       []string       `json:"steps,omitempty"`
+	TargetScope *charter.Scope `json:"targetScope,omitempty"`
+}
+
+type GrantOptions struct {
+	StepAllowlist []string       `json:"stepAllowlist,omitempty"`
+	TargetScope   *charter.Scope `json:"targetScope,omitempty"`
+	TTLSeconds    int            `json:"ttlSeconds,omitempty"`
+	MaxExecutions int            `json:"maxExecutions,omitempty"`
 }
 
 type Decision struct {
 	Expected
-	Decision       string `json:"decision"`
-	Reason         string `json:"reason"`
-	IdempotencyKey string `json:"idempotencyKey"`
+	Decision       string        `json:"decision"`
+	Reason         string        `json:"reason"`
+	IdempotencyKey string        `json:"idempotencyKey"`
+	Grant          *GrantOptions `json:"grant,omitempty"`
 }
 
 type Draft struct {
 	Details
-	Bot           string   `json:"bot"`
-	BotID         string   `json:"botId"`
-	BotVersion    int      `json:"botVersion"`
-	CharterDigest string   `json:"charterDigest"`
-	ReviewerID    string   `json:"reviewerId,omitempty"`
-	Questions     []string `json:"questions"`
-	Steps         []string `json:"steps"`
+	Bot           string         `json:"bot"`
+	BotID         string         `json:"botId"`
+	BotVersion    int            `json:"botVersion"`
+	CharterDigest string         `json:"charterDigest"`
+	ReviewerID    string         `json:"reviewerId,omitempty"`
+	Questions     []string       `json:"questions"`
+	Steps         []string       `json:"steps"`
+	TargetScope   *charter.Scope `json:"targetScope,omitempty"`
 }
 
 type Review struct {
@@ -60,15 +75,17 @@ type Review struct {
 }
 
 type Plan struct {
-	RequestID   string    `json:"requestId"`
-	PlanID      string    `json:"planId"`
-	RequestedBy string    `json:"requestedBy"`
-	Revision    int       `json:"revision"`
-	Digest      string    `json:"digest"`
-	Status      string    `json:"status"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	Draft       Draft     `json:"draft"`
-	Review      *Review   `json:"review,omitempty"`
+	RequestID   string                 `json:"requestId"`
+	PlanID      string                 `json:"planId"`
+	RequestedBy string                 `json:"requestedBy"`
+	Revision    int                    `json:"revision"`
+	Digest      string                 `json:"digest"`
+	Status      string                 `json:"status"`
+	ExpiresAt   time.Time              `json:"expiresAt"`
+	Draft       Draft                  `json:"draft"`
+	Review      *Review                `json:"review,omitempty"`
+	Grant       *grants.ExecutionGrant `json:"grant,omitempty"`
+	TaskID      string                 `json:"taskId,omitempty"`
 }
 
 var keyFormat = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)

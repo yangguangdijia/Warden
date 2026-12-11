@@ -4,11 +4,11 @@ package watch
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
@@ -102,51 +102,25 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 			return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.notified", Target: "signal:" + prev.id,
 				Detail: map[string]any{"watch": rc.watchID, "title": p.title, "severity": p.severity}})
 		case "task":
-		}
-		var recent int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM signals WHERE watch_id=$1 AND status='dispatched' AND received_at > now()-interval '1 hour'`, rc.watchID).Scan(&recent); err != nil {
-			return err
-		}
-		if recent >= rc.maxPerHour {
-			if err := set("rate_limited", fmt.Sprintf("最近一小时已派工 %d 次，超过上限 %d", recent, rc.maxPerHour), ""); err != nil {
+			// P0 bypass closure: watch signals cannot enqueue ungranted tasks directly.
+			blockedErr := grants.DirectDispatchBlockedError("watch.process")
+			if err := set("blocked", blockedErr.Error(), ""); err != nil {
 				return err
 			}
-			return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.rate_limited", Target: "signal:" + prev.id,
-				Detail: map[string]any{"watch": rc.watchID, "recent": recent}})
+			return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.dispatch.blocked", Target: "signal:" + prev.id,
+				Detail: map[string]any{"watch": rc.watchID, "bot": rc.botName, "title": p.title, "severity": p.severity, "code": "direct_dispatch_blocked"}})
 		}
-		if rc.botStatus != "running" {
-			return set("ignored", "目标 Bot 不可用", "")
-		}
-		var active bool
-		if err := tx.QueryRow(ctx, `SELECT coalesce(disabled,false)=false FROM users WHERE id=$1`, rc.ownerID).Scan(&active); err != nil || !active {
-			return set("ignored", "规则负责人已停用", "")
-		}
-		if !s.canUseBot(ctx, tx, rc.ownerID, rc.botID) {
-			return set("ignored", "规则负责人已无权使用目标 Bot", "")
-		}
-		instruction := render(rc.template, p.labels)
-		intent := trustedIntent(rc.template)
-		if len([]rune(instruction)) > tasks.MaxInput {
-			instruction = tasks.Clip(instruction, tasks.MaxInput-1)
-		}
-		cap := rc.maxLevel
-		taskID, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: rc.botID, RequestedBy: rc.ownerID, Source: "watch", Input: instruction,
-			Title: tasks.Clip("值守："+p.title, 80), TrustCap: &cap, SignalID: prev.id,
-			Context:     []tasks.Ref{{Kind: "signal", Source: "signal:" + prev.id, Text: p.title + "\n" + p.body, Params: tasks.SanitizeParams(labelMap(p.labels))}},
-			IntentInput: &intent, Actor: "system:watch", OnBehalfOf: "watch:" + rc.watchID})
-		if err != nil {
-			return err
-		}
-		if err := set("dispatched", "", taskID); err != nil {
-			return err
-		}
-		return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.dispatched", Target: "signal:" + prev.id,
-			Detail: map[string]any{"watch": rc.watchID, "task": taskID, "bot": rc.botName, "title": p.title, "severity": p.severity}})
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// CheckDirectDispatch returns the P0 bypass-closure error for direct watch task dispatch.
+func CheckDirectDispatch() error {
+	return grants.DirectDispatchBlockedError("watch.process")
 }
 
 func labelMap(labels map[string]string) map[string]any {
