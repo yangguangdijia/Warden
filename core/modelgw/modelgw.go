@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -67,6 +68,8 @@ var ErrBudget = errors.New("模型预算已用尽")
 type Gateway struct {
 	pool      *pgxpool.Pool
 	providers []Provider
+	version   string
+	configMu  sync.RWMutex
 	http      *http.Client
 	mu        sync.Mutex
 	cache     map[string]Response
@@ -75,7 +78,7 @@ type Gateway struct {
 
 // New creates a gateway; with no providers it runs in offline (deterministic) mode.
 func New(pool *pgxpool.Pool, providers []Provider) *Gateway {
-	return &Gateway{pool: pool, providers: providers, http: &http.Client{Timeout: 120 * time.Second},
+	return &Gateway{pool: pool, providers: append([]Provider(nil), providers...), version: initialVersion(providers), http: &http.Client{Timeout: 120 * time.Second},
 		cache: map[string]Response{}, window: map[string][]time.Time{}}
 }
 
@@ -103,15 +106,25 @@ func ParseProviders(s string) ([]Provider, error) {
 }
 
 // Offline reports whether no real model is configured.
-func (g *Gateway) Offline() bool { return len(g.providers) == 0 }
+func (g *Gateway) Offline() bool {
+	g.configMu.RLock()
+	defer g.configMu.RUnlock()
+	return len(g.providers) == 0
+}
 
 // Providers lists configured providers without keys.
 func (g *Gateway) Providers() []map[string]any {
+	g.configMu.RLock()
+	defer g.configMu.RUnlock()
+	return publicProviders(g.providers)
+}
+
+func publicProviders(providers []Provider) []map[string]any {
 	out := []map[string]any{}
-	for _, p := range g.providers {
-		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM})
+	for _, p := range providers {
+		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM, "hasApiKey": p.APIKey != ""})
 	}
-	if g.Offline() {
+	if len(providers) == 0 {
 		out = append(out, map[string]any{"name": "offline", "model": "warden-offline", "tier": "all", "baseURL": "", "priceIn": 0, "priceOut": 0})
 	}
 	return out
@@ -127,7 +140,7 @@ func tierIndex(t string) int {
 }
 
 // candidates returns providers for the tier, then higher tiers, then lower tiers as fallback.
-func (g *Gateway) candidates(tier string) []Provider {
+func candidates(providers []Provider, tier string) []Provider {
 	idx := tierIndex(tier)
 	if idx < 0 {
 		idx = 1
@@ -141,7 +154,7 @@ func (g *Gateway) candidates(tier string) []Provider {
 		order = append(order, i)
 	}
 	for _, i := range order {
-		for _, p := range g.providers {
+		for _, p := range providers {
 			if p.Tier == Tiers[i] {
 				out = append(out, p)
 			}
@@ -178,49 +191,109 @@ func (g *Gateway) SpentThisMonth(ctx context.Context, botID string) (float64, er
 
 // Record writes a ledger row (also used for offline calls).
 func (g *Gateway) Record(ctx context.Context, req Request, r Response, ok bool, latency time.Duration, cost float64) {
-	_, _ = g.pool.Exec(ctx, `INSERT INTO usage_ledger(bot_id, task_id, kind, provider, model, tier, purpose, tokens_in, tokens_out, cached, ok, latency_ms, cost_cny)
+	_ = g.record(ctx, req, r, ok, latency, cost)
+}
+
+func (g *Gateway) record(ctx context.Context, req Request, r Response, ok bool, latency time.Duration, cost float64) error {
+	if g.pool == nil {
+		return errors.New("ledger database unavailable")
+	}
+	_, err := g.pool.Exec(ctx, `INSERT INTO usage_ledger(bot_id, task_id, kind, provider, model, tier, purpose, tokens_in, tokens_out, cached, ok, latency_ms, cost_cny)
 		VALUES (NULLIF($1,'')::uuid, NULLIF($2,'')::uuid, 'model', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		req.BotID, req.TaskID, r.Provider, r.Model, r.Tier, req.Purpose, r.TokensIn, r.TokensOut, r.Cached, ok, int(latency.Milliseconds()), cost)
+	return err
 }
 
 // Complete sends the request to the best available provider for its tier.
 func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) {
-	if g.Offline() {
+	snapshot, err := g.snapshot(ctx, req.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(snapshot.Providers) == 0 {
 		return nil, errors.New("no model provider configured")
 	}
-	if req.BudgetCNY > 0 && req.BotID != "" {
-		spent, err := g.SpentThisMonth(ctx, req.BotID)
-		if err != nil {
-			return nil, err
-		}
-		if spent >= req.BudgetCNY {
-			return nil, fmt.Errorf("%w: 本月已用 ¥%.2f / ¥%.2f", ErrBudget, spent, req.BudgetCNY)
-		}
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = defaultBudgetMaxTokens
 	}
-	key := ids.SHA256(fmt.Sprintf("%s|%v|%v", req.Tier, req.JSON, req.Messages))
+	cacheInput, _ := json.Marshal([]any{snapshot.Version, req.Tier, req.JSON, req.MaxTokens, req.Messages})
+	key := ids.SHA256(string(cacheInput))
 	g.mu.Lock()
 	if r, ok := g.cache[key]; ok {
 		g.mu.Unlock()
 		r.Cached = true
-		g.Record(ctx, req, r, true, 0, 0)
+		if err := g.record(ctx, req, r, true, 0, 0); err != nil {
+			return nil, fmt.Errorf("record cached usage: %w", err)
+		}
 		return &r, nil
 	}
 	g.mu.Unlock()
+	enabled, err := g.budgetEnabled(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("check budget: %w", err)
+	}
 	var errs []string
-	for _, p := range g.candidates(req.Tier) {
+	var budgetDenied bool
+	for _, p := range candidates(snapshot.Providers, req.Tier) {
 		if !g.allow(p) {
 			errs = append(errs, p.Name+": 限流")
 			continue
 		}
+		var reservationID string
+		if enabled {
+			amount, err := estimateBudgetMicro(req, p)
+			if err != nil {
+				return nil, fmt.Errorf("estimate budget: %w", err)
+			}
+			reservationID = ids.UUID()
+			err = g.ReserveBudget(ctx, BudgetReservation{ID: reservationID, BotID: req.BotID, TaskID: req.TaskID, AmountMicro: amount}, req.BudgetCNY)
+			if errors.Is(err, ErrBudget) {
+				budgetDenied = true
+				errs = append(errs, p.Name+": budget exhausted")
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reserve budget: %w", err)
+			}
+		}
 		start := time.Now()
-		r, err := g.call(ctx, p, req)
-		if err != nil {
-			g.Record(ctx, req, Response{Provider: p.Name, Model: p.Model, Tier: p.Tier}, false, time.Since(start), 0)
-			errs = append(errs, p.Name+": "+err.Error())
+		callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		// A reservation covers retries only if unsuccessful 429/5xx attempts are not billed by the provider.
+		r, callErr := g.call(callCtx, p, req)
+		cancel()
+		latency := time.Since(start)
+		if callErr != nil {
+			if enabled {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err = g.ReleaseBudget(cleanupCtx, reservationID)
+				cleanupCancel()
+				if err != nil {
+					return nil, fmt.Errorf("provider failed (%v); release budget: %w", callErr, err)
+				}
+			}
+			if err := g.record(context.WithoutCancel(ctx), req, Response{Provider: p.Name, Model: p.Model, Tier: p.Tier}, false, latency, 0); err != nil {
+				return nil, fmt.Errorf("record failed attempt: %w", err)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			errs = append(errs, p.Name+": "+callErr.Error())
 			continue
 		}
-		cost := (float64(r.TokensIn)*p.PriceIn + float64(r.TokensOut)*p.PriceOut) / 1e6
-		g.Record(ctx, req, *r, true, time.Since(start), cost)
+		micro := math.Ceil(float64(r.TokensIn)*p.PriceIn + float64(r.TokensOut)*p.PriceOut)
+		if r.TokensIn < 0 || r.TokensOut < 0 || math.IsNaN(micro) || math.IsInf(micro, 0) || micro < 0 || micro > float64(math.MaxInt64/2) {
+			return nil, errors.New("invalid provider usage cost; reservation retained")
+		}
+		if enabled {
+			settleCtx, settleCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err = g.SettleBudget(settleCtx, reservationID, BudgetSettlement{TaskID: req.TaskID, Purpose: req.Purpose, Response: *r, OK: true, Latency: latency, CostMicro: int64(micro)})
+			settleCancel()
+			if err != nil {
+				return nil, fmt.Errorf("settle budget reservation %s: %w", reservationID, err)
+			}
+		} else if err := g.record(ctx, req, *r, true, latency, micro/1e6); err != nil {
+			return nil, fmt.Errorf("record usage: %w", err)
+		}
 		g.mu.Lock()
 		if len(g.cache) > 2000 {
 			g.cache = map[string]Response{}
@@ -228,6 +301,9 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 		g.cache[key] = *r
 		g.mu.Unlock()
 		return r, nil
+	}
+	if budgetDenied {
+		return nil, fmt.Errorf("%w: %s", ErrBudget, strings.Join(errs, "; "))
 	}
 	return nil, fmt.Errorf("所有模型均不可用: %s", strings.Join(errs, "; "))
 }
@@ -243,25 +319,43 @@ func (g *Gateway) call(ctx context.Context, p Provider, req Request) (*Response,
 	b, _ := json.Marshal(body)
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		hreq, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hreq, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
+		if err != nil {
+			return nil, errors.New("invalid provider URL")
+		}
 		hreq.Header.Set("Content-Type", "application/json")
 		if p.APIKey != "" {
 			hreq.Header.Set("Authorization", "Bearer "+p.APIKey)
 		}
 		resp, err := g.http.Do(hreq)
 		if err != nil {
-			lastErr = err
+			lastErr = errors.New("provider transport error")
 			continue
 		}
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		resp.Body.Close()
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		closeErr := resp.Body.Close()
+		if readErr != nil || closeErr != nil {
+			return nil, errors.New("provider response read failed")
+		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			if attempt == 1 {
+				break
+			}
+			timer := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
 		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("HTTP %d: %.300s", resp.StatusCode, data)
+			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		var out struct {
 			Choices []struct {
@@ -273,7 +367,7 @@ func (g *Gateway) call(ctx context.Context, p Provider, req Request) (*Response,
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(data, &out); err != nil || len(out.Choices) == 0 {
-			return nil, fmt.Errorf("invalid response: %.200s", data)
+			return nil, errors.New("invalid provider response")
 		}
 		return &Response{Content: out.Choices[0].Message.Content, Provider: p.Name, Model: p.Model, Tier: p.Tier,
 			TokensIn: out.Usage.PromptTokens, TokensOut: out.Usage.CompletionTokens}, nil

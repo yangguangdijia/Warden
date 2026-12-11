@@ -130,6 +130,9 @@ func runCore(ctx context.Context) error {
 		return err
 	}
 	models := modelgw.New(pool, providers)
+	if err := models.LoadActiveConfig(ctx); err != nil {
+		return fmt.Errorf("load model config: %w", err)
+	}
 	if models.Offline() {
 		slog.Warn("WARDEN_MODELS 未配置，使用内置离线确定性模型")
 	}
