@@ -84,6 +84,7 @@ type task struct {
 	Context                                                             []tasks.Ref
 	IntentInput                                                         *string
 	HasPlan                                                             bool
+	Offline                                                             bool
 }
 
 // Event appends to the task timeline.
@@ -217,10 +218,20 @@ func (h *Harness) say(ctx context.Context, t *task, content string, evidence any
 }
 
 func (h *Harness) process(ctx context.Context, id string) {
+	if err := h.models.FreezeTaskConfig(ctx, id); err != nil {
+		slog.Error("freeze task model config", "task", id, "err", err)
+		_, _ = h.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_until=NULL, finished_at=now() WHERE id=$1`, id, "model configuration unavailable")
+		return
+	}
 	t, err := h.load(ctx, id)
 	if err != nil {
 		slog.Error("load task", "task", id, "err", err)
 		_, _ = h.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_until=NULL, finished_at=now() WHERE id=$1`, id, err.Error())
+		return
+	}
+	t.Offline, err = h.models.OfflineForTask(ctx, id)
+	if err != nil {
+		h.setStatus(ctx, t, "failed", "model configuration unavailable")
 		return
 	}
 	defer func() {
@@ -393,7 +404,7 @@ func (h *Harness) plan(ctx context.Context, t *task) error {
 	t.Notes.Vars = variables(t)
 	steps := make([]Step, 0, len(t.RoleSpec.Playbook))
 	source := "playbook"
-	if !h.models.Offline() {
+	if !t.Offline {
 		if s, err := h.modelPlan(ctx, t); err == nil {
 			steps, source = s, "model"
 		} else {
@@ -644,7 +655,7 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 	for s.Attempts < maxAttempts+1 {
 		s.Attempts++
 		var calls []call
-		if h.models.Offline() {
+		if t.Offline {
 			calls = h.offlineCalls(t, s)
 		} else {
 			var err error
@@ -668,7 +679,7 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 			Event(ctx, h.pool, t.ID, "step.done", &idx, map[string]any{"verified": s.Verified})
 			return "done"
 		}
-		if h.models.Offline() {
+		if t.Offline {
 			break
 		}
 		if feedback == "" {

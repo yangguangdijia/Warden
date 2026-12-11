@@ -149,7 +149,7 @@ func (h *Harness) finalize(ctx context.Context, t *task, steps []Step, failure s
 	}
 	var r Report
 	conf := 0.0
-	if !h.models.Offline() {
+	if !t.Offline {
 		var err error
 		if r, conf, err = h.modelReport(ctx, t); err != nil {
 			r, conf = h.offlineReport(t), 0.5
