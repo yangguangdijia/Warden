@@ -543,5 +543,5 @@ func (b *Broker) Handler() http.Handler {
 	mux.Handle("POST /v1/proxy", httpx.Handler(b.proxy))
 	mux.Handle("POST /v1/git/archive", httpx.Handler(b.gitArchive))
 	mux.Handle("GET /v1/connections", httpx.Handler(b.listConnections))
-	return mux
+	return httpx.Trace(mux)
 }

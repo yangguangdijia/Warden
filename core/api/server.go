@@ -231,6 +231,7 @@ func (s *Server) Handler() http.Handler {
 	api.Handle("GET /api/sandbox-sessions/{id}/cast", h(s.getCast))
 	api.Handle("GET /api/models", h(s.modelsUsage))
 	api.Handle("GET /api/audit", h(s.listAudit))
+	api.Handle("GET /api/traces", h(s.traceTimeline))
 	api.Handle("GET /api/audit/verify", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		if !u.Has("admin") && !u.Has("security") && !u.Has("auditor") {
 			return httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员、安全或审计角色")
@@ -269,7 +270,7 @@ func (s *Server) Handler() http.Handler {
 			files.ServeHTTP(w, r)
 		})
 	}
-	return mux
+	return httpx.Trace(mux)
 }
 
 func okOr(w http.ResponseWriter, err error) error {
@@ -562,6 +563,10 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 		if result.RowsAffected() == 0 {
 			return changed
 		}
+		if immediateStop {
+			_, err = tasks.Delivery(ctx, tx, id, "stopped")
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -706,7 +711,16 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 		stopped, _ = pgx.CollectRows(rows, pgx.RowTo[string])
 		for _, id := range stopped {
 			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
-			_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('blocked','queued','waiting_approval','paused')`, id)
+			if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+				result, err := tx.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('blocked','queued','waiting_approval','paused')`, id)
+				if err != nil || result.RowsAffected() == 0 {
+					return err
+				}
+				_, err = tasks.Delivery(ctx, tx, id, "stopped")
+				return err
+			}); err != nil {
+				return err
+			}
 			_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "estop"}, nil)
 		}
 	}
