@@ -248,7 +248,7 @@ func TestPostgresBackupRestore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 	var version int
-	if err := admin.QueryRow(ctx, "SHOW server_version_num").Scan(&version); err != nil {
+	if err := admin.QueryRow(ctx, "SELECT current_setting('server_version_num')::integer").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
 	if version/10000 != 17 {
