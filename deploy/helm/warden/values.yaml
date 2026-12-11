@@ -1,0 +1,49 @@
+image:
+  repository: warden/warden
+  tag: p1
+  pullPolicy: IfNotPresent
+secrets:
+  # Placeholder name only; create this Secret before deploying.
+  # Required keys: WARDEN_DATABASE_URL, WARDEN_GATEWAY_TOKEN,
+  # WARDEN_BROKER_TOKEN, WARDEN_BROKER_KEY, WARDEN_SANDBOXD_TOKEN.
+  existingSecret: warden-secrets
+core:
+  replicas: 1
+  secureCookie: true
+  modelsSecretKey: ""
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+gateway:
+  replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+broker:
+  replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+sandboxd:
+  enabled: false
+  replicas: 1
+  images: warden/sandbox-ops:m0,warden/sandbox-dev:m0
+  dockerSocket: /var/run/docker.sock
+  dockerGroup: 999
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+service:
+  coreType: ClusterIP
+networkPolicy:
+  enabled: true
+  # Standard Kubernetes NetworkPolicy rule lists. Defaults deny external traffic;
+  # explicitly allow ingress, DNS, database and required external destinations.
+  coreIngress: []
+  coreEgress: []
+  brokerEgress: []
+  gatewayDatabaseEgress: []
+  dnsEgress: []

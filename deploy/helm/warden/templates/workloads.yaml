@@ -1,0 +1,145 @@
+{{- $root := . }}
+{{- range $component := list "core" "gateway" "broker" "sandboxd" }}
+{{- $cfg := index $root.Values $component }}
+{{- if or (ne $component "sandboxd") $cfg.enabled }}
+{{- $port := index (dict "core" 8080 "gateway" 8081 "broker" 8082 "sandboxd" 8083) $component }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "warden.fullname" $root }}-{{ $component }}
+  labels:
+    {{- include "warden.labels" (dict "root" $root "component" $component) | nindent 4 }}
+spec:
+  replicas: {{ $cfg.replicas }}
+  selector:
+    matchLabels:
+      {{- include "warden.labels" (dict "root" $root "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "warden.labels" (dict "root" $root "component" $component) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if eq $component "sandboxd" }}
+      {{- with $cfg.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cfg.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cfg.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+        {{- if eq $component "sandboxd" }}
+        supplementalGroups: [{{ $cfg.dockerGroup }}]
+        {{- end }}
+      containers:
+        - name: {{ $component }}
+          image: {{ printf "%s:%s" $root.Values.image.repository ($root.Values.image.tag | toString) | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: [{{ $component | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+          env:
+            {{- if ne $component "sandboxd" }}
+            - name: WARDEN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecret | quote }}
+                  key: WARDEN_DATABASE_URL
+            {{- end }}
+            {{- $keys := index (dict "core" (list "WARDEN_GATEWAY_TOKEN") "gateway" (list "WARDEN_GATEWAY_TOKEN" "WARDEN_BROKER_TOKEN" "WARDEN_SANDBOXD_TOKEN") "broker" (list "WARDEN_BROKER_TOKEN" "WARDEN_BROKER_KEY") "sandboxd" (list "WARDEN_SANDBOXD_TOKEN")) $component }}
+            {{- range $key := $keys }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecret | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- if eq $component "core" }}
+            - name: WARDEN_GATEWAY_URL
+              value: {{ printf "http://%s-gateway:8081" (include "warden.fullname" $root) | quote }}
+            - name: WARDEN_SECURE_COOKIE
+              value: {{ $cfg.secureCookie | quote }}
+            {{- if $cfg.modelsSecretKey }}
+            - name: WARDEN_MODELS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecret | quote }}
+                  key: {{ $cfg.modelsSecretKey | quote }}
+            {{- end }}
+            {{- else if eq $component "gateway" }}
+            - name: WARDEN_BROKER_URL
+              value: {{ printf "http://%s-broker:8082" (include "warden.fullname" $root) | quote }}
+            - name: WARDEN_SANDBOXD_URL
+              value: {{ printf "http://%s-sandboxd:8083" (include "warden.fullname" $root) | quote }}
+            {{- else if eq $component "sandboxd" }}
+            - name: WARDEN_SANDBOX_IMAGES
+              value: {{ $cfg.images | quote }}
+            - name: WARDEN_DOCKER_SOCKET
+              value: {{ $cfg.dockerSocket | quote }}
+            {{- end }}
+          readinessProbe:
+            {{- if eq $component "core" }}
+            httpGet: {path: /healthz, port: http}
+            {{- else }}
+            tcpSocket: {port: http}
+            {{- end }}
+            periodSeconds: 10
+          livenessProbe:
+            {{- if eq $component "core" }}
+            httpGet: {path: /healthz, port: http}
+            {{- else }}
+            tcpSocket: {port: http}
+            {{- end }}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq $component "sandboxd" }}
+            - name: docker-socket
+              mountPath: {{ $cfg.dockerSocket | quote }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq $component "sandboxd" }}
+        - name: docker-socket
+          hostPath:
+            path: {{ $cfg.dockerSocket | quote }}
+            type: Socket
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "warden.fullname" $root }}-{{ $component }}
+  labels:
+    {{- include "warden.labels" (dict "root" $root "component" $component) | nindent 4 }}
+spec:
+  type: {{ if eq $component "core" }}{{ $root.Values.service.coreType }}{{ else }}ClusterIP{{ end }}
+  selector:
+    {{- include "warden.labels" (dict "root" $root "component" $component) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $port }}
+      targetPort: http
+{{- end }}
+{{- end }}
