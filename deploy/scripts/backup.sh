@@ -14,4 +14,4 @@ if ! pg_dump --no-password --format=custom --no-owner --no-privileges --dbname="
   echo 'pg_dump failed; incomplete directory has no manifest' >&2; exit 1
 fi
 (cd -- "$bundle" && sha256sum backup.dump > SHA256SUMS)
-printf 'Backup created: %s\n' "$bundle"
+echo 'Backup and checksum created in the timestamped output directory'
