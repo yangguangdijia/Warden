@@ -78,6 +78,12 @@ wcompose exec -T broker warden connection add -name lab-prometheus -kind prometh
 
 日常使用时，按 `Ctrl+K`（macOS：`⌘K`）跳转页面或 Bot。任务看板可按状态和关键词筛选自己发起的最近 200 项任务。临时停用试用环境可运行 `wcompose --profile lab down`，保留数据库卷，不加 `-v`。
 
+## 环境体检和支持包
+
+运行 `warden doctor` 检查数据库、迁移、审计链、Broker 密钥、Docker 套接字和模型配置。使用 `warden doctor -json` 获取机器可读结果；任一检查失败时命令返回非零状态。未配置模型时使用离线模型并提示警告。默认不探测外部模型，只有显式传入 `-probe-models` 才会发起探活。
+
+运行 `warden support-bundle -out support.tar.gz -audit-limit 200` 生成诊断包。包仅包含环境变量的设置状态，不包含环境变量值，并对内容进行脱敏。环境变量名称本身会被列出，请勿在名称中放置秘密；诊断包仍可能包含敏感运维信息，分享前应在可信环境中检查并安全传输。为避免覆盖现有文件，输出路径必须不存在。
+
 ## 云机部署
 
 | 方式 | 适用场景 | 做法 |

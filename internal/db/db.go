@@ -39,6 +39,22 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
+// EmbeddedMigrationNames returns the sorted names of migrations embedded in this binary.
+func EmbeddedMigrationNames() ([]string, error) {
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".sql") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
 // Migrate applies pending migrations under an advisory lock so concurrent services are safe.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return Tx(ctx, pool, func(tx pgx.Tx) error {
@@ -48,17 +64,10 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 			return err
 		}
-		entries, err := migrations.ReadDir("migrations")
+		names, err := EmbeddedMigrationNames()
 		if err != nil {
 			return err
 		}
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".sql") {
-				names = append(names, e.Name())
-			}
-		}
-		sort.Strings(names)
 		for _, name := range names {
 			var exists bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name=$1)`, name).Scan(&exists); err != nil {
