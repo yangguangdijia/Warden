@@ -96,7 +96,7 @@ ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 user@your-server
 
 实际接入 Kubernetes 时，用 `warden connection add` 在凭据代理注册私网连接。从测试命名空间和只读权限开始，不要暴露集群 API。Bot 是 Warden 的逻辑身份；创建 Bot 不会在目标集群创建 Pod、Deployment 或 ServiceAccount。
 
-需要 S1 沙箱的代码复核时，在专用 Linux 主机上部署完整 Compose 栈。用 `stat -c %g /var/run/docker.sock` 查 Docker 套接字组，将结果填入 `DOCKER_GID`，再运行 `wcompose --profile build build` 和 `wcompose up -d --wait`。`sandboxd` 能访问 Docker 套接字，应按宿主机级权限管理。
+需要 S1 沙箱的代码复核时，在专用 Linux 主机上部署完整 Compose 栈。用 `stat -c %g /var/run/docker.sock` 查 Docker 套接字组，将结果填入 `DOCKER_GID`，再运行 `wcompose --profile build build` 和 `wcompose up -d --wait`。`sandboxd` 能访问 Docker 套接字，应按宿主机级权限管理。沙箱守护进程还需要访问已迁移的 PostgreSQL。`WARDEN_SANDBOX_LOCK_PATH` 必须指向可写的独占锁文件；连接同一 Docker Engine 的所有 sandboxd 必须共享同一个锁文件对象，不只是容器内路径字符串相同。不同 Compose 项目或主机上的独立卷不构成共享锁，绕过锁直接连接 Docker 的进程也不受此保护。数据库不可用时不能安全对账；运行细节和未验证项见[未发布变更说明](docs/releases/unreleased-p0-sandbox-provider.md)。
 
 升级前备份 PostgreSQL 并试恢复，保留旧镜像和凭据加密主密钥。回退程序不等于回退数据库。详见[运行与验收手册](docs/operations-p1.md)。
 

@@ -12,7 +12,8 @@ FROM alpine:3.22
 ARG APK_MIRROR
 RUN if [ -n "$APK_MIRROR" ]; then sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR}|g" /etc/apk/repositories; fi
 RUN apk add --no-cache ca-certificates git tzdata \
- && adduser -D -u 10001 -h /home/warden warden
+ && adduser -D -u 10001 -h /home/warden warden \
+ && mkdir -p /run/warden-sandboxd && chown 10001:10001 /run/warden-sandboxd
 COPY --from=build /out/warden /usr/local/bin/warden
 COPY roles /opt/warden/roles
 ENV WARDEN_ROLES_DIR=/opt/warden/roles

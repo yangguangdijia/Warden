@@ -154,7 +154,7 @@ func runGateway(ctx context.Context) error {
 	}
 	g, err := gateway.New(pool, gateway.Config{
 		Broker:     httpx.NewClient(env("WARDEN_BROKER_URL", "http://localhost:8082"), must("WARDEN_BROKER_TOKEN"), 5*time.Minute),
-		Sandboxd:   httpx.NewClient(env("WARDEN_SANDBOXD_URL", "http://localhost:8083"), must("WARDEN_SANDBOXD_TOKEN"), 20*time.Minute),
+		Sandbox:    sandboxd.NewProvider(httpx.NewClient(env("WARDEN_SANDBOXD_URL", "http://localhost:8083"), must("WARDEN_SANDBOXD_TOKEN"), 20*time.Minute)),
 		MaxSandbox: 1,
 	})
 	if err != nil {
@@ -180,17 +180,35 @@ func runBroker(ctx context.Context) error {
 }
 
 func runSandboxd(ctx context.Context) error {
+	dbPool, err := openDB(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer dbPool.Close()
 	pool := 1
 	fmt.Sscan(env("WARDEN_SANDBOX_POOL", "1"), &pool)
 	s := sandboxd.New(sandboxd.Config{
+		DB:           dbPool,
 		DockerSocket: env("WARDEN_DOCKER_SOCKET", "/var/run/docker.sock"),
 		Images:       strings.Split(env("WARDEN_SANDBOX_IMAGES", "warden/sandbox-ops:m0,warden/sandbox-dev:m0"), ","),
 		PoolSize:     pool,
+		LockPath:     os.Getenv("WARDEN_SANDBOX_LOCK_PATH"),
 	})
-	go s.Run(ctx)
+	if err := s.Start(ctx); err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.Run(runCtx) }()
 	addr := env("WARDEN_SANDBOXD_ADDR", ":8083")
 	slog.Info("warden sandboxd listening", "addr", addr)
-	return httpx.Serve(ctx, addr, httpx.RequireToken(must("WARDEN_SANDBOXD_TOKEN"), s.Handler()))
+	err = httpx.Serve(ctx, addr, httpx.RequireToken(must("WARDEN_SANDBOXD_TOKEN"), s.Handler()))
+	cancel()
+	<-done
+	if err != nil {
+		return err
+	}
+	return s.Close()
 }
 
 func runUser(ctx context.Context, args []string) error {
