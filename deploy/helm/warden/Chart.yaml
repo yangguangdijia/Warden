@@ -1,0 +1,6 @@
+apiVersion: v2
+name: warden
+description: Warden services for an existing PostgreSQL database
+version: 0.1.0
+appVersion: "p1"
+type: application
