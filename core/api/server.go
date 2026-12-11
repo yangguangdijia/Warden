@@ -249,6 +249,7 @@ func (s *Server) Handler() http.Handler {
 		return ok(w, map[string]any{"estops": list})
 	}))
 	s.missionRoutes(api)
+	s.memoryRoutes(api)
 	s.skillRoutes(api)
 	s.inboxRoutes(api)
 	s.scheduleRoutes(api)
