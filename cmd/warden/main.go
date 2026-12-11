@@ -40,6 +40,8 @@ const usage = `用法: warden <命令> [参数]
 
 管理:
   migrate                          执行数据库迁移并同步角色模板
+  doctor [-json] [-probe-models]  只读环境体检
+  support-bundle [-out path.tar.gz] [-audit-limit 200]  生成脱敏诊断包
   user add -username u -password p [-display 名] [-team t] [-roles admin,security] [-scopes '{"clusters":["*"],...}']
   token -username u [-name n] [-days 90]     为 MCP/自动化客户端签发 API 令牌
   connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-env VAR] [-config '{...}']
@@ -81,6 +83,10 @@ func main() {
 		err = runSandboxd(ctx)
 	case "lab":
 		err = runLab(ctx, env("WARDEN_LAB_ADDR", ":9090"))
+	case "doctor":
+		err = runDoctor(ctx, os.Args[2:], os.Stdout)
+	case "support-bundle":
+		err = runSupportBundle(ctx, os.Args[2:], os.Stdout)
 	case "migrate":
 		_, err = openDB(ctx, true)
 	case "user":
