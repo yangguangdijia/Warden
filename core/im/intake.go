@@ -75,7 +75,7 @@ func (i Intake) PollOne(ctx context.Context) (bool, error) {
  JOIN users u ON u.id=d.user_id AND NOT u.disabled
  JOIN plan_revisions r ON r.reviewer_id=d.user_id AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp()
  JOIN plan_requests p ON p.plan_id=r.plan_id AND p.current_revision=r.revision
- JOIN bots bot ON bot.id=r.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team
+ JOIN bots bot ON bot.id=r.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
  JOIN users requester ON requester.id=p.requested_by AND NOT requester.disabled AND requester.team=bot.team
  JOIN notifications note ON note.user_id=r.reviewer_id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
  WHERE d.tenant_id=$1 AND d.enabled AND NOT EXISTS (SELECT 1 FROM plan_decisions x WHERE x.plan_id=r.plan_id AND x.revision=r.revision)
@@ -114,7 +114,7 @@ func (i Intake) DispatchOne(ctx context.Context) (bool, error) {
 	if !i.Enabled {
 		return false, nil
 	}
-	if i.Store.Pool == nil || i.Adapter == nil || !nonempty(i.Tenant) || i.SendTimeout <= 0 {
+	if i.Store.Pool == nil || i.Adapter == nil || !nonempty(i.Tenant) || i.SendTimeout <= 0 || i.SendTimeout > 10*time.Second {
 		return false, ErrInvalid
 	}
 	var m OutboxMessage
@@ -131,21 +131,31 @@ func (i Intake) DispatchOne(ctx context.Context) (bool, error) {
 	}
 	defer tx.Rollback(ctx)
 	var approved bool
-	err = tx.QueryRow(ctx, `SELECT true FROM im_notification_intake n JOIN im_destinations d ON d.generation=n.destination_generation AND d.enabled JOIN im_bindings b ON b.tenant_id=d.tenant_id AND b.open_id=d.open_id AND b.user_id=d.user_id AND b.generation=n.binding_generation AND b.revoked_at IS NULL WHERE n.outbox_id=$1 AND d.tenant_id=$2 FOR SHARE OF d,b`, m.ID, i.Tenant).Scan(&approved)
+	// Plan mutations lock the request before recording a decision or revision.
+	err = tx.QueryRow(ctx, `SELECT true FROM im_notification_intake n JOIN plan_requests p ON p.plan_id=n.plan_id WHERE n.outbox_id=$1 FOR SHARE OF p`, m.ID).Scan(&approved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, nil
 	}
 	if err != nil {
 		return true, err
 	}
-	err = i.Store.Pool.QueryRow(ctx, `SELECT true FROM im_notification_intake n JOIN im_destinations d ON d.generation=n.destination_generation AND d.enabled JOIN im_outbox o ON o.id=n.outbox_id AND o.tenant_id=d.tenant_id AND o.chat_id=d.chat_id AND o.state='uncertain'
+	authorizationSQL := `SELECT true FROM im_notification_intake n JOIN im_destinations d ON d.generation=n.destination_generation AND d.enabled JOIN im_outbox o ON o.id=n.outbox_id AND o.tenant_id=d.tenant_id AND o.chat_id=d.chat_id AND o.state='uncertain'
  JOIN im_bindings b ON b.tenant_id=d.tenant_id AND b.open_id=d.open_id AND b.user_id=d.user_id AND b.generation=n.binding_generation AND b.revoked_at IS NULL
  JOIN users u ON u.id=d.user_id AND NOT u.disabled JOIN plan_requests p ON p.plan_id=n.plan_id AND p.current_revision=n.revision
  JOIN plan_revisions r ON r.plan_id=n.plan_id AND r.revision=n.revision AND r.reviewer_id=d.user_id AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp()
- JOIN bots bot ON bot.id=p.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team
+ JOIN bots bot ON bot.id=p.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
  JOIN users requester ON requester.id=p.requested_by AND NOT requester.disabled AND requester.team=bot.team
  JOIN notifications note ON note.id=n.notification_id AND note.user_id=r.reviewer_id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
- WHERE n.outbox_id=$1 AND d.tenant_id=$2 AND NOT EXISTS(SELECT 1 FROM plan_decisions x WHERE x.plan_id=n.plan_id AND x.revision=n.revision)`, m.ID, i.Tenant).Scan(&approved)
+ WHERE n.outbox_id=$1 AND d.tenant_id=$2 AND NOT EXISTS(SELECT 1 FROM plan_decisions x WHERE x.plan_id=n.plan_id AND x.revision=n.revision)`
+	err = tx.QueryRow(ctx, authorizationSQL+` FOR SHARE OF d,b,u,p,r,bot,requester,note,o`, m.ID, i.Tenant).Scan(&approved)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	// This fresh snapshot, taken with all authorization locks held, is the send authorization point.
+	err = tx.QueryRow(ctx, authorizationSQL, m.ID, i.Tenant).Scan(&approved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, nil
 	}

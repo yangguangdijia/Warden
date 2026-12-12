@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -51,6 +52,42 @@ func (quietSDKLogger) Info(context.Context, ...interface{})  {}
 func (quietSDKLogger) Warn(context.Context, ...interface{})  {}
 func (quietSDKLogger) Error(context.Context, ...interface{}) {}
 
+type imWorkerIntake interface {
+	PollOne(context.Context) (bool, error)
+	DispatchOne(context.Context) (bool, error)
+}
+
+func runIMWorker(ctx context.Context, intake imWorkerIntake, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := intake.PollOne(ctx); err != nil {
+			return errors.New("IM notification intake failed")
+		}
+		claimed, err := intake.DispatchOne(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !claimed {
+				return errors.New("IM outbox dispatch failed")
+			}
+			slog.Warn("IM outbox dispatch failed; reconciliation may be required")
+		}
+		if claimed {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func serveWithIM(ctx context.Context, cancel context.CancelFunc, pool *pgxpool.Pool, c imConfig, serve func(context.Context) error) error {
 	adapter, err := feishu.New(c.appID, c.secret, func(context.Context, feishu.Action) error {
 		// No trusted identity enrollment is available, so callbacks cannot authorize actions.
@@ -61,46 +98,23 @@ func serveWithIM(ctx context.Context, cancel context.CancelFunc, pool *pgxpool.P
 	}
 	d := dispatcher.NewEventDispatcher("", "").OnP2CardActionTrigger(adapter.HandleEvent)
 	client := ws.NewClient(c.appID, c.secret, ws.WithEventHandler(d), ws.WithLogger(quietSDKLogger{}))
+	intake := im.Intake{Store: im.Store{Pool: pool}, Adapter: adapter, Origin: c.origin, Tenant: c.tenant, SendTimeout: 10 * time.Second, Enabled: true}
+	return superviseIM(ctx, cancel, serve, func(ctx context.Context) error {
+		if err := client.Start(ctx); err != nil {
+			return errors.New("IM connection failed")
+		}
+		return errors.New("IM connection stopped")
+	}, func(ctx context.Context) error {
+		return runIMWorker(ctx, intake, 2*time.Second)
+	})
+}
+
+func superviseIM(ctx context.Context, cancel context.CancelFunc, serve, connection, worker func(context.Context) error) error {
 	results := make(chan error, 3)
 	go func() { results <- serve(ctx) }()
-	go func() {
-		if err := client.Start(ctx); err != nil {
-			results <- errors.New("IM connection failed")
-		} else {
-			results <- errors.New("IM connection stopped")
-		}
-	}()
-	go func() {
-		intake := im.Intake{Store: im.Store{Pool: pool}, Adapter: adapter, Origin: c.origin, Tenant: c.tenant, SendTimeout: 10 * time.Second, Enabled: true}
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			if ctx.Err() != nil {
-				results <- ctx.Err()
-				return
-			}
-			_, err := intake.PollOne(ctx)
-			if err != nil {
-				results <- errors.New("IM notification intake failed")
-				return
-			}
-			sent, err := intake.DispatchOne(ctx)
-			if err != nil {
-				results <- errors.New("IM outbox dispatch failed; reconciliation may be required")
-				return
-			}
-			if sent {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				results <- ctx.Err()
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	err = <-results
+	go func() { results <- connection(ctx) }()
+	go func() { results <- worker(ctx) }()
+	err := <-results
 	canceled := ctx.Err() != nil
 	cancel()
 	// Wait for all goroutines before releasing the database or returning.
