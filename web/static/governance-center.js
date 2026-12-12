@@ -76,7 +76,11 @@ export function registerGovernanceCenter({route, api, esc, fmt, current}) {
       const rows = modelsResult.status === 'fulfilled' ? modelsResult.value?.byBot : null;
       const budget = Array.isArray(rows) && bot?.name ? rows.find(row => row.bot === bot.name) : null;
       if (budget?.budget != null && Number.isFinite(Number(budget.budget))) {
-        html += '<p>预算：' + esc(fmt.cny(budget.budget)) + '</p>';
+        const cap = Number(budget.budget), cost = Number(budget.cost);
+        html += '<p>预算：' + esc(fmt.cny(cap)) + (budget.cost != null && Number.isFinite(cost) ? '；实际费用：' + esc(fmt.cny(cost)) : '') + '</p>';
+        if (cap > 0 && budget.cost != null && Number.isFinite(cost)) {
+          html += '<meter aria-label="当月模型预算使用率" min="0" max="1" value="' + Math.max(0, Math.min(1, cost / cap)) + '"></meter>';
+        }
       } else {
         html += '<p class="hint">待提供：' + (modelsResult.status === 'rejected' ? '预算数据不可访问或加载失败。' : '没有此 Bot 的可用预算数据。') + '</p>';
       }

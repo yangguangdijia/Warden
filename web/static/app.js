@@ -74,7 +74,7 @@ window.addEventListener('keydown', (event) => {
 });
 
 const NAV = [
-  ['治理', [['#/console', '整案指挥台'], ['#/governance', '治理中心'], ['#/admin/audit', '审计与预算', 'sec'], ['#/notifications', '通知', 'inbox']]],
+  ['治理', [['#/console', '整案指挥台'], ['#/governance', '治理中心'], ['#/admin/audit', '审计与预算', 'sec'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
   ['运行', [['#/board', '任务看板'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量']]],
   ['管理端', [['#/admin', '总览'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/estop', '急停'], ['#/admin/bots', 'Bot 管理'], ['#/admin/tasks', '任务中心'],
     ['#/admin/missions', '任务网络'], ['#/admin/audit', '审计', 'sec'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关']]],

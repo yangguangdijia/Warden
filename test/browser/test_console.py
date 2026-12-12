@@ -127,7 +127,12 @@ class Console(unittest.TestCase):
         expect(page).to_have_url(BASE + '#/plans/plan-1?revision=1')
         expect(page.locator('#view')).to_contain_text('第一版')
         expect(page.locator('#view')).not_to_contain_text('第二版')
-        self.assertEqual(requests, [{'revision': ['1']}])
+        self.assertEqual(requests[:2], [{'revision': ['1']}, {}])
+        expect(page.get_by_text('历史修订仅供查看，请切到当前版本后处理。')).to_be_visible()
+        expect(page.locator('#planDecision')).to_have_count(0)
+        self.assertFalse(self.posts('/api/v3/plans/plan-1/decisions'))
+        page.get_by_role('button', name='与当前版本比较').click()
+        expect(page.locator('#planDiff')).to_contain_text('当前修订 2')
         page.get_by_role('link', name='查看当前版本').click()
         expect(page.locator('#view')).to_contain_text('第二版')
         expect(page.locator('#view')).not_to_contain_text('第一版')
@@ -703,7 +708,10 @@ class Console(unittest.TestCase):
                                                       dict(name='review', capabilities={'readonly': ['git.read']})]},
             '/api/applications': {'applications': []}, '/api/applications/parse': {'form': form, 'notes': ['请核对范围'], 'draft': draft},
             ('POST', '/api/applications'): {'draft': draft}})
-        self.open('/apply')
+        self.answers['/api/me']['roles'] = []
+        self.open('/console')
+        p.get_by_role('navigation', name='主导航').get_by_role('link', name='申请 Bot').click()
+        expect(p).to_have_url(BASE + '#/apply')
         p.fill('#oneLine', '申请代码评审，只看 org/order')
         p.click('#parseBtn')
         expect(p.locator('[name=repos]')).to_have_value('org/order')

@@ -1,4 +1,12 @@
 /* Plan review surfaces use the existing theme and live server content. */
+.plan-layout { display: grid; grid-template-columns: minmax(230px, 300px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.plan-layout > *, .plan-detail { min-width: 0; }
+.plan-layout .panel { border-color: var(--line-strong); border-radius: 6px; }
+.plan-layout .panel h2 { padding-bottom: 10px; border-bottom: 1px solid var(--line); font-size: 15px; }
+.plan-layout li, .plan-layout pre, .plan-layout code { overflow-wrap: anywhere; }
+.plan-layout aside ul { padding-left: 20px; }
+.plan-layout aside li { margin: 8px 0; }
+@media (max-width: 680px) { .plan-layout { grid-template-columns: minmax(0, 1fr); } .plan-layout button { min-height: 44px; } }
 #view.content:has(#openPlan) {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(260px, 1fr);

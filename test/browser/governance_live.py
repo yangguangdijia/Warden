@@ -89,15 +89,20 @@ def verify(browser):
     expect(owner).to_have_url(base + '/#/plans/' + first['planId'] + '?revision=1')
     expect(owner.get_by_text('需求：历史版本原始需求', exact=True)).to_be_visible()
     expect(owner.locator('#view p').filter(has_text='第一版目标')).to_be_visible()
-    expect(owner.get_by_text('当前版本更新需求', exact=False)).to_have_count(0)
-    capture(owner, 'warden-historical-plan')
-    owner.locator('#planReason').fill('过期版本不应被处理')
-    owner.once('dialog', lambda dialog: dialog.accept())
-    with owner.expect_response(lambda response: response.url == base + plan_path + '/decisions' and response.request.method == 'POST') as stale_response:
-        owner.get_by_role('button', name='拒绝', exact=True).click()
-    assert stale_response.value.status == 409
-    assert stale_response.value.json()['error']['code'] == 'stale_plan'
-    expect(owner.locator('#planDecision [role="alert"]')).to_contain_text('请重新读取当前版本')
+    expect(owner.locator('.plan-detail').get_by_text('当前版本更新需求', exact=False)).to_have_count(0)
+    expect(owner.locator('#planQueue').get_by_text('当前版本更新需求', exact=False)).to_be_visible()
+    if screenshots:
+        owner.set_viewport_size({'width': 1440, 'height': 980})
+        capture(owner, 'warden-historical-plan')
+        owner.set_viewport_size({'width': 390, 'height': 844})
+    expect(owner.get_by_text('历史修订仅供查看，请切到当前版本后处理。')).to_be_visible()
+    expect(owner.locator('#planDecision')).to_have_count(0)
+    stale_response = owner.request.post(base + plan_path + '/decisions', data={
+        'expectedRevision': 1, 'digest': first['digest'], 'decision': 'reject',
+        'reason': '过期版本不应被处理', 'idempotencyKey': 'stale-live-revision',
+    })
+    assert stale_response.status == 409
+    assert stale_response.json()['error']['code'] == 'stale_plan'
     current = owner.request.get(base + plan_path).json()
     assert current['revision'] == 2 and current['digest'] == second['digest']
     assert current['status'] == 'pending_review' and not current.get('review')
@@ -172,7 +177,12 @@ def verify(browser):
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
     expect(admin.get_by_role('heading', name='需要关注')).to_be_visible()
     capture(admin, 'warden-overview')
-    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='整案指挥台').click()
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='治理中心').click()
+    admin.get_by_label('选择 Bot').select_option(bot_id)
+    expect(admin.get_by_role('heading', name='当前版本与 Charter')).to_be_visible()
+    admin.get_by_role('button', name='校验哈希链').click()
+    expect(admin.locator('#governanceVerifyResult')).to_contain_text('哈希链完整')
+    capture(admin, 'warden-governance-center')
     open_shadow(admin)
     observe(admin, 'security-task')
     expect(admin.get_by_text('满足放行条件')).to_be_visible()
