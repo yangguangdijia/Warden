@@ -123,7 +123,10 @@ export function registerConsole(shared) {
       v.innerHTML = section('收件箱', `<button id="readAll" ${unread ? '' : 'disabled'}>全部已读</button>` + (notifications.length ? notifications.map(n => {
         // Accept only console destinations emitted by the server; normalize its plural watch link.
         const dest = /^#\/(missions|admin\/(?:tasks|watch|watches))\/([\w-]+)$/.exec(n.link || '');
-        return `<article class="note"><b>${n.readAt ? '' : '● '}${esc(n.title)}</b> <time>${fmt.time(n.createdAt)}</time><p>${esc(n.body)}</p><div class="row">${dest ? link(dest[1].replace('watches', 'watch'), dest[2], '打开') : ''}
+        const plan = /^\/api\/v3\/plans\/([\w-]+)\?revision=([1-9][0-9]*)(?![\s\S])/.exec(n.link || '');
+        const open = dest ? link(dest[1].replace('watches', 'watch'), dest[2], '打开') :
+          plan ? `<a href="#/plans/${plan[1]}?revision=${plan[2]}">打开</a>` : '';
+        return `<article class="note"><b>${n.readAt ? '' : '● '}${esc(n.title)}</b> <time>${fmt.time(n.createdAt)}</time><p>${esc(n.body)}</p><div class="row">${open}
           ${!n.readAt ? `<button data-read="${esc(n.id)}">标为已读</button>` : ''}</div></article>`;
       }).join('') : '<p class="muted">暂无通知</p>'));
       v.querySelectorAll('#readAll,[data-read]').forEach(b => b.onclick = act(async () => {

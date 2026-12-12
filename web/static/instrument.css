@@ -1,0 +1,66 @@
+/* Plan review surfaces use the existing theme and live server content. */
+#view.content:has(#openPlan) {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(260px, 1fr);
+  align-content: start;
+  align-items: start;
+  gap: 14px;
+}
+#view.content:has(#openPlan) > .panel { margin: 0; }
+#view.content:has(#openPlan) > .panel:first-child { grid-row: span 2; }
+#view.content:has(#openPlan) > .panel,
+#view.content:has(> p > a[href="#/console"]) > .panel {
+  border-color: var(--line-strong);
+  border-radius: 6px;
+}
+#view.content:has(#openPlan) > .panel > h2,
+#view.content:has(> p > a[href="#/console"]) > .panel > h2 {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 15px;
+}
+#view.content:has(#openPlan) > .panel > p,
+#view.content:has(> p > a[href="#/console"]) > .panel > p { line-height: 1.6; }
+#view.content:has(#openPlan) > .panel > ul {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+  border-top: 1px solid var(--line);
+}
+#view.content:has(#openPlan) > .panel > ul > li {
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+#view.content:has(#openPlan) > .panel > ul > li a { font-weight: 700; }
+#openPlan { margin-top: 14px; padding-top: 4px; border-top: 1px solid var(--line); }
+#openPlan button { margin-top: 12px; }
+#view.content:has(> p > a[href="#/console"]) > p:first-child { margin-bottom: 14px; }
+#view.content:has(> p > a[href="#/console"]) > .panel h3 { margin: 16px 0 6px; font-size: 14px; }
+#view.content:has(> p > a[href="#/console"]) > .panel ol { padding-left: 24px; }
+#view.content:has(> p > a[href="#/console"]) > .panel li { padding: 4px 0; }
+#view.content:has(> p > a[href="#/console"]) details {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--rail);
+}
+#view.content:has(> p > a[href="#/console"]) summary { font-weight: 650; }
+#view.content:has(> p > a[href="#/console"]) :is(code, pre) {
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#planDecision .row { margin-top: 12px; }
+#planDecision textarea { max-width: 100%; }
+@media (max-width: 680px) {
+  #view.content:has(#openPlan) { grid-template-columns: minmax(0, 1fr); }
+  #view.content:has(#openPlan) > .panel:first-child { grid-row: auto; }
+  #openPlan :is(input, button), #planDecision button { min-height: 44px; }
+  #openPlan input, #planDecision textarea { font-size: 16px; }
+}
+@media (forced-colors: active) {
+  #view.content:has(#openPlan) > .panel,
+  #view.content:has(> p > a[href="#/console"]) > .panel { border-color: CanvasText; }
+}

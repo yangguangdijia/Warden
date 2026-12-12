@@ -4,6 +4,8 @@ import { renderShadow } from './shadow.js';
 import { registerSkills } from './skills.js';
 import { registerWorkbench } from './workbench.js';
 import { bindQuickJump, jumpTrigger } from './jump.js';
+import { registerPlanConsole } from './plan-console.js';
+import { registerGovernanceCenter } from './governance-center.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -72,8 +74,8 @@ window.addEventListener('keydown', (event) => {
 });
 
 const NAV = [
-  ['工作台', [['#/bots', '我的 Bot'], ['#/chat', '对话'], ['#/board', '任务看板'], ['#/missions', '任务网络'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
-  ['运行', [['#/schedules', '周期任务'], ['#/skills', '技能版本与派工'], ['#/digest', '晨报'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量']]],
+  ['治理', [['#/console', '整案指挥台'], ['#/governance', '治理中心'], ['#/admin/audit', '审计与预算', 'sec'], ['#/notifications', '通知', 'inbox']]],
+  ['运行', [['#/board', '任务看板'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量']]],
   ['管理端', [['#/admin', '总览'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/estop', '急停'], ['#/admin/bots', 'Bot 管理'], ['#/admin/tasks', '任务中心'],
     ['#/admin/missions', '任务网络'], ['#/admin/audit', '审计', 'sec'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关']]],
 ];
@@ -122,28 +124,37 @@ async function render(moveFocus = false) {
       return;
     }
   }
-  const hash = location.hash || '#/bots';
+  const hash = location.hash || '#/console';
   const [path, query] = hash.slice(1).split('?');
+  if (/^\/(chat|bots|digest|skills)(?:\/|$)/.test(path)) {
+    sessionStorage.setItem('wardenRouteNotice', '旧入口已迁移至治理指挥台。');
+    location.replace('#/console');
+    return;
+  }
   const params = Object.fromEntries(new URLSearchParams(query || ''));
   let r = routes[path], arg = null;
   if (!r) { for (const k of Object.keys(routes)) { if (k.endsWith('/:id') && path.startsWith(k.slice(0, -3)) && /^[\w-]+$/.test(path.slice(k.length - 3))) { r = routes[k]; arg = path.slice(k.length - 3); break; } } }
-  if (!r) r = routes['/bots'];
+  if (!r) r = routes['/console'];
   const [a, e, n] = await Promise.all([api('/api/approvals?status=pending').catch(() => null), api('/api/estop').catch(() => null),
     api('/api/notifications?unread=1&limit=1').catch(() => null)]);
   if (version !== generation) return;
   const pending = a?.approvals?.length, estops = (e?.estops || []).filter((x) => x.active);
-  const active = '#' + (arg ? path.slice(0, -(arg.length + 1)) : routes[path] ? path : '/bots');
+  const active = '#' + (arg ? path.slice(0, -(arg.length + 1)) : routes[path] ? path : '/console');
   const area = active.startsWith('#/admin') ? '管理端' : '工作台';
   const role = isAdmin() ? '管理员' : me.roles?.includes('security') ? '安全人员' : isSec() ? '审计员' : '成员';
   const displayName = me.displayName || me.username;
   const navScroll = $('.side-nav')?.scrollTop || 0;
+  const globalStop = estops.some(stop => stop.scope === 'global');
+  const canStop = (me.roles || []).some(role => ['admin', 'security'].includes(role));
+  const notice = sessionStorage.getItem('wardenRouteNotice');
+  sessionStorage.removeItem('wardenRouteNotice');
   app.innerHTML = `<div class="layout">
     <a class="skip-link" href="#mainContent">跳到主内容</a>
-    <header class="mobile-bar"><a href="#/bots" aria-label="Warden 工作台">${wordmark}</a>
+    <header class="mobile-bar"><a href="#/console" aria-label="Warden 治理指挥台">${wordmark}</a>
       <div class="mobile-actions">${jumpTrigger()}<button id="menu" type="button" aria-controls="sidebar" aria-expanded="false">菜单<span class="menu-glyph" aria-hidden="true"></span></button></div>
     </header>
     <aside class="side" id="sidebar">
-      <a class="side-brand" href="#/bots" aria-label="Warden 工作台">${wordmark}</a>
+      <a class="side-brand" href="#/console" aria-label="Warden 治理指挥台">${wordmark}</a>
       <div class="side-jump">${jumpTrigger()}</div>
       <nav class="side-nav" aria-label="主导航">${renderNavigation(active, pending, n?.unread)}</nav>
       <div class="side-account"><div class="account-avatar" aria-hidden="true">${esc(Array.from(displayName || 'W')[0].toUpperCase())}</div>
@@ -152,9 +163,10 @@ async function render(moveFocus = false) {
       </div>
     </aside>
     <main class="main" id="mainContent">
-      ${estops.length ? `<div class="estop-banner" role="status"><b>急停生效中</b> ${estops.map((e) => esc(e.scope + ':' + e.target) + '（' + esc(e.reason) + '）').join('，')}</div>` : ''}
+      <div class="estop-banner ${estops.length ? 'engaged' : 'normal'}" role="status"><b>${e ? (estops.length ? '急停生效中' : '急停未生效') : '急停状态不可用'}</b> ${estops.map((stop) => esc(stop.scope + ':' + stop.target) + '（' + esc(stop.reason) + '）').join('，')} 解除急停不恢复旧 ExecutionGrant，须重新审批签发。</div>
+      ${notice ? `<div class="route-notice" role="status">${esc(notice)}</div>` : ''}
       <header class="top"><div class="page-heading"><p>${area}</p><h1 id="title" tabindex="-1">${esc(r.title)}</h1>
-        ${r.description ? `<div class="page-description">${r.description}</div>` : ''}</div><div id="actions" class="row page-actions"></div></header>
+        ${r.description ? `<div class="page-description">${r.description}</div>` : ''}</div><div class="row page-actions"><div id="actions" class="row"></div><button id="globalEstop" class="danger" type="button" aria-pressed="${globalStop}" ${!canStop || !e ? 'disabled' : ''}>${globalStop ? '解除全局急停' : '全局急停 E-Stop'}</button></div></header>
       <div id="view" class="${r.full ? 'full-view' : 'content'}"></div>
     </main></div>`;
   const nav = $('.side-nav');
@@ -173,6 +185,13 @@ async function render(moveFocus = false) {
   bindQuickJump($('.layout'), {api, esc, botHref,
     pages: visibleNav().flatMap(([area, entries]) => entries.map(([href, title]) => ({href, title, area})))});
   $('#logout').onclick = act(async () => { await api('/api/logout', { method: 'POST' }); me = null; render(true); });
+  $('#globalEstop').onclick = act(async () => {
+    const reason = prompt(globalStop ? '解除全局急停的原因。旧授权不会恢复，须重新审批签发。' : '全局急停原因（必填）');
+    if (!reason?.trim()) return;
+    if (!confirm(globalStop ? '确认解除全局急停？旧 ExecutionGrant 不会恢复。' : '确认全局急停并吊销现有授权？')) return;
+    await api('/api/estop', {body: {scope: 'global', target: '*', active: !globalStop, reason: reason.trim()}});
+    await render();
+  });
   const v = $('#view'); v.generation = version;
   if (moveFocus) {
     window.scrollTo(0, 0);
@@ -728,6 +747,8 @@ route('/admin/estop', '急停', async (v) => {
 });
 
 registerConsole({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
+registerPlanConsole({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
+registerGovernanceCenter({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
 registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 render();

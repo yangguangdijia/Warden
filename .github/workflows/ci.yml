@@ -59,4 +59,14 @@ jobs:
       - run: python -m pip install playwright==1.55.0
       - run: python -m playwright install --with-deps chromium
       - run: python -m unittest discover -s test/browser -v
-      - run: WARDEN_BROWSER_PYTHON=python go test -tags e2e ./test/e2e -run '^TestLocalGovernanceConsole$' -count=1 -v -timeout 90s
+      - run: |
+          mkdir -p "$WARDEN_CONSOLE_SCREENSHOTS"
+          WARDEN_BROWSER_PYTHON=python go test -tags e2e ./test/e2e -run '^TestLocalGovernanceConsole$' -count=1 -v -timeout 90s
+        env:
+          WARDEN_CONSOLE_SCREENSHOTS: ${{ runner.temp }}/warden-console-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warden-console-screenshots
+          path: ${{ runner.temp }}/warden-console-screenshots/*.png
+          if-no-files-found: warn

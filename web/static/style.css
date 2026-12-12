@@ -1,25 +1,26 @@
 :root {
-  --bg: #f1f0e9;
-  --panel: #fffef8;
-  --rail: #eeede5;
-  --line: #dddbd0;
-  --line-strong: #aaa99d;
-  --text: #242920;
-  --muted: #565d51;
-  --brand: #334333;
-  --brand-hover: #253322;
-  --brand-soft: #e8ece0;
+  color-scheme: light dark;
+  --bg: #eef2f6;
+  --panel: #ffffff;
+  --rail: #e5ebf1;
+  --line: #cbd5e1;
+  --line-strong: #91a1b3;
+  --text: #172534;
+  --muted: #465b70;
+  --brand: #174d79;
+  --brand-hover: #113957;
+  --brand-soft: #e3edf6;
   --ok: #08705b;
   --warn: #8a520c;
   --bad: #a22732;
-  --side: #222720;
-  --side-deep: #1c211b;
-  --side-raised: #30372c;
-  --side-line: #4a5245;
-  --side-ink: #d1d7c8;
-  --accent: #ead978;
-  --accent-hover: #dfca62;
-  --focus: #776516;
+  --side: #172d42;
+  --side-deep: #102235;
+  --side-raised: #25415a;
+  --side-line: #496176;
+  --side-ink: #e2ecf5;
+  --accent: #b5d8f2;
+  --accent-hover: #8fc6eb;
+  --focus: #145b93;
   --radius: 8px;
   --sidebar-width: 218px;
   --mobile-bar-height: 56px;
@@ -180,6 +181,13 @@ a:not([href]) { cursor: pointer; }
 .content { width: 100%; max-width: 1530px; padding: 24px var(--page-gutter) 36px; }
 .estop-banner { padding: 10px var(--page-gutter); background: var(--bad); color: #fff; overflow-wrap: anywhere; }
 .estop-banner b { margin-inline-end: 8px; }
+.estop-banner.normal { background: var(--rail); color: var(--text); border-bottom: 1px solid var(--line); }
+.route-notice { padding: 8px var(--page-gutter); background: var(--brand-soft); }
+code, time, .tag, pre { font-variant-numeric: tabular-nums; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#111c28; --panel:#1b2b3a; --rail:#213446; --line:#3a5063; --line-strong:#8198ab; --text:#edf4fa; --muted:#c0d0df; --brand:#a1cdef; --brand-hover:#c3e3fa; --brand-soft:#30485e; --accent:#80bce5; --accent-hover:#a7d5f3; --focus:#8bcfff; --ok:#72d7b9; --warn:#f0cb80; --bad:#ad3443; }
+  button.primary, .button.primary { color:#102235; }
+}
 
 /* Login */
 .sign-in { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); min-height: 100vh; }
