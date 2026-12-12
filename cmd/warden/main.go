@@ -122,6 +122,12 @@ func openDB(ctx context.Context, migrate bool) (*pgxpool.Pool, error) {
 }
 
 func runCore(ctx context.Context) error {
+	config, err := loadIMConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	pool, err := openDB(ctx, true)
 	if err != nil {
 		return err
@@ -147,7 +153,12 @@ func runCore(ctx context.Context) error {
 	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true").WithExecutionGate(execGate)
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)
-	return httpx.Serve(ctx, addr, srv.Handler())
+	if !config.enabled {
+		return httpx.Serve(ctx, addr, srv.Handler())
+	}
+	return serveWithIM(ctx, cancel, pool, config, func(ctx context.Context) error {
+		return httpx.Serve(ctx, addr, srv.Handler())
+	})
 }
 
 func runGateway(ctx context.Context) error {
