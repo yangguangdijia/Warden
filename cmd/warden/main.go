@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/yangguangdijia/warden/broker"
 	"github.com/yangguangdijia/warden/core/api"
+	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/memory"
@@ -25,6 +27,7 @@ import (
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
 	"github.com/yangguangdijia/warden/core/schedules"
+	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/gateway"
 	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -45,7 +48,10 @@ const usage = `用法: warden <命令> [参数]
   migrate                          执行数据库迁移并同步角色模板
   doctor [-json] [-probe-models]  只读环境体检
   support-bundle [-out path.tar.gz] [-audit-limit 200]  生成脱敏诊断包
-  user add -username u -password p [-display 名] [-team t] [-roles admin,security] [-scopes '{"clusters":["*"],...}']
+  user add -username u [-password-file f] [-display 名] [-team t] [-roles admin,security,auditor] [-scopes '{...}'] [-update]
+                                   未给 -password-file 时从标准输入读一行密码；默认不覆盖已有账号
+  user reset-password -username u  生成临时密码（下次登录强制修改），并吊销其会话与令牌
+  user disable|enable -username u  禁用/启用账号（禁用同时吊销会话、令牌与其发起的执行授权）
   token -username u [-name n] [-days 90]     为 MCP/自动化客户端签发 API 令牌
   connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-env VAR] [-config '{...}']
 `
@@ -161,7 +167,16 @@ func runCore(ctx context.Context) error {
 	}
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
 	go (schedules.Service{Pool: pool}).Run(ctx)
+	boot := users.BootstrapConfigFromEnv(os.Getenv)
+	if res, err := (users.Service{Pool: pool}).Bootstrap(ctx, boot); err != nil {
+		return fmt.Errorf("初始化管理员: %w", err)
+	} else if res.Created && res.PasswordFile != "" {
+		slog.Warn("已创建初始管理员，首次登录须修改密码", "username", res.Username, "passwordFile", res.PasswordFile)
+	} else if res.Created {
+		slog.Info("已按 WARDEN_BOOTSTRAP_ADMIN_PASSWORD_FILE 创建初始管理员", "username", res.Username)
+	}
 	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true").WithExecutionGate(execGate)
+	srv.SetBootstrap(boot)
 	if mem0URL := os.Getenv("WARDEN_MEM0_URL"); mem0URL != "" {
 		timeout := 3 * time.Second
 		if value := os.Getenv("WARDEN_MEM0_TIMEOUT"); value != "" {
@@ -171,7 +186,7 @@ func runCore(ctx context.Context) error {
 				return fmt.Errorf("invalid WARDEN_MEM0_TIMEOUT")
 			}
 		}
-		adapter, err := memory.NewMem0Adapter(memory.Mem0Config{URL: mem0URL, Token: os.Getenv("WARDEN_MEM0_TOKEN"), Timeout: timeout, AllowRemote: true, TopK: 500}, memory.Service{Pool: pool})
+		adapter, err := memory.NewMem0Adapter(memory.Mem0Config{URL: mem0URL, Token: os.Getenv("WARDEN_MEM0_TOKEN"), Timeout: timeout, AllowRemote: os.Getenv("WARDEN_MEM0_ALLOW_REMOTE") == "true", TopK: 500}, memory.Service{Pool: pool})
 		if err != nil {
 			return fmt.Errorf("invalid Mem0 configuration: %w", err)
 		}
@@ -269,42 +284,95 @@ func runSandboxd(ctx context.Context) error {
 }
 
 func runUser(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] != "add" {
-		return fmt.Errorf("用法: warden user add ...")
+	if len(args) == 0 {
+		return fmt.Errorf("用法: warden user add|reset-password|disable|enable ...")
 	}
-	fs := flag.NewFlagSet("user add", flag.ExitOnError)
+	sub := args[0]
+	fs := flag.NewFlagSet("user "+sub, flag.ExitOnError)
 	username := fs.String("username", "", "")
-	password := fs.String("password", "", "")
-	display := fs.String("display", "", "")
-	team := fs.String("team", "", "")
-	roleList := fs.String("roles", "", "")
-	scopes := fs.String("scopes", `{}`, "")
-	_ = fs.Parse(args[1:])
-	if *username == "" || len(*password) < 8 {
-		return fmt.Errorf("需要 -username，且 -password 至少 8 位")
-	}
-	var sc map[string][]string
-	if err := json.Unmarshal([]byte(*scopes), &sc); err != nil {
-		return fmt.Errorf("-scopes: %w", err)
-	}
-	pool, err := openDB(ctx, true)
-	if err != nil {
-		return err
-	}
-	var rl []string
-	for _, r := range strings.Split(*roleList, ",") {
-		if r = strings.TrimSpace(r); r != "" {
-			rl = append(rl, r)
+	switch sub {
+	case "add":
+		passwordFile := fs.String("password-file", "", "")
+		password := fs.String("password", "", "已弃用：会出现在进程列表中，请改用 -password-file 或标准输入")
+		display := fs.String("display", "", "")
+		team := fs.String("team", "", "")
+		roleList := fs.String("roles", "", "")
+		scopes := fs.String("scopes", `{}`, "")
+		update := fs.Bool("update", false, "覆盖已存在的账号")
+		_ = fs.Parse(args[1:])
+		if *username == "" {
+			return fmt.Errorf("需要 -username")
 		}
-	}
-	if *display == "" {
-		*display = *username
-	}
-	if err := api.CreateUser(ctx, api.New(pool, nil, nil, nil, false), *username, *display, *password, *team, append([]string{}, rl...), sc); err != nil {
-		return err
+		pw, err := readPassword(*passwordFile, *password)
+		if err != nil {
+			return err
+		}
+		var sc charter.Scope
+		if err := json.Unmarshal([]byte(*scopes), &sc); err != nil {
+			return fmt.Errorf("-scopes: %w", err)
+		}
+		pool, err := openDB(ctx, true)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		if err := (users.Service{Pool: pool}).UpsertCLI(ctx, *username, *display, pw, *team, strings.Split(*roleList, ","), sc, *update); err != nil {
+			return err
+		}
+	case "reset-password", "disable", "enable":
+		_ = fs.Parse(args[1:])
+		if *username == "" {
+			return fmt.Errorf("需要 -username")
+		}
+		pool, err := openDB(ctx, true)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		svc := users.Service{Pool: pool}
+		id, err := svc.FindID(ctx, *username)
+		if err != nil {
+			return err
+		}
+		switch sub {
+		case "reset-password":
+			temp, err := svc.ResetPassword(ctx, "system:cli", id)
+			if err != nil {
+				return err
+			}
+			fmt.Println(temp)
+			return nil
+		default:
+			// The CLI is break-glass: it is not an account, so self-protection does not apply.
+			if err := svc.SetDisabled(ctx, "", "system:cli", id, sub == "disable"); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("用法: warden user add|reset-password|disable|enable ...")
 	}
 	fmt.Println("ok")
 	return nil
+}
+
+// readPassword takes a password from a file, the deprecated flag, or one line of stdin.
+func readPassword(file, flagValue string) (string, error) {
+	switch {
+	case file != "":
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	case flagValue != "":
+		fmt.Fprintln(os.Stderr, "警告：-password 会出现在进程列表和 shell 历史中，请改用 -password-file 或标准输入")
+		return flagValue, nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", fmt.Errorf("未从标准输入读到密码")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
 }
 
 func runToken(ctx context.Context, args []string) error {

@@ -79,6 +79,7 @@ func (fixture *planFixture) call(client *http.Client, method, path, token string
 		return 0, result, err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Origin", fixture.server.URL) // browsers send Origin on every write
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}

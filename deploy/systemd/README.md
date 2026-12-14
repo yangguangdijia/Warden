@@ -1,6 +1,6 @@
 # Linux systemd 安装
 
-这些单元适用于独立 PostgreSQL 和 Linux 二进制部署，尚未在真实 systemd 主机验收。
+这些单元适用于独立 PostgreSQL 和 Linux 二进制部署。首次启动时 core 在 `/var/lib/warden`（StateDirectory）写入初始管理员密码文件。
 
 1. 创建无登录权限的系统用户和组 `warden`，安装编译的 `warden` 到 `/usr/local/bin/warden`，并将仓库的 `roles/` 安装到只读目录 `/opt/warden/roles`。
 2. 将示例复制到 `/etc/warden/warden.env`，设为 root 所有且权限 0600，填写数据库 URL、独立的服务令牌及至少 32 字符的 broker 主密钥。该文件被四个服务共享，应限制主机访问；保留主密钥用于恢复。

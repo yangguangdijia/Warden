@@ -30,6 +30,8 @@ type User struct {
 	Team        string        `json:"team"`
 	Roles       []string      `json:"roles"`
 	Scopes      charter.Scope `json:"scopes"`
+	// MustChangePassword limits the session to changing its password.
+	MustChangePassword bool `json:"mustChangePassword"`
 }
 
 // Has reports whether the user holds a platform role (admin, security, ...).

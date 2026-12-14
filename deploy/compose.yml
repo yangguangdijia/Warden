@@ -1,4 +1,4 @@
-# Warden P1 单机部署：docker compose -f deploy/compose.yml --env-file deploy/.env up -d --build
+# Warden 单机部署：docker compose -f deploy/compose.yml --env-file deploy/.env up -d --build
 name: warden
 x-common: &common
   image: warden/warden:p1
@@ -42,6 +42,13 @@ services:
       WARDEN_MEM0_URL: ${WARDEN_MEM0_URL:-}
       WARDEN_MEM0_TOKEN: ${WARDEN_MEM0_TOKEN:-}
       WARDEN_MEM0_TIMEOUT: ${WARDEN_MEM0_TIMEOUT:-}
+      WARDEN_MEM0_ALLOW_REMOTE: ${WARDEN_MEM0_ALLOW_REMOTE:-false}
+      WARDEN_EXECUTION_ENABLED: ${WARDEN_EXECUTION_ENABLED:-false}
+      WARDEN_MODEL_CONFIG_KEY: ${WARDEN_MODEL_CONFIG_KEY:-}
+      WARDEN_BOOTSTRAP_ADMIN: ${WARDEN_BOOTSTRAP_ADMIN:-true}
+      WARDEN_BOOTSTRAP_ADMIN_USERNAME: ${WARDEN_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      WARDEN_DATA_DIR: /var/lib/warden
+    volumes: [core-data:/var/lib/warden]
     ports: ["127.0.0.1:8080:8080"]
     healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"], interval: 10s}
     networks: [data, control, egress]
@@ -56,6 +63,7 @@ services:
       WARDEN_BROKER_TOKEN: ${WARDEN_BROKER_TOKEN:?}
       WARDEN_SANDBOXD_URL: http://sandboxd:8083
       WARDEN_SANDBOXD_TOKEN: ${WARDEN_SANDBOXD_TOKEN:?}
+      WARDEN_EXECUTION_ENABLED: ${WARDEN_EXECUTION_ENABLED:-false}
     depends_on: {core: {condition: service_started}}
     networks: [data, control]
 
@@ -86,7 +94,7 @@ services:
     depends_on: {core: {condition: service_started}}
     networks: [data, control]
 
-  # 需提供 digest 固定的已审核镜像及内部 LLM、embedder、向量存储；本机未实测。
+  # 需提供 digest 固定的已审核镜像及内部 LLM、embedder、向量存储。
   mem0:
     image: ${MEM0_IMAGE:-warden/mem0-sidecar:unconfigured}
     profiles: [mem0]
@@ -121,6 +129,7 @@ services:
 
 volumes:
   pgdata:
+  core-data:
   sandboxd-lock:
 
 networks:

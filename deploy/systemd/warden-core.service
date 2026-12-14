@@ -16,6 +16,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+StateDirectory=warden
+StateDirectoryMode=0700
 CapabilityBoundingSet=
 
 [Install]

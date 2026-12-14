@@ -7,10 +7,18 @@ secrets:
   # Required keys: WARDEN_DATABASE_URL, WARDEN_GATEWAY_TOKEN,
   # WARDEN_BROKER_TOKEN, WARDEN_BROKER_KEY, WARDEN_SANDBOXD_TOKEN.
   existingSecret: warden-secrets
+# Execution stays off until explicitly enabled: approvals issue no grants.
+executionEnabled: false
 core:
   replicas: 1
   secureCookie: true
   modelsSecretKey: ""
+  # First-run admin. Set bootstrapPasswordSecretKey to a key in existingSecret
+  # holding the initial password; otherwise a random one is written to
+  # /tmp/warden/initial-admin-password inside the core pod (lost on restart;
+  # recover with `warden user reset-password -username admin`).
+  bootstrapAdmin: true
+  bootstrapPasswordSecretKey: ""
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}

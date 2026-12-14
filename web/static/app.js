@@ -6,6 +6,7 @@ import { registerWorkbench } from './workbench.js';
 import { bindQuickJump, jumpTrigger } from './jump.js';
 import { registerPlanConsole } from './plan-console.js';
 import { registerGovernanceCenter } from './governance-center.js';
+import { registerUsers, renderPasswordChange } from './users.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -19,7 +20,11 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: 'same-origin' });
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
-  if (r.status === 401 && me && path !== '/api/login') { me = null; render(); throw new Error('请先登录'); }
+  if (r.status === 401 && me && path !== '/api/login' && path !== '/api/me/password') { me = null; render(); throw new Error('请先登录'); }
+  if (r.status === 403 && data?.error?.code === 'password_change_required') {
+    if (me && !me.mustChangePassword) { me.mustChangePassword = true; render(true); }
+    throw Object.assign(new Error('请先设置新密码'), {status: r.status, code: 'password_change_required'});
+  }
   if (!r.ok) throw Object.assign(new Error(data?.error?.message || data?.message || ('HTTP ' + r.status)), {status: r.status});
   return data;
 }
@@ -77,11 +82,11 @@ const NAV = [
   ['治理', [['#/console', '整案指挥台'], ['#/governance', '治理中心'], ['#/admin/audit', '审计与预算', 'sec'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
   ['运行', [['#/board', '任务看板'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/watch', '值守规则'], ['#/admin/metrics', '效率度量']]],
   ['管理端', [['#/admin', '总览'], ['#/admin/approvals', '审批中心', 'approvals'], ['#/admin/estop', '急停'], ['#/admin/bots', 'Bot 管理'], ['#/admin/tasks', '任务中心'],
-    ['#/admin/missions', '任务网络'], ['#/admin/audit', '审计', 'sec'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关']]],
+    ['#/admin/missions', '任务网络'], ['#/admin/audit', '审计', 'sec'], ['#/admin/sandboxes', '沙箱'], ['#/admin/models', '模型网关'], ['#/admin/users', '用户管理', 'admin']]],
 ];
 
 const wordmark = '<span class="wordmark"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Warden</span>';
-const visibleNav = () => NAV.map(([group, items]) => [group, items.filter(([, , badge]) => badge !== 'sec' || isAdmin() || isSec())]);
+const visibleNav = () => NAV.map(([group, items]) => [group, items.filter(([, , badge]) => badge === 'admin' ? isAdmin() : badge !== 'sec' || isAdmin() || isSec())]);
 
 function renderNavigation(active, pending, unread) {
   return visibleNav().map(([group, items]) => `<div class="nav-group"><p>${group}</p><ul>${items
@@ -123,6 +128,12 @@ async function render(moveFocus = false) {
       if (version === generation) renderLogin(moveFocus);
       return;
     }
+  }
+  if (me.mustChangePassword) {
+    renderPasswordChange({app, api, esc, wordmark, user: me, moveFocus,
+      onDone: () => { me = null; toast('新密码已生效'); render(true); },
+      onLogout: () => { me = null; render(true); }});
+    return;
   }
   const hash = location.hash || '#/console';
   const [path, query] = hash.slice(1).split('?');
@@ -749,6 +760,7 @@ route('/admin/estop', '急停', async (v) => {
 registerConsole({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
 registerPlanConsole({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
 registerGovernanceCenter({route, api, esc, tag, table, fmt, toast, act, current, poll, user: () => me});
+registerUsers({route, api, esc, tag, table, fmt, toast, act, current, poll, actions, user: () => me});
 registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 render();

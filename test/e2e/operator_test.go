@@ -37,6 +37,7 @@ func (c apiClient) call(t *testing.T, method, path string, data any, hook string
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", c.base) // browsers send Origin on every write
 	if hook != "" {
 		req.Header.Set("X-Warden-Token", hook)
 	}

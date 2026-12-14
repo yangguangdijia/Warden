@@ -1,0 +1,104 @@
+# 更新日志
+
+本文件记录 Warden 面向使用者的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。升级前请备份 PostgreSQL 并验证可恢复；回退程序不会回退数据库迁移。
+
+## [Unreleased]
+
+### 新增
+
+- 执行授权闭环：独立评审人批准方案后，在同一事务内签发执行授权（ExecutionGrant）并创建任务；授权绑定方案版本、摘要、Bot 版本、步骤白名单、目标范围、有效期和执行次数。
+- 执行授权的查询与撤销接口：`GET /api/v3/grants/{id}`、`POST /api/v3/grants/{id}/revoke`。
+- 需求评审支持批准；Web 新增整案指挥台，可查看待审方案、从通知打开精确修订版本并批准、退回或拒绝。
+- 治理中心：集中查看可见 Bot 的 Charter、影子期、MCP 工具边界并校验审计链。
+- 模型网关管理：在管理端查看和修改模型供应商配置（不回显 API Key），按 Bot 设置月度预算（人民币）；任务创建时冻结模型配置，可用 `WARDEN_MODEL_CONFIG_KEY` 加密存库配置。
+- 请求追踪：所有 HTTP 请求携带 `X-Trace-Id`，审计与任务事件自动关联；`GET /api/traces?trace_id=...` 按时间回溯。任务结束时写入一次终止回执。
+- `warden doctor` 环境体检和 `warden support-bundle` 脱敏诊断包。
+- 长期记忆治理：记忆候选需审核后生效，支持按范围召回、冲突替代、到期清理、遗忘（擦除正文并保留墓碑）和墓碑导出/重放。
+- 可选 Mem0 召回：配置 `WARDEN_MEM0_URL` 后使用自托管 Mem0 做语义召回，结果与 Warden 中有效记忆求交；侧车异常时自动降级为空结果。
+- 可选飞书通知（官方 Go SDK）：向明确授权的群发送方案待审卡片，默认关闭。
+- 生产部署资产：systemd 单元与安装指南、Helm Chart 与网络隔离策略、PostgreSQL 备份/校验/恢复/回退脚本及运行手册。
+- 内置管理员：首次启动自动创建 `admin`，初始密码写入数据目录文件，首次登录强制修改。
+- Web 用户管理：创建账号、分配角色（admin/security/auditor）、团队与资源范围、禁用账号、重置密码；CLI 新增 `warden user reset-password`、`warden user disable`。
+
+### 变更
+
+- MCP 改用官方 Go SDK（Streamable HTTP），每次请求重新认证，会话绑定用户，空闲 30 分钟过期；只提供只读工具。
+- 沙箱改为可替换的提供方接口，sandboxd 记录容器所有权并在重启后对账，无法确认归属的资源隔离而不是猜测回收；sandboxd 现在需要数据库连接和 `WARDEN_SANDBOX_LOCK_PATH`。
+- 旧的聊天、Bot 门户、晨报和技能入口统一转到整案指挥台。
+- `warden user add` 改为从 `-password-file` 读取密码，默认不覆盖已有账号（需 `-update`）；密码长度要求改为 12–72 字节。
+- 新增数据库迁移 `009`–`015`（执行授权、沙箱所有权、模型配置与预算、记忆治理、飞书通知、用户管理），core 启动时自动应用。
+
+### 安全
+
+- 执行默认关闭：需显式设置 `WARDEN_EXECUTION_ENABLED=true`，否则审批不签发授权、Worker 不认领任务、网关拒绝工具执行。
+- 所有直接派工入口（聊天、REST 建任务、MCP `dispatch_mission`/`delegate_task`、任务网络、技能、周期任务、值守、Bot 委派）均已关闭，任务只能经审批授权产生。
+- 执行授权要求显式非空步骤白名单，禁止通配和红线工具，有效期 1 分钟–24 小时，按次消费并防重放；授权终态不可逆。
+- 急停同时吊销范围内未完成的执行授权，解除急停后需重新审批。
+- 批准、撤销授权等决定只接受本人登录会话，API 令牌不能代办；评审人不能是发起人。
+- 飞书卡片不含方案正文、目标或凭据；发送结果不确定时不自动重发。
+- 诊断包只记录环境变量是否设置，不含值。
+
+## [v0.2.4-preview] - 2026-12-07
+
+### 新增
+
+- 需求评审 API：提交需求（`POST /api/v3/requests`），查看方案及历史版本（`GET /api/v3/plans/{id}`），由同团队独立负责人退回或拒绝，发起人提交修订。
+- 缺少目标或环境时进入 `needs_clarification`，没有合格评审人时为 `awaiting_reviewer`，不猜测、不群发待办。
+- 提交和决定支持幂等键；每个修订 24 小时有效，旧版本的决定返回 `409`；指派、退回、拒绝写入审计并发送站内通知。
+
+### 变更
+
+- 新增数据库迁移 `008`（需求、方案修订、决定）。此版本的需求评审不能批准执行。
+
+## [v0.2.3-preview.1] - 2026-12-04
+
+### 修复
+
+- Chromium 首次按 `Tab` 时可能跳过「跳到主内容」。
+
+## [v0.2.3-preview] - 2026-12-04
+
+### 新增
+
+- 任务优先的工作台：按需关注、进行中、已结束分组；Bot 目录可按名称、角色、负责人筛选。
+- `Ctrl+K` / `⌘K` 搜索页面和 Bot；任务看板可按状态和关键词筛选最近 200 项任务。
+- 任务详情直达关联审批；终止待审批任务时同时取消其待处理审批。
+
+### 修复
+
+- 对话发送失败时保留草稿，重复点击不会重复提交。
+
+## [v0.2.2-preview] - 2026-12-04
+
+### 变更
+
+- 重新设计登录页、工作台和管理端：「我的 Bot」同屏显示状态、负责人、信任等级和近期任务；管理总览优先显示待审批和生效中的急停。
+- 窄屏导航支持键盘操作，宽表格在区域内横向滚动。
+
+## [v0.2.1-preview] - 2026-12-03
+
+### 新增
+
+- 「Bot 详情 → 影子期」：查看观察窗口、提案、人工处置、匹配率和放行条件；条件满足后仅管理员可放行，放行不提升信任等级。
+- 审批中心分别显示策略和审批前检查（Critic）的判定理由，并列出被 Critic 拦截的记录。
+
+## [v0.2.0-preview] - 2026-12-03
+
+### 新增
+
+- 并行与接力任务、值守规则（去重与限流）、晨报，以及可暂停/恢复的周期巡检。
+- Charter 审批绑定版本和评测证据；同一版本连续两次变更验证失败会自动降级。
+- 首次激活、切换版本或回滚会开启 7 天影子期；审批前检查会拒绝缺少回滚措施等不合格提案。
+- 只读技能：从已完成任务中提议技能，审核后按批准的步骤派工（最多 8 步）。
+
+### 变更
+
+- 新增数据库迁移 `004`–`007`。
+
+[Unreleased]: https://github.com/yangguangdijia/Warden/compare/v0.2.4-preview...HEAD
+[v0.2.4-preview]: https://github.com/yangguangdijia/Warden/compare/v0.2.3-preview.1...v0.2.4-preview
+[v0.2.3-preview.1]: https://github.com/yangguangdijia/Warden/compare/v0.2.3-preview...v0.2.3-preview.1
+[v0.2.3-preview]: https://github.com/yangguangdijia/Warden/compare/v0.2.2-preview...v0.2.3-preview
+[v0.2.2-preview]: https://github.com/yangguangdijia/Warden/compare/v0.2.1-preview...v0.2.2-preview
+[v0.2.1-preview]: https://github.com/yangguangdijia/Warden/compare/v0.2.0-preview...v0.2.1-preview
+[v0.2.0-preview]: https://github.com/yangguangdijia/Warden/releases/tag/v0.2.0-preview

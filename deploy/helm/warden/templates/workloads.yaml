@@ -70,7 +70,19 @@ spec:
                   name: {{ $root.Values.secrets.existingSecret | quote }}
                   key: {{ $key }}
             {{- end }}
+            {{- if or (eq $component "core") (eq $component "gateway") }}
+            - name: WARDEN_EXECUTION_ENABLED
+              value: {{ $root.Values.executionEnabled | quote }}
+            {{- end }}
             {{- if eq $component "core" }}
+            - name: WARDEN_BOOTSTRAP_ADMIN
+              value: {{ $cfg.bootstrapAdmin | quote }}
+            - name: WARDEN_DATA_DIR
+              value: /tmp/warden
+            {{- if $cfg.bootstrapPasswordSecretKey }}
+            - name: WARDEN_BOOTSTRAP_ADMIN_PASSWORD_FILE
+              value: /etc/warden-bootstrap/password
+            {{- end }}
             - name: WARDEN_GATEWAY_URL
               value: {{ printf "http://%s-gateway:8081" (include "warden.fullname" $root) | quote }}
             - name: WARDEN_SECURE_COOKIE
@@ -117,9 +129,22 @@ spec:
             - name: docker-socket
               mountPath: {{ $cfg.dockerSocket | quote }}
             {{- end }}
+            {{- if and (eq $component "core") $cfg.bootstrapPasswordSecretKey }}
+            - name: bootstrap-password
+              mountPath: /etc/warden-bootstrap
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and (eq $component "core") $cfg.bootstrapPasswordSecretKey }}
+        - name: bootstrap-password
+          secret:
+            secretName: {{ $root.Values.secrets.existingSecret | quote }}
+            items:
+              - key: {{ $cfg.bootstrapPasswordSecretKey | quote }}
+                path: password
+        {{- end }}
         {{- if eq $component "sandboxd" }}
         - name: docker-socket
           hostPath:
