@@ -36,6 +36,7 @@ func (p *Provider) Archive(ctx context.Context, id, dir string, archive io.Reade
 	if err != nil {
 		return err
 	}
+	httpx.SetTraceHeader(req)
 	req.Header.Set("Authorization", "Bearer "+p.client.Token)
 	req.Header.Set("Content-Type", "application/x-tar")
 	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)

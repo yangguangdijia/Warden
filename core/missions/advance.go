@@ -83,7 +83,10 @@ func setFinal(ctx context.Context, tx pgx.Tx, id, status, msg string) error {
 	if _, err := tx.Exec(ctx, `UPDATE tasks SET status=$2, error=$3, lease_owner='', lease_until=NULL, updated_at=now(), finished_at=now() WHERE id=$1`, id, status, msg); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO task_events(task_id, kind, data) VALUES ($1,'status',$2)`, id, map[string]any{"status": status, "error": msg})
+	if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id, kind, data) VALUES ($1,'status',$2)`, id, map[string]any{"status": status, "error": msg}); err != nil {
+		return err
+	}
+	_, err := tasks.Delivery(ctx, tx, id, status)
 	return err
 }
 

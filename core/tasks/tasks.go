@@ -120,6 +120,13 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	if !grants.IsUUID(s.GrantID) {
 		return "", grants.GrantRequiredError()
 	}
+	if httpx.TraceIDFromContext(ctx) == "" {
+		id, err := httpx.GenerateTraceID()
+		if err != nil {
+			return "", err
+		}
+		ctx = httpx.WithTraceID(ctx, id)
+	}
 	input := strings.TrimSpace(s.Input)
 	if input == "" || len([]rune(input)) > MaxInput {
 		return "", httpx.Errf(http.StatusBadRequest, "bad_input", "任务内容不能为空且不超过 %d 字", MaxInput)
@@ -183,8 +190,11 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 		nullable(s.MissionID), deps, nullable(s.DelegatedBy), s.Depth, s.TrustCap, scopeCap, refs, nullable(s.SignalID), s.IntentInput, s.GrantID).Scan(&id); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id, kind, data) VALUES ($1,'created',$2)`, id,
-		map[string]any{"by": requester, "source": s.Source, "status": status, "grantId": s.GrantID}); err != nil {
+	created := map[string]any{"by": requester, "source": s.Source, "status": status, "grantId": s.GrantID}
+	if traceID := httpx.TraceIDFromContext(ctx); traceID != "" {
+		created["trace_id"] = traceID
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id, kind, data) VALUES ($1,'created',$2)`, id, created); err != nil {
 		return "", err
 	}
 	actor, behalf := s.Actor, s.OnBehalfOf
