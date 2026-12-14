@@ -128,6 +128,11 @@ type ExecutionGrant struct {
 	RevokedBy      string        `json:"revokedBy,omitempty"`
 	RevokeReason   string        `json:"revokeReason,omitempty"`
 	AuditSeq       int64         `json:"auditSeq,omitempty"`
+
+	// optionsDigest is the canonical digest of the reviewer-supplied grant options
+	// used to detect idempotent replays with altered options (in-memory store only;
+	// PostgreSQL keeps it on plan_decisions.grant_options_digest).
+	optionsDigest string
 }
 
 // IssueRequest holds inputs required to mint a plan-revision ExecutionGrant.
@@ -150,6 +155,10 @@ type IssueRequest struct {
 	TTL            time.Duration
 	PlanExpiresAt  time.Time
 	Now            time.Time
+	// OptionsDigest is the canonical digest of the requested grant options
+	// (see plans.GrantOptionsDigest). Stores that dedupe by IdempotencyKey compare it
+	// on replay and fail with grant_replay_mismatch when it differs.
+	OptionsDigest string
 }
 
 // AuthorizeRequest represents a runtime check before claiming/running a step or tool.
@@ -191,6 +200,17 @@ func ExecutionDisabledError() error {
 
 func DirectDispatchBlockedError(entry string) error {
 	return httpx.Errf(http.StatusConflict, "direct_dispatch_blocked", "直接派发已关闭（%s）：所有执行必须经由 /api/v3/requests 提交需求并获批签发 ExecutionGrant 后入队", entry)
+}
+
+// ReplayMismatchError is returned when an idempotency key is replayed with different grant options.
+func ReplayMismatchError() error {
+	return httpx.Errf(http.StatusConflict, "grant_replay_mismatch", "幂等键重放时授权选项（步骤白名单、目标范围、有效期或执行次数）与首次不一致，拒绝重放")
+}
+
+// IsReadOnly reports whether a tool call is read-only. Anything that is not explicitly
+// RiskRead (including an empty/unknown risk) is treated as mutating (fail-closed).
+func IsReadOnly(tool policy.Tool) bool {
+	return tool.Risk == policy.RiskRead
 }
 
 func GrantRequiredError() error {
@@ -348,6 +368,7 @@ func ValidateIssue(req IssueRequest) (*ExecutionGrant, error) {
 		IssuedBy:       req.IssuedBy,
 		IssuedAt:       now,
 		ExpiresAt:      expiresAt,
+		optionsDigest:  req.OptionsDigest,
 	}, nil
 }
 
@@ -358,6 +379,10 @@ func Evaluate(gate *Gate, grant *ExecutionGrant, req AuthorizeRequest, estopReas
 	}
 	if strings.TrimSpace(estopReason) != "" {
 		return AuthorizeResult{Allowed: false, Code: "estop_active", Reason: "急停生效，阻断执行：" + estopReason}
+	}
+	if req.Consume && (strings.TrimSpace(req.TaskID) == "" || strings.TrimSpace(req.BotID) == "" ||
+		strings.TrimSpace(req.RequestedBy) == "" || strings.TrimSpace(req.Tool.Name) == "") {
+		return AuthorizeResult{Allowed: false, Code: "grant_request_incomplete", Reason: "消费授权请求缺少 taskId、botId、requestedBy 或工具名称（fail-closed）"}
 	}
 	if grant == nil {
 		return AuthorizeResult{Allowed: false, Code: "execution_grant_required", Reason: "任务缺少有效的 ExecutionGrant，禁止执行"}
@@ -410,6 +435,10 @@ func Evaluate(gate *Gate, grant *ExecutionGrant, req AuthorizeRequest, estopReas
 		if err := CheckTargetScope(grant.TargetScope, req.Target); err != nil {
 			return AuthorizeResult{Allowed: false, Code: "grant_scope_denied", Reason: err.Error(), Grant: grant}
 		}
+	}
+	// Read-only consumption is free within the grant TTL; only mutating steps spend maxExecutions.
+	if req.Consume && IsReadOnly(req.Tool) {
+		return AuthorizeResult{Allowed: true, Code: "allowed", Grant: grant}
 	}
 	if grant.MaxExecutions <= 0 || grant.ExecutionsUsed >= grant.MaxExecutions {
 		return AuthorizeResult{Allowed: false, Code: "grant_exhausted", Reason: "ExecutionGrant 执行额度已耗尽", Grant: grant}

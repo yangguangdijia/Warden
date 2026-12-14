@@ -8,7 +8,6 @@ import (
 
 func TestVerifiedChangesDemoteAfterTwoConsecutiveFailures(t *testing.T) {
 	e := newP1(t, 4)
-	task := e.task(t, nil)
 	fail := true
 	e.g.tools["fake.change"].Verify = func(*Env, Args, *Plan, any) error {
 		if fail {
@@ -25,6 +24,9 @@ func TestVerifiedChangesDemoteAfterTwoConsecutiveFailures(t *testing.T) {
 	}
 	invoke := func(want string, preview bool) {
 		t.Helper()
+		// A mutating step is consumed at most once per ExecutionGrant, so each change
+		// attempt runs under its own task/grant.
+		task := e.task(t, nil)
 		if r := e.invoke(t, task, "fake.change", "order-api", "", preview); r.Status != want {
 			t.Fatalf("want %s got %+v", want, r)
 		}

@@ -279,6 +279,9 @@ func (m *MemoryStore) IssueAndBind(team string, req IssueRequest, enqueueFn func
 		if existing.Revision != req.Revision || existing.Digest != req.Digest {
 			return rollback(httpx.Errf(http.StatusConflict, "key_conflict", "幂等键已用于不同决策"))
 		}
+		if existing.optionsDigest != req.OptionsDigest {
+			return rollback(ReplayMismatchError())
+		}
 		return cloneGrant(existing), nil
 	}
 	planRevKey := fmt.Sprintf("%s#%d", req.PlanID, req.Revision)
@@ -380,13 +383,27 @@ func (m *MemoryStore) Authorize(ctx context.Context, req AuthorizeRequest) (Auth
 		return res, nil
 	}
 	if req.Consume {
-		if req.InvocationID != "" {
-			useKey := g.ID + "|" + req.InvocationID
-			if m.usedInvokes[useKey] {
-				return AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", req.InvocationID), Grant: cloneGrant(g)}, nil
-			}
-			m.usedInvokes[useKey] = true
+		if req.InvocationID != "" && m.usedInvokes[g.ID+"|"+req.InvocationID] {
+			return AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", req.InvocationID), Grant: cloneGrant(g)}, nil
 		}
+		readOnly := IsReadOnly(req.Tool)
+		stepKey := g.ID + "|step|" + req.Tool.Name
+		if !readOnly && m.usedInvokes[stepKey] {
+			return AuthorizeResult{Allowed: false, Code: "grant_step_consumed", Reason: fmt.Sprintf("变更步骤 %s 已在本 ExecutionGrant 下执行过，禁止重复执行", req.Tool.Name), Grant: cloneGrant(g)}, nil
+		}
+		if req.InvocationID != "" {
+			m.usedInvokes[g.ID+"|"+req.InvocationID] = true
+		}
+		if readOnly {
+			if g.Status == StatusIssued {
+				t := req.Now.UTC()
+				g.Status = StatusActive
+				g.ActivatedAt = &t
+			}
+			res.Grant = cloneGrant(g)
+			return res, nil
+		}
+		m.usedInvokes[stepKey] = true
 		g.ExecutionsUsed++
 		t := req.Now.UTC()
 		if g.ActivatedAt == nil {

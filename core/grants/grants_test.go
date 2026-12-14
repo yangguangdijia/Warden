@@ -3,6 +3,7 @@ package grants
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -275,9 +276,9 @@ func TestMemoryStoreAuthorizeReplayRevokeExpiryEStop(t *testing.T) {
 		t.Fatalf("expected grant_digest_mismatch, got %+v %v", res, err)
 	}
 
-	// 4. First valid invocation succeeds and activates grant (1/2 used).
+	// 4. First read-only invocation succeeds, activates the grant, and spends no budget.
 	res1, err := store.Authorize(ctx, authReq)
-	if err != nil || !res1.Allowed || res1.Grant.Status != StatusActive || res1.Grant.ExecutionsUsed != 1 {
+	if err != nil || !res1.Allowed || res1.Grant.Status != StatusActive || res1.Grant.ExecutionsUsed != 0 {
 		t.Fatalf("first valid authorize: %+v %v", res1, err)
 	}
 
@@ -286,19 +287,14 @@ func TestMemoryStoreAuthorizeReplayRevokeExpiryEStop(t *testing.T) {
 		t.Fatalf("expected grant_replay, got %+v %v", resDup, err)
 	}
 
-	// 6. Second valid invocation consumes remaining budget (2/2 -> consumed).
-	authReq2 := authReq
-	authReq2.InvocationID = "call-2"
-	res2, err := store.Authorize(ctx, authReq2)
-	if err != nil || !res2.Allowed || res2.Grant.Status != StatusConsumed || res2.Grant.ExecutionsUsed != 2 {
-		t.Fatalf("second valid authorize: %+v %v", res2, err)
-	}
-
-	// 7. Third invocation on consumed grant is rejected.
-	authReq3 := authReq
-	authReq3.InvocationID = "call-3"
-	if res3, err := store.Authorize(ctx, authReq3); err != nil || res3.Allowed || res3.Code != "grant_consumed" {
-		t.Fatalf("expected grant_consumed, got %+v %v", res3, err)
+	// 6/7. Read-only calls may repeat within the TTL beyond maxExecutions without consuming it.
+	for i := 2; i <= 5; i++ {
+		r := authReq
+		r.InvocationID = "call-" + string(rune('0'+i))
+		res, err := store.Authorize(ctx, r)
+		if err != nil || !res.Allowed || res.Grant.Status != StatusActive || res.Grant.ExecutionsUsed != 0 {
+			t.Fatalf("repeat read %d: %+v %v", i, res, err)
+		}
 	}
 
 	// 8. Test revocation blocks immediately.
@@ -341,8 +337,9 @@ func TestMemoryStoreAuthorizeReplayRevokeExpiryEStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	revokedIDs := store.SetEStop("global", "*", true, "emergency freeze", "user:admin", map[string]string{req4.BotID: "orders"})
-	if len(revokedIDs) != 1 || revokedIDs[0] != grant4.ID {
-		t.Fatalf("expected E-Stop to revoke grant4, got %v", revokedIDs)
+	// grant (read-only use never exhausts it) and grant4 are both live and revoked.
+	if len(revokedIDs) != 2 || !slices.Contains(revokedIDs, grant4.ID) || !slices.Contains(revokedIDs, grant.ID) {
+		t.Fatalf("expected E-Stop to revoke grant and grant4, got %v", revokedIDs)
 	}
 	if res, err := store.Authorize(ctx, AuthorizeRequest{
 		GrantID: grant4.ID, TaskID: task4, BotID: req4.BotID, BotVersion: 1, RequestedBy: req4.RequestedBy, Team: "orders",
@@ -391,5 +388,101 @@ func TestRedLineCannotBeBypassedByGrant(t *testing.T) {
 	}, "")
 	if res.Allowed || res.Code != "redline_denied" {
 		t.Fatalf("expected redline_denied, got %+v", res)
+	}
+}
+
+func TestMemoryStoreMutatingStepConsumedOnce(t *testing.T) {
+	ctx := context.Background()
+	cur := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	store := NewMemoryStore(NewGate(true))
+	store.Now = func() time.Time { return cur }
+	req := baseIssueReq(t, cur)
+	req.StepAllowlist = []string{"k8s.read.pods", "k8s.restart"}
+	req.MaxExecutions = 2
+	taskID := ids.UUID()
+	grant, err := store.IssueAndBind("orders", req, func(g *ExecutionGrant) (string, error) { return taskID, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := AuthorizeRequest{GrantID: grant.ID, TaskID: taskID, BotID: req.BotID, BotVersion: 1, RequestedBy: req.RequestedBy, Team: "orders",
+		Tool: policy.Tool{Name: "k8s.restart", Risk: policy.RiskChange}, Target: policy.Target{Cluster: "lab", Namespace: "demo"}, InvocationID: "m-1", Consume: true}
+	res, err := store.Authorize(ctx, base)
+	if err != nil || !res.Allowed || res.Grant.ExecutionsUsed != 1 || res.Grant.Status != StatusActive {
+		t.Fatalf("first mutating call: %+v %v", res, err)
+	}
+	again := base
+	again.InvocationID = "m-2"
+	if res, err := store.Authorize(ctx, again); err != nil || res.Allowed || res.Code != "grant_step_consumed" || res.Grant.ExecutionsUsed != 1 {
+		t.Fatalf("expected grant_step_consumed, got %+v %v", res, err)
+	}
+	// Unknown/empty risk is treated as mutating (fail-closed).
+	unknown := again
+	unknown.InvocationID = "m-3"
+	unknown.Tool.Risk = ""
+	if res, _ := store.Authorize(ctx, unknown); res.Allowed || res.Code != "grant_step_consumed" {
+		t.Fatalf("empty risk must be mutating, got %+v", res)
+	}
+	read := base
+	read.InvocationID = "r-1"
+	read.Tool = policy.Tool{Name: "k8s.read.pods", Risk: policy.RiskRead}
+	if res, _ := store.Authorize(ctx, read); !res.Allowed || res.Grant.ExecutionsUsed != 1 {
+		t.Fatalf("read after mutate: %+v", res)
+	}
+}
+
+func TestEvaluateConsumeRequiresCompleteRequest(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	g, err := ValidateIssue(baseIssueReq(t, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.ID, g.TaskID = ids.UUID(), ids.UUID()
+	full := AuthorizeRequest{TaskID: g.TaskID, BotID: g.BotID, RequestedBy: g.RequestedBy,
+		Tool: policy.Tool{Name: "k8s.read.pods", Risk: policy.RiskRead}, Target: policy.Target{Cluster: "lab"}, Now: now, Consume: true}
+	if res := Evaluate(NewGate(true), g, full, ""); !res.Allowed {
+		t.Fatalf("complete request denied: %+v", res)
+	}
+	for name, mutate := range map[string]func(*AuthorizeRequest){
+		"task":      func(r *AuthorizeRequest) { r.TaskID = "" },
+		"bot":       func(r *AuthorizeRequest) { r.BotID = " " },
+		"requester": func(r *AuthorizeRequest) { r.RequestedBy = "" },
+		"tool":      func(r *AuthorizeRequest) { r.Tool.Name = "" },
+	} {
+		r := full
+		mutate(&r)
+		if res := Evaluate(NewGate(true), g, r, ""); res.Allowed || res.Code != "grant_request_incomplete" {
+			t.Fatalf("%s: expected grant_request_incomplete, got %+v", name, res)
+		}
+		r.Consume = false
+		if name != "tool" && name != "bot" && name != "requester" {
+			if res := Evaluate(NewGate(true), g, r, ""); res.Code == "grant_request_incomplete" {
+				t.Fatalf("%s: non-consuming check must not require full request", name)
+			}
+		}
+	}
+}
+
+func TestMemoryStoreReplayWithDifferentOptions(t *testing.T) {
+	cur := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	store := NewMemoryStore(NewGate(true))
+	store.Now = func() time.Time { return cur }
+	req := baseIssueReq(t, cur)
+	req.OptionsDigest = "opts-a"
+	first, err := store.IssueAndBind("orders", req, func(g *ExecutionGrant) (string, error) { return ids.UUID(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := store.IssueAndBind("orders", req, func(g *ExecutionGrant) (string, error) { return ids.UUID(), nil })
+	if err != nil || same.ID != first.ID {
+		t.Fatalf("identical replay must return original grant: %v", err)
+	}
+	req.OptionsDigest = "opts-b"
+	if _, err := store.IssueAndBind("orders", req, func(g *ExecutionGrant) (string, error) { return ids.UUID(), nil }); err == nil {
+		t.Fatal("replay with different options must fail")
+	} else if he, ok := err.(*httpx.Error); !ok || he.Code != "grant_replay_mismatch" || he.Status != 409 {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if store.Count() != 1 {
+		t.Fatalf("expected a single grant, got %d", store.Count())
 	}
 }

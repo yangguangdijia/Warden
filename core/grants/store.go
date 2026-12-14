@@ -15,6 +15,7 @@ import (
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/httpx"
+	"github.com/yangguangdijia/warden/internal/ids"
 )
 
 // Authorizer validates and consumes ExecutionGrants at worker/gateway boundaries.
@@ -106,7 +107,9 @@ func (s *PGStore) BindTaskTx(ctx context.Context, tx pgx.Tx, grant *ExecutionGra
 	if !IsUUID(taskID) {
 		return httpx.Errf(http.StatusBadRequest, "invalid_task", "无效的任务标识")
 	}
-	tag, err := tx.Exec(ctx, `UPDATE execution_grants SET task_id=$2 WHERE id=$1 AND task_id IS NULL`, grant.ID, taskID)
+	// tasks.Insert may already have claimed the grant for this task (UPDATE ... RETURNING);
+	// binding is idempotent for the same task and refused for any other.
+	tag, err := tx.Exec(ctx, `UPDATE execution_grants SET task_id=$2 WHERE id=$1 AND (task_id IS NULL OR task_id=$2)`, grant.ID, taskID)
 	if err != nil {
 		return err
 	}
@@ -134,10 +137,13 @@ func (s *PGStore) BindTaskTx(ctx context.Context, tx pgx.Tx, grant *ExecutionGra
 		return err
 	}
 	var seq int64
-	if err := tx.QueryRow(ctx, `SELECT seq FROM audit_log WHERE target=$1 AND action='grant.issue' ORDER BY seq DESC LIMIT 1`, "grant:"+grant.ID).Scan(&seq); err == nil {
-		grant.AuditSeq = seq
-		_, _ = tx.Exec(ctx, `UPDATE execution_grants SET audit_seq=$2 WHERE id=$1`, grant.ID, seq)
+	if err := tx.QueryRow(ctx, `SELECT seq FROM audit_log WHERE target=$1 AND action='grant.issue' ORDER BY seq DESC LIMIT 1`, "grant:"+grant.ID).Scan(&seq); err != nil {
+		return fmt.Errorf("grant audit_seq lookup: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `UPDATE execution_grants SET audit_seq=$2 WHERE id=$1`, grant.ID, seq); err != nil {
+		return fmt.Errorf("grant audit_seq backfill: %w", err)
+	}
+	grant.AuditSeq = seq
 	return nil
 }
 
@@ -276,17 +282,54 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 			return nil
 		}
 
-		if req.Consume {
-			if req.InvocationID != "" {
-				tag, err := tx.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id, invocation_id, task_id, tool) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-					grant.ID, req.InvocationID, grant.TaskID, req.Tool.Name)
-				if err != nil {
+		if req.Consume && IsReadOnly(req.Tool) {
+			// Read-only steps may repeat within the TTL; each use is recorded for audit and
+			// replay of the same invocation is still blocked, but maxExecutions is not spent.
+			invocation := req.InvocationID
+			if invocation == "" {
+				invocation = "auto:" + ids.UUID()
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id, invocation_id, task_id, tool, step_kind) VALUES ($1,$2,$3,$4,'read') ON CONFLICT DO NOTHING`,
+				grant.ID, invocation, grant.TaskID, req.Tool.Name)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				res = AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", invocation), Grant: grant}
+				return nil
+			}
+			if grant.Status == StatusIssued {
+				t := req.Now.UTC()
+				if _, err := tx.Exec(ctx, `UPDATE execution_grants SET status='active', activated_at=coalesce(activated_at, $2) WHERE id=$1 AND status='issued'`, grant.ID, t); err != nil {
 					return err
 				}
-				if tag.RowsAffected() == 0 {
-					res = AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", req.InvocationID), Grant: grant}
-					return nil
-				}
+				grant.Status = StatusActive
+				grant.ActivatedAt = &t
+			}
+			res.Grant = grant
+		} else if req.Consume {
+			// Mutating steps: each tool step is consumed at most once per grant.
+			var already bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_grant_uses WHERE grant_id=$1 AND tool=$2 AND step_kind='mutate')`,
+				grant.ID, req.Tool.Name).Scan(&already); err != nil {
+				return err
+			}
+			if already {
+				res = AuthorizeResult{Allowed: false, Code: "grant_step_consumed", Reason: fmt.Sprintf("变更步骤 %s 已在本 ExecutionGrant 下执行过，禁止重复执行", req.Tool.Name), Grant: grant}
+				return nil
+			}
+			invocation := req.InvocationID
+			if invocation == "" {
+				invocation = "auto:" + ids.UUID()
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id, invocation_id, task_id, tool, step_kind) VALUES ($1,$2,$3,$4,'mutate') ON CONFLICT DO NOTHING`,
+				grant.ID, invocation, grant.TaskID, req.Tool.Name)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				res = AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", invocation), Grant: grant}
+				return nil
 			}
 			grant.ExecutionsUsed++
 			nextStatus := StatusActive

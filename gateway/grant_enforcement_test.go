@@ -267,35 +267,40 @@ func TestGatewayValidGrantExecutesAndEnforcesConsumptionLimit(t *testing.T) {
 	grant := issueValidGrant(t, store, task, []string{"test.read"}, 1)
 	g, runs := newTestGateway(t, gate, store, task)
 
-	// First invocation consumes the 1-use grant and succeeds.
-	res1, err := g.Invoke(ctx, InvokeRequest{TaskID: task.ID, Tool: "test.read", Args: map[string]any{"cluster": "lab", "namespace": "order"}})
-	if err != nil {
-		t.Fatalf("first Invoke error: %v", err)
+	// Read-only invocations are authorized within the grant TTL and do not spend maxExecutions.
+	for i := 1; i <= 2; i++ {
+		res, err := g.Invoke(ctx, InvokeRequest{TaskID: task.ID, Tool: "test.read", Args: map[string]any{"cluster": "lab", "namespace": "order"}})
+		if err != nil {
+			t.Fatalf("Invoke %d error: %v", i, err)
+		}
+		if res.Status != "ok" || res.Decision != policy.Allow {
+			t.Fatalf("expected ok/allow on valid grant, got status=%s decision=%s err=%s", res.Status, res.Decision, res.Error)
+		}
 	}
-	if res1.Status != "ok" || res1.Decision != policy.Allow {
-		t.Fatalf("expected ok/allow on valid grant, got status=%s decision=%s err=%s", res1.Status, res1.Decision, res1.Error)
-	}
-	if *runs != 1 {
-		t.Fatalf("expected 1 run, got %d", *runs)
+	if *runs != 2 {
+		t.Fatalf("expected 2 runs, got %d", *runs)
 	}
 	stored, err := store.Get(grant.ID)
 	if err != nil {
 		t.Fatalf("store.Get: %v", err)
 	}
-	if stored.Status != grants.StatusConsumed || stored.ExecutionsUsed != 1 {
-		t.Fatalf("expected consumed grant with 1 use, got status=%s used=%d", stored.Status, stored.ExecutionsUsed)
+	if stored.Status != grants.StatusActive || stored.ExecutionsUsed != 0 {
+		t.Fatalf("expected active grant with 0 uses, got status=%s used=%d", stored.Status, stored.ExecutionsUsed)
 	}
 
-	// Second invocation must be blocked because the grant is consumed.
+	// Once the grant is consumed (task finished), further calls are blocked.
+	if err := store.CompleteTaskGrant(ctx, task.ID, "", "done"); err != nil {
+		t.Fatal(err)
+	}
 	res2, err := g.Invoke(ctx, InvokeRequest{TaskID: task.ID, Tool: "test.read", Args: map[string]any{"cluster": "lab", "namespace": "order"}})
 	if err != nil {
-		t.Fatalf("second Invoke error: %v", err)
+		t.Fatalf("post-consume Invoke error: %v", err)
 	}
 	if res2.Status != "denied" || len(res2.Reasons) == 0 || res2.Reasons[0] != "grant_consumed" {
 		t.Fatalf("expected grant_consumed on replay, got status=%s reasons=%v", res2.Status, res2.Reasons)
 	}
-	if *runs != 1 {
-		t.Fatalf("replay must not execute tool, got %d runs", *runs)
+	if *runs != 2 {
+		t.Fatalf("consumed grant must not execute tool, got %d runs", *runs)
 	}
 }
 

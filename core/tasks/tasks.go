@@ -4,6 +4,7 @@ package tasks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
+	"github.com/yangguangdijia/warden/internal/ids"
 	"github.com/yangguangdijia/warden/internal/redact"
 )
 
@@ -151,17 +153,22 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	if version == 0 {
 		version = current
 	}
-	var grantValid bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM execution_grants
+	// Claim the grant for the new task in one statement: the conditional UPDATE locks the
+	// grant row and binds it, so two concurrent inserts can never both pass a pre-check.
+	// execution_grants.task_id -> tasks(id) is DEFERRABLE INITIALLY DEFERRED (migration 016),
+	// so the task row inserted below satisfies it at commit.
+	id := ids.UUID()
+	var claimed string
+	err := tx.QueryRow(ctx, `UPDATE execution_grants SET task_id=$5
 		WHERE id=$1 AND bot_id=$2 AND bot_version=$3 AND requested_by=$4
 		  AND task_id IS NULL AND status IN ('issued','active')
 		  AND revoked_at IS NULL AND expires_at > clock_timestamp() AND executions_used < max_executions
-	)`, s.GrantID, s.BotID, version, s.RequestedBy).Scan(&grantValid); err != nil {
-		return "", err
-	}
-	if !grantValid {
+		RETURNING id::text`, s.GrantID, s.BotID, version, s.RequestedBy, id).Scan(&claimed)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", grants.GrantRequiredError()
+	}
+	if err != nil {
+		return "", err
 	}
 	status := "queued"
 	if len(s.DependsOn) > 0 {
@@ -179,15 +186,14 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	if s.ScopeCap != nil {
 		scopeCap = s.ScopeCap
 	}
-	var id string
 	if s.IntentInput != nil && len([]rune(*s.IntentInput)) > MaxInput {
 		return "", httpx.Errf(http.StatusBadRequest, "bad_input", "任务内容不能为空且不超过 %d 字", MaxInput)
 	}
-	if err := tx.QueryRow(ctx, `INSERT INTO tasks(bot_id, bot_version, conversation_id, requested_by, source, title, input, status,
+	if err := tx.QueryRow(ctx, `INSERT INTO tasks(id, bot_id, bot_version, conversation_id, requested_by, source, title, input, status,
 		mission_id, depends_on, delegated_by, depth, trust_cap, scope_cap, context, signal_id, intent_input, grant_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text[]::uuid[],$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+		VALUES ($19,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text[]::uuid[],$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
 		s.BotID, version, nullable(s.ConversationID), s.RequestedBy, s.Source, title, input, status,
-		nullable(s.MissionID), deps, nullable(s.DelegatedBy), s.Depth, s.TrustCap, scopeCap, refs, nullable(s.SignalID), s.IntentInput, s.GrantID).Scan(&id); err != nil {
+		nullable(s.MissionID), deps, nullable(s.DelegatedBy), s.Depth, s.TrustCap, scopeCap, refs, nullable(s.SignalID), s.IntentInput, s.GrantID, id).Scan(&id); err != nil {
 		return "", err
 	}
 	created := map[string]any{"by": requester, "source": s.Source, "status": status, "grantId": s.GrantID}
