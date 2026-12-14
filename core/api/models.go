@@ -23,6 +23,8 @@ type modelGovernanceStore interface {
 	SetConfig(context.Context, string, []modelgw.Provider) (string, error)
 	Budgets(context.Context) ([]modelBudget, error)
 	SetBudget(context.Context, string, modelBudget) error
+	// StoredProvider returns the saved provider (with credential) for server-side use only.
+	StoredProvider(context.Context, string) (modelgw.Provider, bool, error)
 }
 
 type modelBudget struct {
@@ -66,6 +68,13 @@ func (s modelGovernanceDB) Config(ctx context.Context) (string, []map[string]any
 }
 func (s modelGovernanceDB) SetConfig(ctx context.Context, actor string, providers []modelgw.Provider) (string, error) {
 	return s.gateway.UpdateConfigAudited(ctx, providers, actor)
+}
+func (s modelGovernanceDB) StoredProvider(ctx context.Context, name string) (modelgw.Provider, bool, error) {
+	if err := s.gateway.LoadActiveConfig(ctx); err != nil {
+		return modelgw.Provider{}, false, err
+	}
+	p, found := s.gateway.StoredProvider(name)
+	return p, found, nil
 }
 func (s modelGovernanceDB) Budgets(ctx context.Context) ([]modelBudget, error) {
 	rows, err := s.pool.Query(ctx, `SELECT bot_id::text, month::text, limit_cny::float8, spent_cny::float8, reserved_cny::float8, (limit_cny-spent_cny-reserved_cny)::float8 FROM model_budgets WHERE month=date_trunc('month',now())::date ORDER BY bot_id`)
@@ -123,7 +132,7 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		views := make([]map[string]any, 0, len(providers))
 		for _, p := range providers {
 			view := map[string]any{}
-			for _, key := range []string{"name", "model", "tier", "priceIn", "priceOut", "rpm", "hasApiKey"} {
+			for _, key := range []string{"name", "model", "tier", "priceIn", "priceOut", "rpm", "hasApiKey", "protocol", "apiVersion", "deployment", "headers"} {
 				if v, exists := p[key]; exists {
 					view[key] = v
 				}
@@ -158,7 +167,7 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		}
 		providers := make([]modelgw.Provider, 0, len(in.Providers))
 		for _, p := range in.Providers {
-			if p.APIKey == "" && !p.KeepAPIKey {
+			if p.APIKey == "" && !p.KeepAPIKey && modelgw.KeyRequired(p.Protocol) {
 				return httpx.Errf(http.StatusBadRequest, "key_required", "请提供 apiKey 或明确保留现有密钥")
 			}
 			if p.APIKey != "" && p.KeepAPIKey {
@@ -171,6 +180,9 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 			if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.BaseURL) == "" || strings.TrimSpace(p.Model) == "" || (p.Tier != "small" && p.Tier != "medium" && p.Tier != "large") || p.PriceIn < 0 || p.PriceOut < 0 || p.RPM < 0 {
 				return httpx.Errf(http.StatusBadRequest, "bad_request", "模型配置无效")
 			}
+			if _, err := modelgw.ValidateProvider(p.Provider); err != nil {
+				return httpx.Errf(http.StatusBadRequest, "invalid_provider", "%s：%s", p.Name, validationMessage(err))
+			}
 			providers = append(providers, p.Provider)
 		}
 		version, err := store.SetConfig(r.Context(), u.Username, providers)
@@ -181,6 +193,45 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 			return httpx.Errf(http.StatusInternalServerError, "internal", "保存模型配置失败")
 		}
 		return ok(w, map[string]any{"version": version})
+	}))
+	requireOperator := func(u *bots.User) error {
+		if u == nil || (!u.Has("admin") && !u.Has("security")) {
+			return httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员或安全角色")
+		}
+		return nil
+	}
+	m.Handle("GET /api/models/presets", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if u == nil {
+			return httpx.Errf(http.StatusUnauthorized, "unauthorized", "请先登录")
+		}
+		return ok(w, map[string]any{"protocols": modelgw.Protocols, "presets": modelgw.Presets()})
+	}))
+	m.Handle("POST /api/models/test", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireOperator(u); err != nil {
+			return err
+		}
+		p, err := probeTarget(r, store, true)
+		if err != nil {
+			return err
+		}
+		return ok(w, modelgw.TestProvider(r.Context(), p))
+	}))
+	m.Handle("POST /api/models/list", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireOperator(u); err != nil {
+			return err
+		}
+		p, err := probeTarget(r, store, false)
+		if err != nil {
+			return err
+		}
+		models, err := modelgw.ListModels(r.Context(), p)
+		if err != nil {
+			return ok(w, map[string]any{"ok": false, "models": []string{}, "error": err.Error()})
+		}
+		if models == nil {
+			models = []string{}
+		}
+		return ok(w, map[string]any{"ok": true, "models": models})
 	}))
 	m.Handle("GET /api/models/budgets", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		if err := requireReader(u); err != nil {
@@ -213,4 +264,54 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		}
 		return ok(w, map[string]any{"ok": true})
 	}))
+}
+
+func validationMessage(err error) string {
+	msg := err.Error()
+	if i := strings.Index(msg, ": "); i >= 0 && strings.HasPrefix(msg, "provider ") {
+		msg = msg[i+2:]
+	}
+	if msg == "invalid baseURL" {
+		return "模型地址无效"
+	}
+	if msg == "model and valid tier required" {
+		return "需要模型名和有效档位"
+	}
+	return msg
+}
+
+// probeTarget decodes one provider for a connectivity test or model listing.
+// An empty apiKey borrows the saved key of the same-named provider only when the
+// protocol and base URL are unchanged, so a caller cannot redirect a saved key elsewhere.
+func probeTarget(r *http.Request, store modelGovernanceStore, needModel bool) (modelgw.Provider, error) {
+	var p modelgw.Provider
+	if err := httpx.Decode(r, 1<<14, &p); err != nil {
+		return p, httpx.Errf(http.StatusBadRequest, "bad_request", "请求体无效")
+	}
+	if strings.TrimSpace(p.Tier) == "" {
+		p.Tier = "small"
+	}
+	if strings.TrimSpace(p.Model) == "" {
+		if needModel {
+			return p, httpx.Errf(http.StatusBadRequest, "invalid_provider", "需要模型名")
+		}
+		p.Model = "list"
+	}
+	checked, err := modelgw.ValidateProvider(p)
+	if err != nil {
+		return p, httpx.Errf(http.StatusBadRequest, "invalid_provider", "%s", validationMessage(err))
+	}
+	if checked.APIKey == "" && strings.TrimSpace(p.Name) != "" {
+		saved, found, err := store.StoredProvider(r.Context(), checked.Name)
+		if err != nil {
+			return p, httpx.Errf(http.StatusInternalServerError, "internal", "读取已保存模型配置失败")
+		}
+		if found && saved.APIKey != "" {
+			if saved.ProtocolName() != checked.ProtocolName() || strings.TrimRight(saved.BaseURL, "/") != strings.TrimRight(checked.BaseURL, "/") {
+				return p, httpx.Errf(http.StatusBadRequest, "key_required", "协议或地址与已保存配置不同，请重新填写 apiKey")
+			}
+			checked.APIKey = saved.APIKey
+		}
+	}
+	return checked, nil
 }

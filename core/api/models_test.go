@@ -16,6 +16,7 @@ type fakeModelGovernance struct {
 	writes    int
 	providers []modelgw.Provider
 	budget    modelBudget
+	stored    []modelgw.Provider
 }
 
 func (*fakeModelGovernance) Config(context.Context) (string, []map[string]any, []modelConfigHistory, error) {
@@ -25,6 +26,14 @@ func (f *fakeModelGovernance) SetConfig(_ context.Context, _ string, providers [
 	f.providers = providers
 	f.writes++
 	return "", errors.New("secret-key")
+}
+func (f *fakeModelGovernance) StoredProvider(_ context.Context, name string) (modelgw.Provider, bool, error) {
+	for _, p := range f.stored {
+		if p.Name == name {
+			return p, true, nil
+		}
+	}
+	return modelgw.Provider{}, false, nil
 }
 func (*fakeModelGovernance) Budgets(context.Context) ([]modelBudget, error) { return nil, nil }
 func (f *fakeModelGovernance) SetBudget(_ context.Context, _ string, budget modelBudget) error {
