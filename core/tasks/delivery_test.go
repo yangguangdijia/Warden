@@ -62,6 +62,11 @@ func TestDeliveryConcurrentAndRollback(t *testing.T) {
 		}
 	}
 	var events, audits int
+	var receipts int
+	// The rolled-back attempt left no outbox row; concurrent deliveries leave exactly one.
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_receipts WHERE task_id=$1 AND terminal_status='completed' AND state='pending'`, id).Scan(&receipts); err != nil || receipts != 1 {
+		t.Fatalf("task receipts=%d err=%v", receipts, err)
+	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1 AND kind='run.delivery' AND data->>'trace_id'='origin-123'`, id).Scan(&events); err != nil {
 		t.Fatal(err)
 	}
