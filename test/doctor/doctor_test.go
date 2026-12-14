@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yangguangdijia/warden/core/doctor"
 	"github.com/yangguangdijia/warden/internal/audit"
+	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/testdb"
 )
 
@@ -30,6 +32,9 @@ func TestDoctorAndSupportBundlePostgres(t *testing.T) {
 	var migrations int
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&migrations); err != nil || migrations == 0 {
 		t.Fatalf("migrations: count=%d error=%v", migrations, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users(username, display_name, roles) VALUES ('doctor-admin','doctor-admin','{admin}')`); err != nil {
+		t.Fatal(err)
 	}
 	const auditSecret = "warden_audit_secret_97fe70cd"
 	const envSecret = "q7V4mP2xN9cR6tY3bH8wD5kF1sJ0zL4a"
@@ -128,11 +133,11 @@ func TestDoctorAndSupportBundlePostgres(t *testing.T) {
 			t.Errorf("duplicate check %s", name)
 		}
 		found[name] = true
-		if (name == "database" || name == "migrations" || name == "audit_chain" || name == "broker_key") && status != "ok" {
+		if (name == "database" || name == "migrations" || name == "audit_chain" || name == "admin_account" || name == "broker_key") && status != "ok" {
 			t.Errorf("%s check is not ok: %v", name, c)
 		}
 	}
-	for _, target := range []string{"database", "migrations", "audit_chain", "broker_key", "docker_socket", "model_gateway", "im_channel"} {
+	for _, target := range []string{"database", "migrations", "audit_chain", "admin_account", "broker_key", "docker_socket", "model_gateway", "im_channel"} {
 		if !found[target] {
 			t.Errorf("missing %s check in %s", target, output)
 		}
@@ -195,7 +200,7 @@ func TestDoctorAndSupportBundlePostgres(t *testing.T) {
 					t.Errorf("bundle check invalid status: %v", c)
 				}
 			}
-			for _, n := range []string{"database", "migrations", "audit_chain", "broker_key", "docker_socket", "model_gateway", "im_channel"} {
+			for _, n := range []string{"database", "migrations", "audit_chain", "admin_account", "broker_key", "docker_socket", "model_gateway", "im_channel"} {
 				if !seen[n] {
 					t.Errorf("bundle missing check %s", n)
 				}
@@ -248,4 +253,60 @@ func collectChecks(v any) []map[string]any {
 		}
 	}
 	return out
+}
+
+func TestDoctorAdminAndMigrationChecksPostgres(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	pdb := doctor.PoolDB{Pool: pool}
+	embedded, err := db.EmbeddedMigrationNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(o doctor.Options, name string) doctor.Check {
+		t.Helper()
+		o.DB = pdb
+		for _, c := range doctor.Run(ctx, o).Checks {
+			if c.Name == name {
+				return c
+			}
+		}
+		t.Fatalf("missing %s", name)
+		return doctor.Check{}
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM users`); err != nil {
+		t.Fatal(err)
+	}
+	if c := check(doctor.Options{BootstrapAdmin: true}, "admin_account"); c.Status != doctor.Warning {
+		t.Fatalf("empty users with bootstrap: %+v", c)
+	}
+	if c := check(doctor.Options{}, "admin_account"); c.Status != doctor.Failed || !strings.Contains(c.Detail, "-roles admin") {
+		t.Fatalf("empty users without bootstrap: %+v", c)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users(username, display_name, roles, disabled) VALUES ('off-admin','off-admin','{admin}',true), ('plain','plain','{security}',false)`); err != nil {
+		t.Fatal(err)
+	}
+	if c := check(doctor.Options{BootstrapAdmin: true}, "admin_account"); c.Status != doctor.Failed {
+		t.Fatalf("disabled admin only: %+v", c)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE users SET disabled=false WHERE username='off-admin'`); err != nil {
+		t.Fatal(err)
+	}
+	if c := check(doctor.Options{}, "admin_account"); c.Status != doctor.OK {
+		t.Fatalf("enabled admin: %+v", c)
+	}
+
+	if c := check(doctor.Options{ExpectedMigrations: embedded}, "migrations"); c.Status != doctor.OK {
+		t.Fatalf("embedded migrations: %+v", c)
+	}
+	withFuture := append(append([]string{}, embedded...), "999_not_applied.sql")
+	if c := check(doctor.Options{ExpectedMigrations: withFuture}, "migrations"); c.Status != doctor.Failed || c.Detail != "missing: 999_not_applied.sql" {
+		t.Fatalf("missing migration: %+v", c)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(name) VALUES ('998_from_newer_binary.sql')`); err != nil {
+		t.Fatal(err)
+	}
+	if c := check(doctor.Options{ExpectedMigrations: embedded}, "migrations"); c.Status != doctor.Failed || c.Detail != "unknown (not in this binary): 998_from_newer_binary.sql" {
+		t.Fatalf("unknown migration: %+v", c)
+	}
 }

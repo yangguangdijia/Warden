@@ -201,3 +201,23 @@ func TestMem0IntersectionPG(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+// A misbehaving authority that returns rows from another team's scope must not
+// widen what Mem0 recall returns: results are re-checked against the requested scope.
+func TestMem0SearchDropsForeignScopeFromAuthority(t *testing.T) {
+	want := Scope{"project", "sre"}
+	foreign := Memory{ID: "22222222-2222-4222-8222-222222222222", Scope: Scope{"project", "other"}, Content: "other team secret", ContentHash: hash("other team secret"), Status: "active"}
+	own := Memory{ID: "33333333-3333-4333-8333-333333333333", Scope: want, Content: "team note", ContentHash: hash("team note"), Status: "active"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"results":[{"metadata":{"warden_memory_id":%q,"content_sha256":%q}},{"metadata":{"warden_memory_id":%q,"content_sha256":%q}}]}`, foreign.ID, foreign.ContentHash, own.ID, own.ContentHash)
+	}))
+	defer server.Close()
+	a, err := NewMem0Adapter(Mem0Config{URL: server.URL}, &stubAuthority{memories: []Memory{foreign, own}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Search(context.Background(), want, "q")
+	if err != nil || len(got) != 1 || got[0].ID != own.ID {
+		t.Fatalf("foreign scope leaked: %+v %v", got, err)
+	}
+}

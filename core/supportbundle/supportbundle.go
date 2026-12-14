@@ -54,12 +54,13 @@ var statuses = map[string]bool{"ok": true, "pass": true, "passed": true, "health
 var migrationVersion = regexp.MustCompile(`^([0-9]{1,12})(?:_[A-Za-z0-9_]+\.sql)?$`)
 var environmentName = regexp.MustCompile(`^WARDEN_[A-Z][A-Z0-9_]*$`)
 
-var checkNames = map[string]bool{"database": true, "migrations": true, "audit_chain": true, "broker_key": true, "docker_socket": true, "model_gateway": true, "model_config_key": true, "im_channel": true}
+var checkNames = map[string]bool{"database": true, "migrations": true, "audit_chain": true, "admin_account": true, "broker_key": true, "docker_socket": true, "model_gateway": true, "model_config_key": true, "im_channel": true}
 
 var checkMessages = map[string]bool{
 	"database unavailable": true, "database ping failed": true, "database version query failed": true,
 	"cannot read embedded migrations": true, "cannot read applied migrations": true,
-	"audit verification failed": true, "broker key must be at least 32 bytes": true,
+	"audit verification failed": true, "cannot read user accounts": true, "no enabled admin account": true,
+	"no users yet; first-run admin will be created on next start": true, "broker key must be at least 32 bytes": true,
 	"broker key fails low-entropy heuristic": true, "broker key passes length and low-entropy heuristic; randomness not verified": true, "Docker socket not configured": true, "Docker socket unreachable": true,
 	"Docker socket reachable": true, "invalid WARDEN_MODELS configuration": true,
 	"no model providers configured (offline mode)": true, "IM channel not configured": true,

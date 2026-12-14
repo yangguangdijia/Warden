@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yangguangdijia/warden/core/doctor"
 	"github.com/yangguangdijia/warden/core/supportbundle"
+	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
 )
@@ -23,6 +24,7 @@ import (
 func collectDoctor(ctx context.Context, probe bool) (doctor.Report, *pgxpool.Pool) {
 	options := doctor.Options{BrokerKey: os.Getenv("WARDEN_BROKER_KEY"), DockerSocket: os.Getenv("WARDEN_DOCKER_SOCKET"), Models: os.Getenv("WARDEN_MODELS"), ProbeModels: probe, ModelConfigKey: os.Getenv(modelgw.ConfigKeyEnv)}
 	options.ExpectedMigrations, _ = db.EmbeddedMigrationNames()
+	options.BootstrapAdmin = users.BootstrapConfigFromEnv(os.Getenv).Enabled
 	var pool *pgxpool.Pool
 	if url := os.Getenv("WARDEN_DATABASE_URL"); url != "" {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
