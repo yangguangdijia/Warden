@@ -3,12 +3,10 @@
 package modelgw
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -23,7 +21,8 @@ import (
 // Tiers in escalation order.
 var Tiers = []string{"small", "medium", "large"}
 
-// Provider is one OpenAI-compatible endpoint/model.
+// Provider is one model endpoint. Protocol selects the wire format (see Protocols);
+// empty means "openai" so older stored configurations keep their meaning.
 type Provider struct {
 	Name     string  `json:"name"`
 	BaseURL  string  `json:"baseURL"`
@@ -33,6 +32,11 @@ type Provider struct {
 	PriceIn  float64 `json:"priceIn"`  // CNY per million input tokens
 	PriceOut float64 `json:"priceOut"` // CNY per million output tokens
 	RPM      int     `json:"rpm"`
+	// Optional fields are omitted when empty so configuration hashes of older data are unchanged.
+	Protocol   string            `json:"protocol,omitempty"`
+	APIVersion string            `json:"apiVersion,omitempty"` // azure: api-version (required); anthropic: anthropic-version override
+	Deployment string            `json:"deployment,omitempty"` // azure deployment name (required for azure)
+	Headers    map[string]string `json:"headers,omitempty"`    // extra non-credential request headers
 }
 
 // Message is a chat message.
@@ -59,6 +63,8 @@ type Response struct {
 	TokensIn  int    `json:"tokensIn"`
 	TokensOut int    `json:"tokensOut"`
 	Cached    bool   `json:"cached"`
+	// UsageEstimated is set when the provider reported no token usage and tokens were estimated.
+	UsageEstimated bool `json:"usageEstimated,omitempty"`
 }
 
 // ErrBudget is returned when the Bot's monthly model budget is exhausted.
@@ -78,7 +84,7 @@ type Gateway struct {
 
 // New creates a gateway; with no providers it runs in offline (deterministic) mode.
 func New(pool *pgxpool.Pool, providers []Provider) *Gateway {
-	return &Gateway{pool: pool, providers: append([]Provider(nil), providers...), version: initialVersion(providers), http: &http.Client{Timeout: 120 * time.Second},
+	return &Gateway{pool: pool, providers: append([]Provider(nil), providers...), version: initialVersion(providers), http: newHTTPClient(120 * time.Second),
 		cache: map[string]Response{}, window: map[string][]time.Time{}}
 }
 
@@ -97,6 +103,9 @@ func ParseProviders(s string) ([]Provider, error) {
 		}
 		if tierIndex(p.Tier) < 0 {
 			return nil, fmt.Errorf("WARDEN_MODELS[%d]: tier must be small|medium|large", i)
+		}
+		if err := validateProtocol(&ps[i]); err != nil {
+			return nil, fmt.Errorf("WARDEN_MODELS[%d]: %w", i, err)
 		}
 		if ps[i].Name == "" {
 			ps[i].Name = p.Model
@@ -122,7 +131,12 @@ func (g *Gateway) Providers() []map[string]any {
 func publicProviders(providers []Provider) []map[string]any {
 	out := []map[string]any{}
 	for _, p := range providers {
-		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM, "hasApiKey": p.APIKey != ""})
+		headers := map[string]string{}
+		for k, v := range p.Headers {
+			headers[k] = v
+		}
+		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM, "hasApiKey": p.APIKey != "",
+			"protocol": p.ProtocolName(), "apiVersion": p.APIVersion, "deployment": p.Deployment, "headers": headers})
 	}
 	if len(providers) == 0 {
 		out = append(out, map[string]any{"name": "offline", "model": "warden-offline", "tier": "all", "baseURL": "", "priceIn": 0, "priceOut": 0})
@@ -283,6 +297,10 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 			errs = append(errs, p.Name+": "+callErr.Error())
 			continue
 		}
+		if r.TokensIn == 0 && r.TokensOut == 0 {
+			// The provider reported no usage: fall back to the byte-based upper bound used for reservations.
+			r.TokensIn, r.TokensOut, r.UsageEstimated = estimateInputTokens(req), len(r.Content), true
+		}
 		micro := math.Ceil(float64(r.TokensIn)*p.PriceIn + float64(r.TokensOut)*p.PriceOut)
 		if r.TokensIn < 0 || r.TokensOut < 0 || math.IsNaN(micro) || math.IsInf(micro, 0) || micro < 0 || micro > float64(math.MaxInt64/2) {
 			return nil, errors.New("invalid provider usage cost; reservation retained")
@@ -312,68 +330,18 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 }
 
 func (g *Gateway) call(ctx context.Context, p Provider, req Request) (*Response, error) {
-	body := map[string]any{"model": p.Model, "messages": req.Messages, "temperature": 0}
-	if req.MaxTokens > 0 {
-		body["max_tokens"] = req.MaxTokens
+	return callProvider(ctx, g.http, p, req, 2)
+}
+
+// StoredProvider returns the active provider with this name, including its credential.
+// Callers must never expose the returned APIKey.
+func (g *Gateway) StoredProvider(name string) (Provider, bool) {
+	g.configMu.RLock()
+	defer g.configMu.RUnlock()
+	for _, p := range g.providers {
+		if p.Name == name {
+			return p, true
+		}
 	}
-	if req.JSON {
-		body["response_format"] = map[string]string{"type": "json_object"}
-	}
-	b, _ := json.Marshal(body)
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		hreq, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
-		if err != nil {
-			return nil, errors.New("invalid provider URL")
-		}
-		hreq.Header.Set("Content-Type", "application/json")
-		if p.APIKey != "" {
-			hreq.Header.Set("Authorization", "Bearer "+p.APIKey)
-		}
-		resp, err := g.http.Do(hreq)
-		if err != nil {
-			lastErr = errors.New("provider transport error")
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		closeErr := resp.Body.Close()
-		if readErr != nil || closeErr != nil {
-			return nil, errors.New("provider response read failed")
-		}
-		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			if attempt == 1 {
-				break
-			}
-			timer := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
-			continue
-		}
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-		}
-		var out struct {
-			Choices []struct {
-				Message Message `json:"message"`
-			} `json:"choices"`
-			Usage struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal(data, &out); err != nil || len(out.Choices) == 0 {
-			return nil, errors.New("invalid provider response")
-		}
-		return &Response{Content: out.Choices[0].Message.Content, Provider: p.Name, Model: p.Model, Tier: p.Tier,
-			TokensIn: out.Usage.PromptTokens, TokensOut: out.Usage.CompletionTokens}, nil
-	}
-	return nil, lastErr
+	return Provider{}, false
 }

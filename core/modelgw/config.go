@@ -47,6 +47,9 @@ func validateProviders(ps []Provider) ([]Provider, error) {
 		if p.Model == "" || tierIndex(p.Tier) < 0 {
 			return nil, fmt.Errorf("provider %d: model and valid tier required", i)
 		}
+		if err := validateProtocol(p); err != nil {
+			return nil, fmt.Errorf("provider %d: %w", i, err)
+		}
 		if p.Name == "" {
 			p.Name = p.Model
 		}
