@@ -22,6 +22,9 @@ import (
 type Authorizer interface {
 	Authorize(ctx context.Context, req AuthorizeRequest) (AuthorizeResult, error)
 	CompleteTaskGrant(ctx context.Context, taskID, actor, reason string) error
+	// RecordStepResult writes back the outcome of a consumed mutating step attempt.
+	// Only a pending attempt can be settled; a settled outcome never changes.
+	RecordStepResult(ctx context.Context, req StepResultRequest) error
 }
 
 // PGStore persists and verifies ExecutionGrants in PostgreSQL.
@@ -90,12 +93,12 @@ func (s *PGStore) IssueTx(ctx context.Context, tx pgx.Tx, team string, req Issue
 	}
 	err = tx.QueryRow(ctx, `INSERT INTO execution_grants(
 		plan_id, revision, digest, bot_id, bot_version, requested_by, step_allowlist, target_scope,
-		max_executions, executions_used, idempotency_key, status, issued_by_user_id, issued_by, issued_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,0,$10,$11,$12,$13,$14,$15)
+		max_executions, executions_used, idempotency_key, status, issued_by_user_id, issued_by, issued_at, expires_at, max_step_retries)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,0,$10,$11,$12,$13,$14,$15,$16)
 		RETURNING id::text`,
 		grant.PlanID, grant.Revision, grant.Digest, grant.BotID, grant.BotVersion, grant.RequestedBy,
 		grant.StepAllowlist, string(scopeJSON), grant.MaxExecutions, grant.IdempotencyKey,
-		string(grant.Status), grant.IssuedByUserID, grant.IssuedBy, grant.IssuedAt, grant.ExpiresAt).Scan(&grant.ID)
+		string(grant.Status), grant.IssuedByUserID, grant.IssuedBy, grant.IssuedAt, grant.ExpiresAt, grant.MaxStepRetries).Scan(&grant.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -123,15 +126,16 @@ func (s *PGStore) BindTaskTx(ctx context.Context, tx pgx.Tx, grant *ExecutionGra
 		Action:     "grant.issue",
 		Target:     "grant:" + grant.ID,
 		Detail: map[string]any{
-			"planId":        grant.PlanID,
-			"revision":      grant.Revision,
-			"digest":        grant.Digest,
-			"taskId":        taskID,
-			"botId":         grant.BotID,
-			"botVersion":    grant.BotVersion,
-			"stepAllowlist": grant.StepAllowlist,
-			"maxExecutions": grant.MaxExecutions,
-			"expiresAt":     grant.ExpiresAt.UTC().Format(time.RFC3339Nano),
+			"planId":         grant.PlanID,
+			"revision":       grant.Revision,
+			"digest":         grant.Digest,
+			"taskId":         taskID,
+			"botId":          grant.BotID,
+			"botVersion":     grant.BotVersion,
+			"stepAllowlist":  grant.StepAllowlist,
+			"maxExecutions":  grant.MaxExecutions,
+			"maxStepRetries": grant.MaxStepRetries,
+			"expiresAt":      grant.ExpiresAt.UTC().Format(time.RFC3339Nano),
 		},
 	}); err != nil {
 		return err
@@ -157,7 +161,7 @@ func scanGrant(row pgx.Row) (*ExecutionGrant, error) {
 		&g.ID, &g.PlanID, &g.Revision, &g.Digest, &g.BotID, &g.BotVersion, &g.RequestedBy,
 		&taskID, &g.StepAllowlist, &scopeBytes, &g.MaxExecutions, &g.ExecutionsUsed,
 		&g.IdempotencyKey, &status, &g.IssuedByUserID, &g.IssuedBy, &g.IssuedAt,
-		&g.ActivatedAt, &g.ExpiresAt, &g.ConsumedAt, &g.RevokedAt, &revokedBy, &revokeReason, &auditSeq,
+		&g.ActivatedAt, &g.ExpiresAt, &g.ConsumedAt, &g.RevokedAt, &revokedBy, &revokeReason, &auditSeq, &g.MaxStepRetries,
 	)
 	if err != nil {
 		return nil, err
@@ -184,7 +188,7 @@ func scanGrant(row pgx.Row) (*ExecutionGrant, error) {
 const selectGrantCols = `id::text, plan_id::text, revision, digest, bot_id::text, bot_version, requested_by::text,
 	task_id::text, step_allowlist, target_scope, max_executions, executions_used,
 	idempotency_key, status, issued_by_user_id::text, issued_by, issued_at,
-	activated_at, expires_at, consumed_at, revoked_at, revoked_by, revoke_reason, audit_seq`
+	activated_at, expires_at, consumed_at, revoked_at, revoked_by, revoke_reason, audit_seq, max_step_retries`
 
 // Get loads an ExecutionGrant by ID.
 func (s *PGStore) Get(ctx context.Context, q db.Querier, grantID string) (*ExecutionGrant, error) {
@@ -308,22 +312,39 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 			}
 			res.Grant = grant
 		} else if req.Consume {
-			// Mutating steps: each tool step is consumed at most once per grant.
-			var already bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_grant_uses WHERE grant_id=$1 AND tool=$2 AND step_kind='mutate')`,
-				grant.ID, req.Tool.Name).Scan(&already); err != nil {
+			// Mutating steps: one first run plus at most MaxStepRetries retries, and a retry only
+			// after the previous attempt was explicitly recorded as failed.
+			rows, err := tx.Query(ctx, `SELECT attempt, result FROM execution_grant_uses WHERE grant_id=$1 AND tool=$2 AND step_kind='mutate'`,
+				grant.ID, req.Tool.Name)
+			if err != nil {
 				return err
 			}
-			if already {
-				res = AuthorizeResult{Allowed: false, Code: "grant_step_consumed", Reason: fmt.Sprintf("变更步骤 %s 已在本 ExecutionGrant 下执行过，禁止重复执行", req.Tool.Name), Grant: grant}
+			var prior []StepAttempt
+			for rows.Next() {
+				var a StepAttempt
+				var r string
+				if err := rows.Scan(&a.Attempt, &r); err != nil {
+					rows.Close()
+					return err
+				}
+				a.Result = StepResult(r)
+				prior = append(prior, a)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			attempt, code, reason := NextStepAttempt(req.Tool.Name, prior, grant.MaxStepRetries)
+			if code != "" {
+				res = AuthorizeResult{Allowed: false, Code: code, Reason: reason, Grant: grant}
 				return nil
 			}
 			invocation := req.InvocationID
 			if invocation == "" {
 				invocation = "auto:" + ids.UUID()
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id, invocation_id, task_id, tool, step_kind) VALUES ($1,$2,$3,$4,'mutate') ON CONFLICT DO NOTHING`,
-				grant.ID, invocation, grant.TaskID, req.Tool.Name)
+			tag, err := tx.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id, invocation_id, task_id, tool, step_kind, attempt, result) VALUES ($1,$2,$3,$4,'mutate',$5,'pending') ON CONFLICT DO NOTHING`,
+				grant.ID, invocation, grant.TaskID, req.Tool.Name, attempt)
 			if err != nil {
 				return err
 			}
@@ -331,6 +352,19 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 				res = AuthorizeResult{Allowed: false, Code: "grant_replay", Reason: fmt.Sprintf("检测到重复消费调用 %s，已阻断重放", invocation), Grant: grant}
 				return nil
 			}
+			if attempt > 1 {
+				if err := audit.Append(ctx, tx, audit.Entry{
+					Actor:  "bot:" + req.BotID,
+					Action: "grant.step_retry",
+					Target: "grant:" + grant.ID,
+					Detail: map[string]any{"taskId": grant.TaskID, "tool": req.Tool.Name, "attempt": attempt,
+						"maxStepRetries": grant.MaxStepRetries, "invocationId": invocation},
+				}); err != nil {
+					return err
+				}
+			}
+			res.Attempt = attempt
+			res.InvocationID = invocation
 			grant.ExecutionsUsed++
 			nextStatus := StatusActive
 			var activatedAt *time.Time = grant.ActivatedAt
@@ -364,6 +398,50 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 		return nil
 	})
 	return res, err
+}
+
+// RecordStepResult settles a pending mutating attempt with its reported outcome.
+func (s *PGStore) RecordStepResult(ctx context.Context, req StepResultRequest) error {
+	if !req.Result.Valid() {
+		return httpx.Errf(http.StatusBadRequest, "invalid_step_result", "无效的步骤执行结果 %q", req.Result)
+	}
+	if s.Pool == nil {
+		return errors.New("grant store unavailable")
+	}
+	if !IsUUID(req.GrantID) || strings.TrimSpace(req.InvocationID) == "" {
+		return httpx.Errf(http.StatusBadRequest, "invalid_step_result", "回报步骤结果缺少授权或调用标识")
+	}
+	return db.Tx(ctx, s.Pool, func(tx pgx.Tx) error {
+		var tool, cur string
+		var attempt int
+		err := tx.QueryRow(ctx, `SELECT tool, attempt, result FROM execution_grant_uses WHERE grant_id=$1 AND invocation_id=$2 AND step_kind='mutate' FOR UPDATE`,
+			req.GrantID, req.InvocationID).Scan(&tool, &attempt, &cur)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.Errf(http.StatusNotFound, "grant_use_not_found", "未找到对应的变更步骤执行记录")
+		}
+		if err != nil {
+			return err
+		}
+		if StepResult(cur) == req.Result {
+			return nil
+		}
+		if StepResult(cur) != StepPending {
+			return httpx.Errf(http.StatusConflict, "step_result_settled", "变更步骤 %s 第 %d 次执行结果已记录为 %s，不可更改", tool, attempt, cur)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE execution_grant_uses SET result=$3, result_at=clock_timestamp() WHERE grant_id=$1 AND invocation_id=$2`,
+			req.GrantID, req.InvocationID, string(req.Result)); err != nil {
+			return err
+		}
+		if attempt > 1 || req.Result != StepSucceeded {
+			actor := req.Actor
+			if actor == "" {
+				actor = "system"
+			}
+			return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "grant.step_result", Target: "grant:" + req.GrantID,
+				Detail: map[string]any{"tool": tool, "attempt": attempt, "result": string(req.Result), "invocationId": req.InvocationID, "detail": req.Detail}})
+		}
+		return nil
+	})
 }
 
 // CompleteTaskGrant marks a task's ExecutionGrant consumed when the task finishes so it cannot be replayed.

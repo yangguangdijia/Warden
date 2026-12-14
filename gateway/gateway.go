@@ -548,12 +548,21 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		rec("denied", res.ApprovalID)
 		return res, nil
 	}
+	// Until the outcome is reported below, the attempt stays "pending" in the grant store,
+	// which (like "unknown") never unlocks a retry: a crash mid-run needs a human.
+	stepOutcome := grants.StepUnknown
+	if grantRes.Attempt > 0 && grantRes.InvocationID != "" {
+		defer func() {
+			g.recordStepResult(ctx, t, grantRes.InvocationID, grantRes.Attempt, stepOutcome, res.Error)
+		}()
+	}
 	out, err := tool.Run(env, args, plan)
 	if env.Sandbox != "" {
 		res.Reasons = append(res.Reasons, "sandbox:"+env.Sandbox)
 	}
 	if err != nil {
 		res.Error = err.Error()
+		stepOutcome = classifyStepError(ctx, err)
 		rec("error", res.ApprovalID)
 		g.auditCall(ctx, t, tool, args, res, approvedBy)
 		return res, nil
@@ -574,6 +583,12 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 			}
 		}
 	}
+	if status == "ok" {
+		stepOutcome = grants.StepSucceeded
+	} else {
+		// Verification failed (with or without compensation): the executor reported failure.
+		stepOutcome = grants.StepFailed
+	}
 	rec(status, res.ApprovalID)
 	g.auditCall(ctx, t, tool, args, res, approvedBy)
 	if tool.Verify != nil && tool.Risk != policy.RiskRead {
@@ -583,6 +598,30 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		}
 	}
 	return res, nil
+}
+
+// classifyStepError maps a tool error to a step outcome. Timeouts and cancellations are
+// "unknown" (the change may or may not have happened) and never unlock an automatic retry;
+// any other error returned by the tool is an explicit failure.
+func classifyStepError(ctx context.Context, err error) grants.StepResult {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return grants.StepUnknown
+	}
+	return grants.StepFailed
+}
+
+// recordStepResult writes the outcome of a consumed mutating attempt back to the grant store.
+// A failed write leaves the attempt pending, which blocks retries (fail-closed).
+func (g *Gateway) recordStepResult(ctx context.Context, t *taskCtx, invocation string, attempt int, outcome grants.StepResult, detail string) {
+	if g.grantAuth == nil {
+		return
+	}
+	err := g.grantAuth.RecordStepResult(context.WithoutCancel(ctx), grants.StepResultRequest{
+		GrantID: t.GrantID, InvocationID: invocation, Result: outcome, Actor: "bot:" + t.BotName, Detail: detail,
+	})
+	if err != nil {
+		slog.Error("回写变更步骤执行结果失败", "grant", t.GrantID, "invocation", invocation, "attempt", attempt, "result", outcome, "err", err)
+	}
 }
 
 func normalize(v map[string]any) any {

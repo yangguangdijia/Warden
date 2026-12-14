@@ -187,6 +187,7 @@ func buildIssueRequest(plan *Plan, actor *bots.User, input Decision, ac *Approva
 	targetScope := &scope
 	var ttl time.Duration
 	maxExec := 0
+	var maxRetries *int
 	if input.Grant != nil {
 		if len(input.Grant.StepAllowlist) > 0 {
 			for _, requested := range input.Grant.StepAllowlist {
@@ -210,6 +211,7 @@ func buildIssueRequest(plan *Plan, actor *bots.User, input Decision, ac *Approva
 			ttl = time.Duration(input.Grant.TTLSeconds) * time.Second
 		}
 		maxExec = input.Grant.MaxExecutions
+		maxRetries = input.Grant.MaxStepRetries
 	}
 	return grants.IssueRequest{
 		PlanID:         plan.PlanID,
@@ -227,6 +229,7 @@ func buildIssueRequest(plan *Plan, actor *bots.User, input Decision, ac *Approva
 		OwnerScope:     ac.OwnerScope,
 		RequesterScope: ac.RequesterScope,
 		MaxExecutions:  maxExec,
+		MaxStepRetries: maxRetries,
 		TTL:            ttl,
 		PlanExpiresAt:  plan.ExpiresAt,
 		Now:            ac.Now,

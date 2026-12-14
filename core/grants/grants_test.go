@@ -412,14 +412,14 @@ func TestMemoryStoreMutatingStepConsumedOnce(t *testing.T) {
 	}
 	again := base
 	again.InvocationID = "m-2"
-	if res, err := store.Authorize(ctx, again); err != nil || res.Allowed || res.Code != "grant_step_consumed" || res.Grant.ExecutionsUsed != 1 {
-		t.Fatalf("expected grant_step_consumed, got %+v %v", res, err)
+	if res, err := store.Authorize(ctx, again); err != nil || res.Allowed || res.Code != "grant_step_outcome_unknown" || res.Grant.ExecutionsUsed != 1 {
+		t.Fatalf("expected grant_step_outcome_unknown, got %+v %v", res, err)
 	}
 	// Unknown/empty risk is treated as mutating (fail-closed).
 	unknown := again
 	unknown.InvocationID = "m-3"
 	unknown.Tool.Risk = ""
-	if res, _ := store.Authorize(ctx, unknown); res.Allowed || res.Code != "grant_step_consumed" {
+	if res, _ := store.Authorize(ctx, unknown); res.Allowed || res.Code != "grant_step_outcome_unknown" {
 		t.Fatalf("empty risk must be mutating, got %+v", res)
 	}
 	read := base

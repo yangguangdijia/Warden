@@ -34,7 +34,66 @@ const (
 	MaxTTL             = 24 * time.Hour
 	MaxGrantExecutions = 64
 	MaxAllowlistItems  = 32
+	// DefaultMaxStepRetries is how many times a mutating step whose previous attempt was
+	// explicitly recorded as failed may be retried under the same grant (1 first run + N retries).
+	DefaultMaxStepRetries = 2
+	// MaxStepRetriesLimit caps the reviewer-supplied maxStepRetries grant option.
+	MaxStepRetriesLimit = 5
 )
+
+// StepResult is the recorded outcome of one mutating step attempt (execution_grant_uses.result).
+type StepResult string
+
+const (
+	// StepPending means the attempt was authorized but no outcome has been reported yet.
+	StepPending   StepResult = "pending"
+	StepSucceeded StepResult = "succeeded"
+	StepFailed    StepResult = "failed"
+	// StepUnknown means the executor could not tell whether the change happened (timeout, lost reply).
+	StepUnknown StepResult = "unknown"
+)
+
+// Valid reports whether r is a final, reportable step outcome.
+func (r StepResult) Valid() bool {
+	return r == StepSucceeded || r == StepFailed || r == StepUnknown
+}
+
+// StepAttempt is one recorded mutating attempt of a step under a grant.
+type StepAttempt struct {
+	Attempt int
+	Result  StepResult
+}
+
+// NextStepAttempt decides whether a mutating step may run again under a grant.
+// prior lists every earlier attempt of the same step (any order). A step may run once, and
+// be retried at most maxRetries times, and only while its latest attempt was explicitly
+// recorded as failed. A succeeded attempt closes the step for good; a pending or unknown
+// latest attempt needs a human (fail-closed). It returns the attempt number to record,
+// or a deny code and reason.
+func NextStepAttempt(tool string, prior []StepAttempt, maxRetries int) (int, string, string) {
+	if len(prior) == 0 {
+		return 1, "", ""
+	}
+	last := prior[0]
+	for _, a := range prior {
+		if a.Result == StepSucceeded {
+			return 0, "grant_step_consumed", fmt.Sprintf("变更步骤 %s 已在本 ExecutionGrant 下成功执行，禁止重复执行", tool)
+		}
+		if a.Attempt > last.Attempt {
+			last = a
+		}
+	}
+	if last.Result != StepFailed {
+		return 0, "grant_step_outcome_unknown", fmt.Sprintf("变更步骤 %s 第 %d 次执行结果未知（未回报或超时），禁止自动重试，请人工核查", tool, last.Attempt)
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if last.Attempt >= 1+maxRetries {
+		return 0, "grant_step_retries_exhausted", fmt.Sprintf("变更步骤 %s 已执行 %d 次均失败，超过本授权允许的重试次数（%d）", tool, last.Attempt, maxRetries)
+	}
+	return last.Attempt + 1, "", ""
+}
 
 var (
 	uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -115,6 +174,7 @@ type ExecutionGrant struct {
 	StepAllowlist  []string      `json:"stepAllowlist"`
 	TargetScope    charter.Scope `json:"targetScope"`
 	MaxExecutions  int           `json:"maxExecutions"`
+	MaxStepRetries int           `json:"maxStepRetries"`
 	ExecutionsUsed int           `json:"executionsUsed"`
 	IdempotencyKey string        `json:"idempotencyKey"`
 	Status         Status        `json:"status"`
@@ -152,6 +212,9 @@ type IssueRequest struct {
 	OwnerScope     charter.Scope
 	RequesterScope charter.Scope
 	MaxExecutions  int
+	// MaxStepRetries is the reviewer-supplied retry budget per mutating step; nil means
+	// DefaultMaxStepRetries. Must be within 0..MaxStepRetriesLimit.
+	MaxStepRetries *int
 	TTL            time.Duration
 	PlanExpiresAt  time.Time
 	Now            time.Time
@@ -183,6 +246,19 @@ type AuthorizeResult struct {
 	Code    string          `json:"code"`
 	Reason  string          `json:"reason,omitempty"`
 	Grant   *ExecutionGrant `json:"grant,omitempty"`
+	// Attempt is the attempt number recorded for a consumed mutating step (1 = first run).
+	Attempt int `json:"attempt,omitempty"`
+	// InvocationID is the invocation the use was recorded under; pass it to RecordStepResult.
+	InvocationID string `json:"invocationId,omitempty"`
+}
+
+// StepResultRequest reports the outcome of a consumed mutating step attempt.
+type StepResultRequest struct {
+	GrantID      string
+	InvocationID string
+	Result       StepResult
+	Actor        string
+	Detail       string
 }
 
 // RevokeRequest revokes an existing ExecutionGrant.
@@ -345,6 +421,13 @@ func ValidateIssue(req IssueRequest) (*ExecutionGrant, error) {
 	if maxExec < 1 || maxExec > MaxGrantExecutions {
 		return nil, httpx.Errf(http.StatusBadRequest, "invalid_grant_limit", "最大执行次数须在 1 至 %d 之间", MaxGrantExecutions)
 	}
+	retries := DefaultMaxStepRetries
+	if req.MaxStepRetries != nil {
+		retries = *req.MaxStepRetries
+	}
+	if retries < 0 || retries > MaxStepRetriesLimit {
+		return nil, httpx.Errf(http.StatusBadRequest, "invalid_grant_retries", "变更步骤最大重试次数须在 0 至 %d 之间", MaxStepRetriesLimit)
+	}
 	var scope charter.Scope
 	if req.Charter != nil {
 		scope = EffectiveScope(req.Charter.Spec.Scope, req.OwnerScope, req.RequesterScope, req.TargetScope)
@@ -361,6 +444,7 @@ func ValidateIssue(req IssueRequest) (*ExecutionGrant, error) {
 		StepAllowlist:  allowlist,
 		TargetScope:    scope,
 		MaxExecutions:  maxExec,
+		MaxStepRetries: retries,
 		ExecutionsUsed: 0,
 		IdempotencyKey: req.IdempotencyKey,
 		Status:         StatusIssued,

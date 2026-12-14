@@ -45,6 +45,7 @@ type MemoryStore struct {
 	byTask       map[string]string
 	planDigests  map[string]string
 	usedInvokes  map[string]bool
+	steps        map[string][]memStepUse
 	estops       map[string]estopEntry
 	audits       []AuditRecord
 	FailOnIssue  error
@@ -64,8 +65,16 @@ func NewMemoryStore(gate *Gate) *MemoryStore {
 		byTask:      map[string]string{},
 		planDigests: map[string]string{},
 		usedInvokes: map[string]bool{},
+		steps:       map[string][]memStepUse{},
 		estops:      map[string]estopEntry{},
 	}
+}
+
+// memStepUse is one mutating attempt recorded in the in-memory store.
+type memStepUse struct {
+	Invocation string
+	Attempt    int
+	Result     StepResult
 }
 
 func (m *MemoryStore) now() time.Time {
@@ -108,6 +117,7 @@ type MemorySnapshot struct {
 	byTask      map[string]string
 	planDigests map[string]string
 	usedInvokes map[string]bool
+	steps       map[string][]memStepUse
 	estops      map[string]estopEntry
 	audits      []AuditRecord
 }
@@ -127,6 +137,7 @@ func (m *MemoryStore) snapshotLocked() MemorySnapshot {
 		byTask:      make(map[string]string, len(m.byTask)),
 		planDigests: make(map[string]string, len(m.planDigests)),
 		usedInvokes: make(map[string]bool, len(m.usedInvokes)),
+		steps:       make(map[string][]memStepUse, len(m.steps)),
 		estops:      make(map[string]estopEntry, len(m.estops)),
 		audits:      slices.Clone(m.audits),
 	}
@@ -148,6 +159,9 @@ func (m *MemoryStore) snapshotLocked() MemorySnapshot {
 	for k, v := range m.usedInvokes {
 		s.usedInvokes[k] = v
 	}
+	for k, v := range m.steps {
+		s.steps[k] = slices.Clone(v)
+	}
 	for k, v := range m.estops {
 		s.estops[k] = v
 	}
@@ -168,6 +182,7 @@ func (m *MemoryStore) restoreLocked(s MemorySnapshot) {
 	m.byTask = s.byTask
 	m.planDigests = s.planDigests
 	m.usedInvokes = s.usedInvokes
+	m.steps = s.steps
 	m.estops = s.estops
 	m.audits = s.audits
 }
@@ -388,12 +403,23 @@ func (m *MemoryStore) Authorize(ctx context.Context, req AuthorizeRequest) (Auth
 		}
 		readOnly := IsReadOnly(req.Tool)
 		stepKey := g.ID + "|step|" + req.Tool.Name
-		if !readOnly && m.usedInvokes[stepKey] {
-			return AuthorizeResult{Allowed: false, Code: "grant_step_consumed", Reason: fmt.Sprintf("变更步骤 %s 已在本 ExecutionGrant 下执行过，禁止重复执行", req.Tool.Name), Grant: cloneGrant(g)}, nil
+		attempt := 0
+		if !readOnly {
+			prior := make([]StepAttempt, 0, len(m.steps[stepKey]))
+			for _, u := range m.steps[stepKey] {
+				prior = append(prior, StepAttempt{Attempt: u.Attempt, Result: u.Result})
+			}
+			var code, reason string
+			attempt, code, reason = NextStepAttempt(req.Tool.Name, prior, g.MaxStepRetries)
+			if code != "" {
+				return AuthorizeResult{Allowed: false, Code: code, Reason: reason, Grant: cloneGrant(g)}, nil
+			}
 		}
-		if req.InvocationID != "" {
-			m.usedInvokes[g.ID+"|"+req.InvocationID] = true
+		invocation := req.InvocationID
+		if invocation == "" {
+			invocation = "auto:" + ids.UUID()
 		}
+		m.usedInvokes[g.ID+"|"+invocation] = true
 		if readOnly {
 			if g.Status == StatusIssued {
 				t := req.Now.UTC()
@@ -403,7 +429,15 @@ func (m *MemoryStore) Authorize(ctx context.Context, req AuthorizeRequest) (Auth
 			res.Grant = cloneGrant(g)
 			return res, nil
 		}
-		m.usedInvokes[stepKey] = true
+		m.steps[stepKey] = append(m.steps[stepKey], memStepUse{Invocation: invocation, Attempt: attempt, Result: StepPending})
+		if attempt > 1 {
+			if _, err := m.appendAuditLocked("bot:"+req.BotID, "grant.step_retry", "grant:"+g.ID, map[string]any{
+				"taskId": g.TaskID, "tool": req.Tool.Name, "attempt": attempt, "maxStepRetries": g.MaxStepRetries, "invocationId": invocation}); err != nil {
+				return AuthorizeResult{}, err
+			}
+		}
+		res.Attempt = attempt
+		res.InvocationID = invocation
 		g.ExecutionsUsed++
 		t := req.Now.UTC()
 		if g.ActivatedAt == nil {
@@ -422,6 +456,45 @@ func (m *MemoryStore) Authorize(ctx context.Context, req AuthorizeRequest) (Auth
 	}
 	res.Grant = cloneGrant(g)
 	return res, nil
+}
+
+// RecordStepResult settles a pending mutating attempt with its reported outcome.
+func (m *MemoryStore) RecordStepResult(ctx context.Context, req StepResultRequest) error {
+	if !req.Result.Valid() {
+		return httpx.Errf(http.StatusBadRequest, "invalid_step_result", "无效的步骤执行结果 %q", req.Result)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := req.GrantID + "|step|"
+	for key, uses := range m.steps {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		for i, u := range uses {
+			if u.Invocation != req.InvocationID {
+				continue
+			}
+			if u.Result == req.Result {
+				return nil
+			}
+			if u.Result != StepPending {
+				return httpx.Errf(http.StatusConflict, "step_result_settled", "变更步骤第 %d 次执行结果已记录为 %s，不可更改", u.Attempt, u.Result)
+			}
+			uses[i].Result = req.Result
+			if u.Attempt > 1 || req.Result != StepSucceeded {
+				actor := req.Actor
+				if actor == "" {
+					actor = "system"
+				}
+				if _, err := m.appendAuditLocked(actor, "grant.step_result", "grant:"+req.GrantID, map[string]any{
+					"tool": strings.TrimPrefix(key, prefix), "attempt": u.Attempt, "result": string(req.Result), "invocationId": req.InvocationID, "detail": req.Detail}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	return httpx.Errf(http.StatusNotFound, "grant_use_not_found", "未找到对应的变更步骤执行记录")
 }
 
 // CompleteTaskGrant marks the task's grant consumed so it cannot be replayed.

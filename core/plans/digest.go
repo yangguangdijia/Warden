@@ -99,6 +99,9 @@ type canonicalGrantOptions struct {
 	TargetScope   *charter.Scope `json:"targetScope,omitempty"`
 	TTLSeconds    int            `json:"ttlSeconds"`
 	MaxExecutions int            `json:"maxExecutions"`
+	// MaxStepRetries is only present when it differs from the default, so digests of
+	// decisions recorded before the option existed stay stable.
+	MaxStepRetries *int `json:"maxStepRetries,omitempty"`
 }
 
 // GrantOptionsDigest returns the canonical digest of reviewer-supplied grant options.
@@ -116,6 +119,10 @@ func GrantOptionsDigest(opts *GrantOptions) (string, error) {
 			c.TTLSeconds = opts.TTLSeconds
 		}
 		c.MaxExecutions = opts.MaxExecutions
+		if opts.MaxStepRetries != nil && *opts.MaxStepRetries != grants.DefaultMaxStepRetries {
+			v := *opts.MaxStepRetries
+			c.MaxStepRetries = &v
+		}
 	}
 	return canonjson.Digest(c)
 }
@@ -131,6 +138,9 @@ func legacyReplayMatches(existing *Plan, opts *GrantOptions) bool {
 		return false
 	}
 	if opts.MaxExecutions > 0 && opts.MaxExecutions != existing.Grant.MaxExecutions {
+		return false
+	}
+	if opts.MaxStepRetries != nil && *opts.MaxStepRetries != existing.Grant.MaxStepRetries {
 		return false
 	}
 	return true

@@ -43,6 +43,9 @@ type GrantOptions struct {
 	TargetScope   *charter.Scope `json:"targetScope,omitempty"`
 	TTLSeconds    int            `json:"ttlSeconds,omitempty"`
 	MaxExecutions int            `json:"maxExecutions,omitempty"`
+	// MaxStepRetries is how many times a failed mutating step may be retried under the grant
+	// (nil = grants.DefaultMaxStepRetries, max grants.MaxStepRetriesLimit).
+	MaxStepRetries *int `json:"maxStepRetries,omitempty"`
 }
 
 type Decision struct {
