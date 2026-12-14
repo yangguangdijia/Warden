@@ -22,6 +22,7 @@
 
 - 任务终态回执：任务完成、失败或停止时发送站内通知；启用飞书且发起人有已批准的目的地时，同时发送只含状态和跳转链接的飞书卡片。投递失败自动退避重试，结果不确定时不重发、留待核对。
 - `warden model-config reencrypt`：把数据库中明文保存的模型 API Key 加密。
+- 模型网关多协议：除 OpenAI 兼容接口外，原生支持 Anthropic Messages、Google Gemini、Azure OpenAI 和 Ollama（`protocol`、`apiVersion`、`deployment`、`headers` 字段，`WARDEN_MODELS` 同样适用，旧配置默认 `openai`）；新增厂商预置 `GET /api/models/presets`、连通性测试 `POST /api/models/test` 与模型列表 `POST /api/models/list`，均不回显 API Key；`warden doctor` 按协议探测。
 - 模型配置多实例同步：配置更新后其他 core 实例约 5 秒内切换到新版本（`WARDEN_MODEL_CONFIG_POLL_INTERVAL` 可调）。
 - `warden doctor` 新增管理员账号与模型密钥检查，迁移不一致时列出缺失和未知的迁移。
 

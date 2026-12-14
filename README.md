@@ -114,7 +114,7 @@ Web / REST / Webhook / MCP
 | `WARDEN_BROKER_KEY` | broker | 连接密钥加密主密钥，≥32 字符，丢失后无法解密已存凭据 |
 | `WARDEN_EXECUTION_ENABLED` | core / gateway | 执行总开关，默认 `false` |
 | `WARDEN_SECURE_COOKIE` | core | HTTPS 部署时设为 `true` |
-| `WARDEN_MODELS` | core | OpenAI 兼容模型列表（JSON）；留空使用离线模型。也可在管理端修改 |
+| `WARDEN_MODELS` | core | 模型列表（JSON，见下文「支持的模型厂商」）；留空使用离线模型。也可在管理端修改 |
 | `WARDEN_MODEL_CONFIG_KEY` | core | Base64 编码的 32 字节密钥，加密存库的模型 API Key；配置了带 Key 的模型时必填，丢失后 core 无法启动 |
 | `WARDEN_WORKERS` | core | 任务 Worker 数，默认 2 |
 | `WARDEN_DATA_DIR` | core | 数据目录，默认 `/var/lib/warden` |
@@ -124,6 +124,32 @@ Web / REST / Webhook / MCP
 | `WARDEN_IM_ENABLED`、`WARDEN_IM_APP_ID`、`WARDEN_IM_APP_SECRET`、`WARDEN_IM_TENANT`、`WARDEN_IM_ORIGIN` | core | 飞书通知，默认关闭；`WARDEN_IM_ORIGIN` 为 Web 的可信 HTTPS 地址 |
 | `WARDEN_MEM0_URL`、`WARDEN_MEM0_TOKEN`、`WARDEN_MEM0_TIMEOUT` | core | 可选 Mem0 侧车；需自备经审核、按 digest 固定的镜像 |
 | `WARDEN_SANDBOX_LOCK_PATH`、`WARDEN_SANDBOX_IMAGES`、`WARDEN_DOCKER_SOCKET` | sandboxd | 宿主机锁文件、允许的沙箱镜像、Docker 套接字 |
+
+### 支持的模型厂商
+
+每个模型条目用 `protocol` 选择接口格式（缺省 `openai`，旧配置无需修改）。模型名只是建议，可填任意模型 ID；价格（元/百万 token）由你按合同填写。管理端「模型配置」提供厂商预置、连通性测试和模型列表拉取。
+
+| protocol | 厂商 | 默认 baseURL | 说明 |
+| --- | --- | --- | --- |
+| `openai` | OpenAI、DeepSeek、通义千问（百炼兼容模式）、智谱 GLM、Kimi、豆包（火山方舟）、MiniMax、百川、零一万物、硅基流动、OpenRouter、xAI、Mistral、Groq、vLLM、LM Studio 等 | 如 `https://api.openai.com/v1` | `Authorization: Bearer` |
+| `anthropic` | Anthropic Claude | `https://api.anthropic.com/v1` | `x-api-key`；`apiVersion` 可覆盖 `anthropic-version` |
+| `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` 请求头（不放 URL） |
+| `azure` | Azure OpenAI | `https://<资源名>.openai.azure.com` | 必填 `deployment`、`apiVersion`；`api-key` 请求头 |
+| `ollama` | Ollama 本地 | `http://localhost:11434` | 可不填 apiKey |
+
+可选 `headers` 添加额外请求头（如 OpenRouter 的 `HTTP-Referer`），不能覆盖鉴权头，也不要在其中放密钥（会在管理端显示）。多厂商示例：
+
+```json
+[
+  {"name":"deepseek","protocol":"openai","baseURL":"https://api.deepseek.com/v1","apiKey":"sk-...","model":"deepseek-chat","tier":"small","priceIn":2,"priceOut":8,"rpm":60},
+  {"name":"claude","protocol":"anthropic","baseURL":"https://api.anthropic.com/v1","apiKey":"sk-ant-...","model":"claude-sonnet-4-5","tier":"large"},
+  {"name":"gemini","protocol":"gemini","baseURL":"https://generativelanguage.googleapis.com/v1beta","apiKey":"AIza...","model":"gemini-2.5-flash","tier":"medium"},
+  {"name":"azure-4o","protocol":"azure","baseURL":"https://contoso.openai.azure.com","apiKey":"...","model":"gpt-4o","deployment":"gpt-4o-prod","apiVersion":"2024-10-21","tier":"medium"},
+  {"name":"local","protocol":"ollama","baseURL":"http://localhost:11434","model":"qwen2.5","tier":"small"}
+]
+```
+
+厂商未返回 token 用量时，按请求字节上限估算计费并在响应中标记 `usageEstimated`。
 
 ### 用户与令牌
 
