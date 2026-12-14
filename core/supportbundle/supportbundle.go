@@ -54,7 +54,7 @@ var statuses = map[string]bool{"ok": true, "pass": true, "passed": true, "health
 var migrationVersion = regexp.MustCompile(`^([0-9]{1,12})(?:_[A-Za-z0-9_]+\.sql)?$`)
 var environmentName = regexp.MustCompile(`^WARDEN_[A-Z][A-Z0-9_]*$`)
 
-var checkNames = map[string]bool{"database": true, "migrations": true, "audit_chain": true, "broker_key": true, "docker_socket": true, "model_gateway": true, "im_channel": true}
+var checkNames = map[string]bool{"database": true, "migrations": true, "audit_chain": true, "broker_key": true, "docker_socket": true, "model_gateway": true, "model_config_key": true, "im_channel": true}
 
 var checkMessages = map[string]bool{
 	"database unavailable": true, "database ping failed": true, "database version query failed": true,
@@ -63,6 +63,11 @@ var checkMessages = map[string]bool{
 	"broker key fails low-entropy heuristic": true, "broker key passes length and low-entropy heuristic; randomness not verified": true, "Docker socket not configured": true, "Docker socket unreachable": true,
 	"Docker socket reachable": true, "invalid WARDEN_MODELS configuration": true,
 	"no model providers configured (offline mode)": true, "IM channel not configured": true,
+	"WARDEN_MODEL_CONFIG_KEY must be a base64 encoded 32-byte key": true, "model credential storage check failed": true,
+	"stored model credentials unusable; core will refuse to start":                                    true,
+	"WARDEN_MODELS contains API keys but WARDEN_MODEL_CONFIG_KEY is unset; core will refuse to start": true,
+	"WARDEN_MODEL_CONFIG_KEY unset; saving model configs with API keys will be refused":               true,
+	"model config key format valid; stored credentials not checked":                                   true, "model config key valid and stored credentials decrypt": true,
 	"IM status check failed": true, "IM disconnected": true, "IM connected": true,
 }
 

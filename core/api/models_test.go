@@ -91,3 +91,24 @@ func TestModelGovernanceAuthorizationAndRedaction(t *testing.T) {
 		t.Fatalf("budget write: %d %+v", w.Code, store.budget)
 	}
 }
+
+type keylessModelGovernance struct{ fakeModelGovernance }
+
+func (f *keylessModelGovernance) SetConfig(context.Context, string, []modelgw.Provider) (string, error) {
+	f.writes++
+	return "", modelgw.ErrConfigKeyRequired
+}
+
+func TestModelConfigRejectedWithoutEncryptionKey(t *testing.T) {
+	store := &keylessModelGovernance{}
+	mux := http.NewServeMux()
+	modelGovernanceRoutes(mux, store)
+	body := `{"providers":[{"name":"p","baseURL":"https://example.com/v1","model":"m","tier":"small","apiKey":"secret-key"}]}`
+	r := httptest.NewRequest("PUT", "/api/models/config", strings.NewReader(body))
+	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &bots.User{Username: "alice", Roles: []string{"admin"}}))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "model_config_key_required") || strings.Contains(w.Body.String(), "secret-key") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}

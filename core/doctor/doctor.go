@@ -3,6 +3,7 @@ package doctor
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"net"
@@ -92,6 +93,10 @@ type Options struct {
 	DockerProbe        func(context.Context, string) error
 	ModelProbe         func(context.Context, modelgw.Provider) error
 	IMProbe            func(context.Context) (bool, error)
+	// ModelConfigKey is the raw WARDEN_MODEL_CONFIG_KEY value; only its format is inspected.
+	ModelConfigKey string
+	// ModelCredentials inspects stored model credentials read-only (nil skips the database part).
+	ModelCredentials func(context.Context) (modelgw.CredentialStatus, error)
 }
 
 // Run never mutates the database or sends model requests unless probing is enabled.
@@ -226,6 +231,9 @@ func Run(ctx context.Context, o Options) Report {
 			add("model_gateway", OK, fmt.Sprintf("%d provider probes succeeded", len(providers)))
 		}
 	}
+	r.Checks = append(r.Checks, run(func(ctx context.Context) Check {
+		return modelKeyCheck(ctx, o, reachable, err == nil && hasProviderKey(providers))
+	}))
 	if o.IMProbe == nil {
 		add("im_channel", Skipped, "IM channel not configured")
 	} else {
@@ -289,4 +297,42 @@ func weakKey(key string) bool {
 		}
 	}
 	return entropy < 3.5
+}
+
+func hasProviderKey(ps []modelgw.Provider) bool {
+	for _, p := range ps {
+		if p.APIKey != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func modelKeyCheck(ctx context.Context, o Options, reachable, envSecret bool) Check {
+	const name = "model_config_key"
+	key := strings.TrimSpace(o.ModelConfigKey)
+	if key != "" {
+		if k, err := base64.StdEncoding.DecodeString(key); err != nil || len(k) != 32 {
+			return Check{name, Failed, "WARDEN_MODEL_CONFIG_KEY must be a base64 encoded 32-byte key", ""}
+		}
+	}
+	if reachable && o.ModelCredentials != nil {
+		s, err := o.ModelCredentials(ctx)
+		if err != nil {
+			return Check{name, Failed, "model credential storage check failed", ""}
+		}
+		if err := s.Err(); err != nil {
+			return Check{name, Failed, "stored model credentials unusable; core will refuse to start", err.Error()}
+		}
+	}
+	if key == "" {
+		if envSecret {
+			return Check{name, Failed, "WARDEN_MODELS contains API keys but WARDEN_MODEL_CONFIG_KEY is unset; core will refuse to start", ""}
+		}
+		return Check{name, Warning, "WARDEN_MODEL_CONFIG_KEY unset; saving model configs with API keys will be refused", ""}
+	}
+	if !reachable || o.ModelCredentials == nil {
+		return Check{name, OK, "model config key format valid; stored credentials not checked", ""}
+	}
+	return Check{name, OK, "model config key valid and stored credentials decrypt", ""}
 }

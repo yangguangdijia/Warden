@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -81,6 +82,13 @@ func TestModelGovernancePostgres(t *testing.T) {
 		}
 		return map[string]any{"providers": []any{p}}
 	}
+	t.Setenv(modelgw.ConfigKeyEnv, "")
+	call("admin", "PUT", "/api/models/config", config(secret, false, "first"), http.StatusConflict)
+	var keylessRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM model_configs`).Scan(&keylessRows); err != nil || keylessRows != 0 {
+		t.Fatalf("keyless save persisted %d rows: %v", keylessRows, err)
+	}
+	t.Setenv(modelgw.ConfigKeyEnv, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32)))
 	call("admin", "PUT", "/api/models/config", config(secret, false, "first"), 200)
 	checkConfig := func() {
 		t.Helper()
