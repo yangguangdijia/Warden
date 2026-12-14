@@ -22,7 +22,12 @@ func TestDeliveryConcurrentAndRollback(t *testing.T) {
 	var id string
 	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		var err error
-		id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: "test"})
+		grant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, scope)
+		id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: "test", GrantID: grant.ID})
+		if err != nil {
+			return err
+		}
+		testdb.BindGrant(t, tx, grant, id)
 		return err
 	}); err != nil {
 		t.Fatal(err)

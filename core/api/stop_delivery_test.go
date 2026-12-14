@@ -29,7 +29,12 @@ func TestStopDeliveryPostgres(t *testing.T) {
 			var id string
 			if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 				var err error
-				id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: userID, Source: "chat", Input: "test"})
+				grant := testdb.Grant(t, tx, bot, userID, []string{"k8s.read.pods"}, scope)
+				id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: userID, Source: "chat", Input: "test", GrantID: grant.ID})
+				if err != nil {
+					return err
+				}
+				testdb.BindGrant(t, tx, grant, id)
 				return err
 			}); err != nil {
 				t.Fatal(err)

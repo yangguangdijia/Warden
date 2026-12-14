@@ -22,7 +22,12 @@ func TestTraceTimelinePostgres(t *testing.T) {
 	bot := testdb.Bot(t, pool, testdb.BotSpec{Name: "trace-bot", Role: "k8s-troubleshooter", OwnerID: user, Trust: 2, Charter: testdb.NewCharter("trace-bot", "trace-user", "k8s-troubleshooter", scope, []string{"k8s.read.*"})})
 	ctx := httpx.WithTraceID(context.Background(), "timeline-test")
 	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		_, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: "test"})
+		grant := testdb.Grant(t, tx, bot, user, []string{"k8s.read.pods"}, scope)
+		taskID, err := tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "chat", Input: "test", GrantID: grant.ID})
+		if err != nil {
+			return err
+		}
+		testdb.BindGrant(t, tx, grant, taskID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
