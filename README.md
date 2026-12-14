@@ -115,7 +115,7 @@ Web / REST / Webhook / MCP
 | `WARDEN_EXECUTION_ENABLED` | core / gateway | 执行总开关，默认 `false` |
 | `WARDEN_SECURE_COOKIE` | core | HTTPS 部署时设为 `true` |
 | `WARDEN_MODELS` | core | OpenAI 兼容模型列表（JSON）；留空使用离线模型。也可在管理端修改 |
-| `WARDEN_MODEL_CONFIG_KEY` | core | 可选，Base64 编码的 32 字节密钥，用于加密存库的模型配置 |
+| `WARDEN_MODEL_CONFIG_KEY` | core | Base64 编码的 32 字节密钥，加密存库的模型 API Key；配置了带 Key 的模型时必填，丢失后 core 无法启动 |
 | `WARDEN_WORKERS` | core | 任务 Worker 数，默认 2 |
 | `WARDEN_DATA_DIR` | core | 数据目录，默认 `/var/lib/warden` |
 | `WARDEN_BOOTSTRAP_ADMIN` | core | 设为 `false` 关闭首次启动自动建管理员 |
