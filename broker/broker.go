@@ -28,6 +28,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
@@ -167,27 +169,167 @@ func (b *Broker) issue(w http.ResponseWriter, r *http.Request) error {
 	if req.TaskID == "" || req.BotID == "" {
 		return httpx.Errf(http.StatusBadRequest, "bad_request", "taskId 与 botId 必填")
 	}
-	if _, err := b.connection(r.Context(), req.Connection); err != nil {
+	if !grants.IsUUID(req.TaskID) || !grants.IsUUID(req.BotID) {
+		return httpx.Errf(http.StatusBadRequest, "bad_request", "taskId 与 botId 必须为 UUID")
+	}
+	c, err := b.connection(r.Context(), req.Connection)
+	if err != nil {
 		return err
+	}
+	// The caller's scope is only a request: it is narrowed to the task's ExecutionGrant
+	// target_scope, and issuance is refused unless the grant/task/E-Stop state allows execution.
+	authz, err := b.taskAuthz(r.Context(), b.pool, `(SELECT $1::uuid AS task_id, $2::uuid AS bot_id)`, req.TaskID, req.BotID)
+	if err != nil {
+		return err
+	}
+	if err := authz.check(); err != nil {
+		return err
+	}
+	scope, err := narrowScope(req.Scope, authz.TargetScope)
+	if err != nil {
+		return err
+	}
+	if err := scopeUsable(c.Kind, scope); err != nil {
+		return httpx.Errf(http.StatusForbidden, "scope_denied", "%v", err)
 	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 	if ttl <= 0 || ttl > time.Hour {
 		ttl = 15 * time.Minute
 	}
-	scope, _ := json.Marshal(req.Scope)
-	var id string
 	exp := time.Now().Add(ttl)
+	if authz.GrantExpiresAt != nil && authz.GrantExpiresAt.Before(exp) {
+		exp = *authz.GrantExpiresAt // a lease never outlives its grant
+	}
+	scopeJSON, _ := json.Marshal(scope)
+	var id string
 	if err := b.pool.QueryRow(r.Context(), `INSERT INTO credential_leases(task_id, bot_id, connection, scope, expires_at)
-		VALUES ($1,$2,$3,$4,$5) RETURNING id`, req.TaskID, req.BotID, req.Connection, scope, exp).Scan(&id); err != nil {
+		VALUES ($1,$2,$3,$4,$5) RETURNING id`, req.TaskID, req.BotID, req.Connection, scopeJSON, exp).Scan(&id); err != nil {
 		return err
 	}
 	_ = audit.Record(r.Context(), b.pool, audit.Entry{Actor: "system:broker", Action: "lease.issue", Target: "task:" + req.TaskID,
-		Detail: map[string]any{"lease": id, "connection": req.Connection, "scope": req.Scope, "expiresAt": exp}})
-	httpx.JSON(w, http.StatusCreated, map[string]any{"leaseId": id, "expiresAt": exp})
+		Detail: map[string]any{"lease": id, "connection": req.Connection, "requestedScope": req.Scope, "scope": scope, "grant": authz.GrantID, "expiresAt": exp}})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"leaseId": id, "expiresAt": exp, "scope": scope})
+	return nil
+}
+
+// terminalTaskStatuses mirrors the terminal set used by core/tasks.Delivery and the harness.
+var terminalTaskStatuses = []string{"completed", "failed", "stopped", "cancelled", "needs_human"}
+
+// taskAuthzSQL resolves, for a (task_id, bot_id) row source "src", the bound ExecutionGrant,
+// the task state, and any active E-Stop hitting the bot, its team, or global (same predicate
+// as grants.ActiveEStop). Outer joins keep a row so that missing links fail closed in check().
+const taskAuthzSQL = `SELECT t.id IS NOT NULL, coalesce(t.status, ''),
+	coalesce(g.id::text, ''), coalesce(g.status, ''), coalesce(g.revoked_at IS NOT NULL, false),
+	coalesce(g.expires_at > clock_timestamp(), false), g.expires_at, coalesce(g.target_scope, '{}'::jsonb),
+	(SELECT CASE WHEN e.reason = '' THEN '已触发急停' ELSE e.reason END FROM estops e WHERE e.active AND (
+		(e.scope='global') OR (e.scope='bot' AND e.target=src.bot_id::text) OR
+		(e.scope='team' AND e.target=coalesce(bt.team, '') AND coalesce(bt.team, '')<>'')) LIMIT 1)
+	FROM %s src
+	LEFT JOIN tasks t ON t.id=src.task_id AND t.bot_id=src.bot_id
+	LEFT JOIN execution_grants g ON g.id=t.grant_id AND g.task_id=t.id AND g.bot_id=src.bot_id
+	LEFT JOIN bots bt ON bt.id=src.bot_id`
+
+type taskAuthz struct {
+	TaskFound      bool
+	TaskStatus     string
+	GrantID        string
+	GrantStatus    string
+	GrantRevoked   bool
+	GrantLive      bool
+	GrantExpiresAt *time.Time
+	TargetScope    charter.Scope
+	EStop          *string
+}
+
+// taskAuthz runs taskAuthzSQL over src (a subquery or table alias source yielding task_id, bot_id).
+func (b *Broker) taskAuthz(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, src string, args ...any) (*taskAuthz, error) {
+	var a taskAuthz
+	var scope []byte
+	err := q.QueryRow(ctx, fmt.Sprintf(taskAuthzSQL, src), args...).Scan(&a.TaskFound, &a.TaskStatus, &a.GrantID, &a.GrantStatus,
+		&a.GrantRevoked, &a.GrantLive, &a.GrantExpiresAt, &scope, &a.EStop)
+	if err != nil {
+		return nil, httpx.Errf(http.StatusForbidden, "lease_invalid", "无法校验任务执行授权")
+	}
+	if err := json.Unmarshal(scope, &a.TargetScope); err != nil {
+		return nil, httpx.Errf(http.StatusForbidden, "grant_scope_invalid", "ExecutionGrant 目标范围无法解析")
+	}
+	return &a, nil
+}
+
+// check fails closed unless the task is live, its ExecutionGrant is issued/active, unrevoked
+// and unexpired, and no E-Stop applies.
+func (a *taskAuthz) check() error {
+	if a.EStop != nil {
+		return grants.EStopBlockedError(*a.EStop)
+	}
+	if !a.TaskFound {
+		return httpx.Errf(http.StatusForbidden, "task_invalid", "任务不存在或不属于该 Bot")
+	}
+	if a.TaskStatus == "" || containsExact(terminalTaskStatuses, a.TaskStatus) {
+		return httpx.Errf(http.StatusForbidden, "task_terminal", "任务已结束（%s），不再签发或使用凭据", a.TaskStatus)
+	}
+	if a.GrantID == "" {
+		return grants.GrantRequiredError()
+	}
+	if a.GrantRevoked || grants.Status(a.GrantStatus) == grants.StatusRevoked {
+		return httpx.Errf(http.StatusForbidden, "grant_revoked", "ExecutionGrant 已被撤销")
+	}
+	if s := grants.Status(a.GrantStatus); s != grants.StatusIssued && s != grants.StatusActive {
+		return httpx.Errf(http.StatusForbidden, "grant_invalid_status", "ExecutionGrant 状态无效：%s", a.GrantStatus)
+	}
+	if !a.GrantLive {
+		return httpx.Errf(http.StatusForbidden, "grant_expired", "ExecutionGrant 已过期")
+	}
+	return nil
+}
+
+func containsExact(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// narrowScope intersects the requested lease scope with the grant's target scope using
+// charter.Intersect, so a lease can never exceed what the ExecutionGrant authorised.
+// Methods are not part of the grant scope and are kept from the request (still checked per call).
+func narrowScope(req Scope, grant charter.Scope) (Scope, error) {
+	for _, m := range req.Methods {
+		if !methodName.MatchString(m) {
+			return Scope{}, httpx.Errf(http.StatusBadRequest, "bad_scope", "不支持的方法 %q", m)
+		}
+	}
+	got := charter.Intersect(charter.Scope{Namespaces: req.Namespaces, Repos: req.Repos},
+		charter.Scope{Namespaces: grant.Namespaces, Repos: grant.Repos})
+	return Scope{Namespaces: got.Namespaces, Repos: got.Repos, Methods: append([]string{}, req.Methods...)}, nil
+}
+
+// scopeUsable rejects leases whose narrowed scope grants nothing for the connection kind.
+func scopeUsable(kind string, s Scope) error {
+	if len(s.Methods) == 0 {
+		return errors.New("租约未声明任何方法")
+	}
+	switch kind {
+	case "k8s":
+		if len(s.Namespaces) == 0 {
+			return errors.New("请求的命名空间与 ExecutionGrant 目标范围无交集")
+		}
+	case "git":
+		if len(s.Repos) == 0 {
+			return errors.New("请求的仓库与 ExecutionGrant 目标范围无交集")
+		}
+	}
 	return nil
 }
 
 func (b *Broker) lease(ctx context.Context, id string) (*lease, error) {
+	if !grants.IsUUID(id) {
+		return nil, httpx.Errf(http.StatusForbidden, "lease_invalid", "凭据租约无效")
+	}
 	var l lease
 	var scope []byte
 	var revoked *time.Time
@@ -196,9 +338,23 @@ func (b *Broker) lease(ctx context.Context, id string) (*lease, error) {
 	if err != nil {
 		return nil, httpx.Errf(http.StatusForbidden, "lease_invalid", "凭据租约无效")
 	}
-	_ = json.Unmarshal(scope, &l.Scope)
+	if err := json.Unmarshal(scope, &l.Scope); err != nil {
+		return nil, httpx.Errf(http.StatusForbidden, "lease_invalid", "凭据租约范围无法解析")
+	}
 	if revoked != nil || time.Now().After(l.ExpiresAt) {
 		return nil, httpx.Errf(http.StatusForbidden, "lease_expired", "凭据租约已过期或被吊销")
+	}
+	// Re-validate the task/grant/E-Stop state on every use (fail closed), joined from the lease row.
+	authz, err := b.taskAuthz(ctx, b.pool, `(SELECT cl.task_id, cl.bot_id FROM credential_leases cl WHERE cl.id=$1 AND cl.revoked_at IS NULL AND cl.expires_at > clock_timestamp())`, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := authz.check(); err != nil {
+		return nil, err
+	}
+	// Defence in depth: the stored scope is re-narrowed to the (immutable) grant scope.
+	if l.Scope, err = narrowScope(l.Scope, authz.TargetScope); err != nil {
+		return nil, err
 	}
 	return &l, nil
 }
@@ -248,8 +404,15 @@ func contains(list []string, v string) bool {
 }
 
 // checkPath enforces the lease scope for the connection kind.
-func checkPath(kind string, s Scope, method, path string) error {
-	if strings.Contains(path, "..") || !strings.HasPrefix(path, "/") {
+func checkPath(kind string, s Scope, method, rawPath string) error {
+	// Upstreams decode percent-escapes before routing, so all checks run on the decoded
+	// path; "..", leftover escapes (double encoding) and URL/control characters are refused.
+	if strings.Contains(rawPath, "..") || !strings.HasPrefix(rawPath, "/") {
+		return errors.New("非法路径")
+	}
+	path, err := url.PathUnescape(rawPath)
+	if err != nil || strings.Contains(path, "..") || !strings.HasPrefix(path, "/") ||
+		strings.ContainsAny(path, "%?#\\;") || strings.Contains(path, "//") || hasControl(path) {
 		return errors.New("非法路径")
 	}
 	if !contains(s.Methods, method) {
@@ -264,8 +427,8 @@ func checkPath(kind string, s Scope, method, path string) error {
 		if !contains(s.Namespaces, m[1]) {
 			return fmt.Errorf("命名空间 %s 不在租约范围内", m[1])
 		}
-		if strings.HasPrefix(m[2], "/secrets") {
-			return errors.New("不允许读取 Secret")
+		if err := deniedK8sSubresource(m[2]); err != nil {
+			return err
 		}
 	case "prometheus":
 		if !promPaths[path] {
@@ -278,6 +441,46 @@ func checkPath(kind string, s Scope, method, path string) error {
 		}
 	default:
 		return errors.New("未知连接类型")
+	}
+	return nil
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// k8sDeniedSubresources are subresources that mint credentials or open interactive/proxy
+// channels into workloads; a lease may never reach them regardless of method.
+var k8sDeniedSubresources = map[string]string{
+	"exec":        "不允许 exec 进入容器",
+	"attach":      "不允许 attach 到容器",
+	"portforward": "不允许端口转发",
+	"proxy":       "不允许经 API Server 代理访问",
+	"token":       "不允许签发 ServiceAccount 令牌",
+}
+
+// deniedK8sSubresource checks the part of a namespaced path after /namespaces/<ns>.
+func deniedK8sSubresource(rest string) error {
+	segs := strings.Split(strings.Trim(rest, "/"), "/")
+	for i, seg := range segs {
+		seg = strings.ToLower(seg)
+		if seg == "." {
+			return errors.New("非法路径")
+		}
+		if i == 0 && seg == "secrets" {
+			return errors.New("不允许读取 Secret")
+		}
+		// resource/name/subresource: anything after the resource name position is a subresource.
+		if i >= 2 {
+			if reason, bad := k8sDeniedSubresources[seg]; bad {
+				return errors.New(reason)
+			}
+		}
 	}
 	return nil
 }
@@ -465,8 +668,10 @@ func (b *Broker) gitArchive(w http.ResponseWriter, r *http.Request) error {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 	globals := []string{"-c", "credential.helper=", "-c", "core.hooksPath=/dev/null"}
+	env := gitEnv(dir, c.Secret)
+	redact := []string{c.Secret}
 	if c.Secret != "" {
-		globals = append(globals, "-c", "http.extraHeader=Authorization: Basic "+basic("x-access-token", c.Secret))
+		redact = append(redact, basic("x-access-token", c.Secret))
 	}
 	args := append(append([]string{}, globals...), "clone", "--quiet", "--no-tags", "--depth", "50")
 	if req.Ref != "" && !strings.HasPrefix(req.Ref, "refs/pull/") {
@@ -474,20 +679,20 @@ func (b *Broker) gitArchive(w http.ResponseWriter, r *http.Request) error {
 	}
 	args = append(args, "--", strings.TrimRight(base, "/")+"/"+req.Repo+".git", repoDir)
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "HOME=" + dir, "PATH=" + os.Getenv("PATH")}
+	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return httpx.Errf(http.StatusBadGateway, "clone_failed", "检出失败: %s", sanitize(string(out), c.Secret))
+		return httpx.Errf(http.StatusBadGateway, "clone_failed", "检出失败: %s", sanitize(string(out), redact...))
 	}
 	if strings.HasPrefix(req.Ref, "refs/pull/") {
 		fetch := exec.CommandContext(ctx, "git", append(append([]string{}, globals...), "-C", repoDir, "fetch", "--quiet", "--depth", "50", "origin", req.Ref+":pr")...)
 		fetch.Env = cmd.Env
 		if out, err := fetch.CombinedOutput(); err != nil {
-			return httpx.Errf(http.StatusBadGateway, "fetch_failed", "获取 PR 失败: %s", sanitize(string(out), c.Secret))
+			return httpx.Errf(http.StatusBadGateway, "fetch_failed", "获取 PR 失败: %s", sanitize(string(out), redact...))
 		}
 		co := exec.CommandContext(ctx, "git", "-C", repoDir, "checkout", "--quiet", "pr")
 		co.Env = cmd.Env
 		if out, err := co.CombinedOutput(); err != nil {
-			return httpx.Errf(http.StatusBadGateway, "checkout_failed", "%s", sanitize(string(out), c.Secret))
+			return httpx.Errf(http.StatusBadGateway, "checkout_failed", "%s", sanitize(string(out), redact...))
 		}
 	}
 	w.Header().Set("Content-Type", "application/x-tar")
@@ -507,9 +712,23 @@ func basic(user, pass string) string {
 	return strings.TrimPrefix(req.Header.Get("Authorization"), "Basic ")
 }
 
-func sanitize(s, secret string) string {
+// gitEnv builds the git child environment. The credential travels as an http.extraHeader
+// via GIT_CONFIG_COUNT/KEY/VALUE (git >= 2.31) so it never appears in the process argv (ps).
+func gitEnv(home, secret string) []string {
+	env := []string{"GIT_TERMINAL_PROMPT=0", "HOME=" + home, "PATH=" + os.Getenv("PATH")}
 	if secret != "" {
-		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic("x-access-token", secret))
+	}
+	return env
+}
+
+// sanitize redacts every given secret form (raw token and its Basic/base64 encoding) and truncates.
+func sanitize(s string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
 	}
 	if len(s) > 2000 {
 		s = s[:2000]
