@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -53,6 +54,7 @@ const usage = `用法: warden <命令> [参数]
   user reset-password -username u  生成临时密码（下次登录强制修改），并吊销其会话与令牌
   user disable|enable -username u  禁用/启用账号（禁用同时吊销会话、令牌与其发起的执行授权）
   token -username u [-name n] [-days 90]     为 MCP/自动化客户端签发 API 令牌
+  model-config reencrypt           用 WARDEN_MODEL_CONFIG_KEY 加密数据库中明文保存的模型 API Key
   connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-env VAR] [-config '{...}']
 `
 
@@ -104,6 +106,8 @@ func main() {
 		err = runToken(ctx, os.Args[2:])
 	case "connection":
 		err = runConnection(ctx, os.Args[2:])
+	case "model-config":
+		err = runModelConfig(ctx, os.Args[2:], os.Stdout)
 	default:
 		fmt.Print(usage)
 		os.Exit(2)
@@ -151,9 +155,20 @@ func runCore(ctx context.Context) error {
 		return err
 	}
 	models := modelgw.New(pool, providers)
+	if err := models.VerifyCredentialProtection(ctx); err != nil {
+		return fmt.Errorf("模型凭据保护检查失败: %w", err)
+	}
 	if err := models.LoadActiveConfig(ctx); err != nil {
 		return fmt.Errorf("load model config: %w", err)
 	}
+	pollEvery := modelgw.DefaultConfigPollInterval
+	if v := os.Getenv("WARDEN_MODEL_CONFIG_POLL_INTERVAL"); v != "" {
+		if pollEvery, err = time.ParseDuration(v); err != nil || pollEvery < 100*time.Millisecond || pollEvery > 10*time.Minute {
+			return fmt.Errorf("invalid WARDEN_MODEL_CONFIG_POLL_INTERVAL")
+		}
+	}
+	go models.WatchConfig(ctx, pollEvery)
+	go models.RunReservationReaper(ctx, 30*time.Second)
 	if models.Offline() {
 		slog.Warn("WARDEN_MODELS 未配置，使用内置离线确定性模型")
 	}
@@ -424,5 +439,22 @@ func runConnection(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println("ok")
+	return nil
+}
+
+func runModelConfig(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) != 1 || args[0] != "reencrypt" {
+		return fmt.Errorf("用法: warden model-config reencrypt")
+	}
+	pool, err := openDB(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	n, err := modelgw.ReencryptStoredCredentials(ctx, pool, "system:cli")
+	if err != nil {
+		return fmt.Errorf("加密迁移失败: %w", err)
+	}
+	fmt.Fprintf(out, "已加密 %d 行明文模型凭据\n", n)
 	return nil
 }
