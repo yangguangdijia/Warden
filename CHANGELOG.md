@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 沙箱卷身份核验失败自动隔离：预热池领用核验失败时，该预热实例标记为 `quarantined`（写审计 `sandbox.volume.identity_mismatch`，带原因），保留可疑卷用于取证并停止其容器，随后为本次请求透明新建一个全新沙箱（新 nonce、新卷，每请求最多重建 1 次，新建失败走创建失败清理）；同一任务幂等重领核验失败时不替换沙箱，隔离后返回 409 `sandbox_quarantined`，网关将该沙箱记为失败（`destroy_reason=quarantined`），由上层决定失败或重新审批。对账报告新增 `QuarantinedClaims` 与 `Quarantined` 列表；新增 `POST /api/sandboxes/{id}/purge`（仅 admin/security，需 `confirm=true`，写审计）在管理员确认后释放隔离资源。领用核验改为按 ID 查询单个容器，不再列出全部容器。新增迁移 `018_sandbox_quarantine.sql`。
 - 执行授权闭环：独立评审人批准方案后，在同一事务内签发执行授权（ExecutionGrant）并创建任务；授权绑定方案版本、摘要、Bot 版本、步骤白名单、目标范围、有效期和执行次数。
 - 执行授权的查询与撤销接口：`GET /api/v3/grants/{id}`、`POST /api/v3/grants/{id}/revoke`。
 - 需求评审支持批准；Web 新增整案指挥台，可查看待审方案、从通知打开精确修订版本并批准、退回或拒绝。

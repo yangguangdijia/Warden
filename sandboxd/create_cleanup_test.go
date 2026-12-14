@@ -14,7 +14,6 @@ import (
 
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
-	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
 // memStore is an in-memory ownership store with failure injection.
@@ -23,6 +22,7 @@ type memStore struct {
 	mu                             sync.Mutex
 	rows                           map[string]ownershipRecord
 	failComplete, failFailCreating error
+	failQuarantine                 error
 	audits                         []audit.Entry
 	sandboxes                      map[string]bool
 }
@@ -144,6 +144,36 @@ func (m *memStore) RecordAudit(_ context.Context, e audit.Entry) error {
 	m.audits = append(m.audits, e)
 	return nil
 }
+func (m *memStore) Quarantine(_ context.Context, _, uid, daemon string, release bool, reason string, e audit.Entry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failQuarantine != nil {
+		return m.failQuarantine
+	}
+	r, ok := m.rows[uid]
+	if !ok || (r.State != "pooled" && r.State != "claimed") {
+		return fmt.Errorf("not eligible for quarantine")
+	}
+	now := time.Now()
+	r.State, r.OwnerDaemonID, r.QuarantineReason, r.QuarantinedAt = "quarantined", daemon, reason, &now
+	if release {
+		r.SandboxID = ""
+	}
+	m.rows[uid] = r
+	m.audits = append(m.audits, e)
+	return nil
+}
+func (m *memStore) BeginPurge(_ context.Context, _, uid, daemon string, e audit.Entry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.rows[uid]
+	if !ok || r.State != "quarantined" {
+		return fmt.Errorf("not quarantined")
+	}
+	r.State, r.OwnerDaemonID, r.SandboxID, r.DeleteAudit, r.DeleteRetryable = "destroying", daemon, "", &e, false
+	m.rows[uid] = r
+	return nil
+}
 func (m *memStore) only(t *testing.T) ownershipRecord {
 	t.Helper()
 	m.mu.Lock()
@@ -254,6 +284,30 @@ func (d *memDocker) listContainers(context.Context) ([]dockerContainer, error) {
 		out = append(out, c)
 	}
 	return out, nil
+}
+func (d *memDocker) inspectContainer(_ context.Context, id string) (dockerContainer, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.record("inspectContainer"); err != nil {
+		return dockerContainer{}, err
+	}
+	c, ok := d.containers[id]
+	if !ok {
+		return dockerContainer{}, &dockerHTTPError{status: http.StatusNotFound}
+	}
+	return c, nil
+}
+func (d *memDocker) kill(_ context.Context, id string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.record("kill"); err != nil {
+		return err
+	}
+	if c, ok := d.containers[id]; ok {
+		c.State = "exited"
+		d.containers[id] = c
+	}
+	return nil
 }
 func (d *memDocker) listVolumes(context.Context) ([]dockerVolume, error) {
 	d.mu.Lock()
@@ -414,45 +468,6 @@ func claimRequest(t *testing.T, s *Server) error {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"sandboxId":"sbx-1","taskId":"task","botId":"bot","image":"image"}`))
 	return s.create(w, req)
-}
-
-func TestWarmClaimRefusesUnprovenVolume(t *testing.T) {
-	cases := map[string]func(d *memDocker){
-		"volume labels": func(d *memDocker) {
-			d.volumes["vol-uid"] = dockerVolume{Name: "vol-uid", Labels: reconcileLabels("someone-else")}
-		},
-		"volume missing": func(d *memDocker) { delete(d.volumes, "vol-uid") },
-		"mount": func(d *memDocker) {
-			c := d.containers["docker"]
-			c.Mounts = workspaceMounts("vol-other")
-			d.containers["docker"] = c
-		},
-	}
-	for name, tamper := range cases {
-		t.Run(name, func(t *testing.T) {
-			st, d := newMemStore(), newMemDocker()
-			st.rows["uid"] = ownershipRecord{ContainerUID: "uid", EngineID: "engine", OwnerDaemonID: "now", DockerContainerID: "docker", VolumeName: "vol-uid", Image: "image", State: "pooled", Limits: DefaultLimits}
-			d.containers["docker"] = dockerContainer{ID: "docker", State: "running", Labels: reconcileLabels("uid"), Mounts: workspaceMounts("vol-uid")}
-			d.volumes["vol-uid"] = dockerVolume{Name: "vol-uid", Labels: reconcileLabels("uid")}
-			tamper(d)
-			s := newCleanupServer(st, d)
-			err := claimRequest(t, s)
-			var he *httpx.Error
-			if !errors.As(err, &he) || he.Code != "volume_identity_mismatch" {
-				t.Fatalf("err=%#v", err)
-			}
-			if s.boxes["sbx-1"] != nil || d.called("removeVolume") || d.called("remove") {
-				t.Fatalf("published or destroyed: boxes=%v calls=%v", s.boxes, d.calls)
-			}
-			if len(st.audits) != 1 || st.audits[0].Action != volumeMismatchAction || st.audits[0].Target != "sandbox:sbx-1" {
-				t.Fatalf("audits=%+v", st.audits)
-			}
-			// A retry of the same claim is refused again rather than mounted.
-			if err := claimRequest(t, s); !errors.As(err, &he) || s.boxes["sbx-1"] != nil {
-				t.Fatalf("retry err=%v", err)
-			}
-		})
-	}
 }
 
 func TestWarmClaimProvenVolumePublished(t *testing.T) {

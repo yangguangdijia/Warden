@@ -87,6 +87,9 @@ func (*lifecycleDocker) exec(context.Context, string, []string, time.Duration, i
 func (*lifecycleDocker) engineInfo(context.Context) (string, error)                { return "engine", nil }
 func (*lifecycleDocker) listContainers(context.Context) ([]dockerContainer, error) { return nil, nil }
 func (*lifecycleDocker) listVolumes(context.Context) ([]dockerVolume, error)       { return nil, nil }
+func (*lifecycleDocker) inspectContainer(context.Context, string) (dockerContainer, error) {
+	return dockerContainer{}, &dockerHTTPError{status: 404}
+}
 
 func TestLifecycleWriteAheadAndLabels(t *testing.T) {
 	var events []string

@@ -87,27 +87,28 @@ func verifyVolume(ctx context.Context, d dockerClient, r ownershipRecord, engine
 
 // verifyClaimIdentity is required before an existing container is handed out:
 // the volume must carry the record's nonce and the container must mount it.
+// Only the recorded container is inspected; the engine inventory is not listed.
 func (s *Server) verifyClaimIdentity(ctx context.Context, r ownershipRecord) error {
 	if err := verifyVolume(ctx, s.client, r, s.engineID); err != nil {
 		return err
 	}
-	containers, err := s.client.listContainers(ctx)
+	if r.DockerContainerID == "" {
+		return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: "record has no container"}
+	}
+	c, err := s.client.inspectContainer(ctx, r.DockerContainerID)
+	if IsDockerNotFound(err) {
+		return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: "container not found"}
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect container %s: %w", r.DockerContainerID, err)
 	}
-	for _, c := range containers {
-		if c.ID != r.DockerContainerID {
-			continue
-		}
-		if !containerOwned(c, r, s.engineID) {
-			return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: "container labels do not match ownership record"}
-		}
-		if name, ok := workspaceMount(c); !ok || name != r.VolumeName {
-			return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: fmt.Sprintf("container mounts %q at /workspace", name)}
-		}
-		return nil
+	if c.ID != r.DockerContainerID || !containerOwned(c, r, s.engineID) {
+		return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: "container labels do not match ownership record"}
 	}
-	return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: "container not found"}
+	if name, ok := workspaceMount(c); !ok || name != r.VolumeName {
+		return &errVolumeIdentity{volume: r.VolumeName, uid: r.ContainerUID, reason: fmt.Sprintf("container mounts %q at /workspace", name)}
+	}
+	return nil
 }
 
 // reportVolumeMismatch logs and, when the store supports it, audits a refused mount.

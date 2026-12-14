@@ -15,7 +15,11 @@ type ReconcileReport struct {
 	Reaped, ReapedDeadPool, Adopted                                                                       int
 	CleanedFailedCreates, MissingRuntime                                                                  int
 	QuarantinedUnconfirmed, QuarantinedUnknown, QuarantinedLegacy, QuarantinedForeign, QuarantinedVolumes int
-	Errors                                                                                                []error
+	// QuarantinedClaims counts resources quarantined after a failed volume
+	// identity check at claim time; Quarantined lists them for the purge path.
+	QuarantinedClaims int
+	Quarantined       []QuarantinedResource
+	Errors            []error
 }
 
 type reconciliationEngine struct {
@@ -83,6 +87,17 @@ func (e *reconciliationEngine) run(ctx context.Context) (ReconcileReport, error)
 	// resources are discovered by nonce label because the recorded container
 	// ID may be empty.
 	handled := map[string]bool{}
+	// Claim-time quarantines keep their container and volume untouched until
+	// an administrator purges them; reconciliation only reports them.
+	for uid, rec := range snapshot.Containers {
+		if rec.EngineID != e.engineID || rec.State != "quarantined" {
+			continue
+		}
+		handled[uid] = true
+		processedVolume[rec.VolumeName] = true
+		report.QuarantinedClaims++
+		report.Quarantined = append(report.Quarantined, QuarantinedResource{ContainerUID: uid, SandboxID: rec.SandboxID, ContainerID: rec.DockerContainerID, Volume: rec.VolumeName, Reason: rec.QuarantineReason, Since: rec.QuarantinedAt})
+	}
 	for uid, rec := range snapshot.Containers {
 		if !failedCreation(rec, e.engineID, e.daemonID) {
 			continue
@@ -485,7 +500,7 @@ func (s *Server) reconcile(ctx context.Context) (ReconcileReport, error) {
 			return nil
 		}}
 	report, err := e.run(ctx)
-	if report.QuarantinedUnconfirmed+report.QuarantinedUnknown+report.QuarantinedLegacy+report.QuarantinedForeign+report.QuarantinedVolumes+report.MissingRuntime > 0 {
+	if report.QuarantinedUnconfirmed+report.QuarantinedUnknown+report.QuarantinedLegacy+report.QuarantinedForeign+report.QuarantinedVolumes+report.QuarantinedClaims+report.MissingRuntime > 0 {
 		slog.Warn("sandbox resources quarantined", "report", report)
 	}
 	return report, err

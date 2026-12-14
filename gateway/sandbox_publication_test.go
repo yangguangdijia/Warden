@@ -101,6 +101,7 @@ func TestPublicationProtocolFakeDB(t *testing.T) {
 		{name: "timeout", claimErr: context.DeadlineExceeded, wantStatus: "claiming", wantErr: true},
 		{name: "EOF", claimErr: io.EOF, wantStatus: "claiming", wantErr: true},
 		{name: "server error", claimErr: httpx.Errf(503, "internal", "failed"), wantStatus: "claiming", wantErr: true},
+		{name: "quarantined", claimErr: httpx.Errf(http.StatusConflict, "sandbox_quarantined", "held"), wantStatus: "failed", wantErr: true},
 		{name: "unknown 4xx", claimErr: httpx.Errf(409, "conflict", "uncertain"), wantStatus: "claiming", wantErr: true},
 		{name: "update failure", updateErr: errors.New("update failed"), wantStatus: "claiming", wantFinish: true, wantErr: true},
 		{name: "insert failure", insertErr: errors.New("insert failed"), wantErr: true}, {name: "terminal before insert", terminal: true, wantErr: true},
@@ -181,5 +182,15 @@ func TestPublicationRetryReusesIdentity(t *testing.T) {
 	}
 	if len(d.calls) != 2 || d.calls[0] != "insert" || d.calls[1] != "running" {
 		t.Fatalf("unexpected writes %v", d.calls)
+	}
+}
+
+func TestRetryClaimQuarantinedSurfacesCode(t *testing.T) {
+	d := &publicationDB{id: "sbx-q", status: "claiming"}
+	p := &publicationProvider{db: d, claimErr: httpx.Errf(http.StatusConflict, "sandbox_quarantined", "held")}
+	_, err := claimPublishedSandbox(context.Background(), d, p, &taskCtx{ID: "task", BotID: "bot", Image: "img"}, "sbx-q", true)
+	var he *httpx.Error
+	if !errors.As(err, &he) || he.Code != "sandbox_quarantined" || d.status != "failed" {
+		t.Fatalf("err=%v status=%s", err, d.status)
 	}
 }

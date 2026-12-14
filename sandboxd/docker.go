@@ -30,6 +30,7 @@ type dockerClient interface {
 	exec(context.Context, string, []string, time.Duration, int) (*execOutput, error)
 	engineInfo(context.Context) (string, error)
 	listContainers(context.Context) ([]dockerContainer, error)
+	inspectContainer(context.Context, string) (dockerContainer, error)
 	listVolumes(context.Context) ([]dockerVolume, error)
 }
 
@@ -160,6 +161,29 @@ func (d *docker) listContainers(ctx context.Context) ([]dockerContainer, error) 
 		result = append(result, dockerContainer{ID: entry.ID, State: entry.State, Created: time.Unix(entry.Created, 0), Labels: entry.Labels, Mounts: entry.Mounts})
 	}
 	return result, nil
+}
+
+// inspectContainer reads one container by ID, including its labels and mounts.
+func (d *docker) inspectContainer(ctx context.Context, id string) (dockerContainer, error) {
+	if id == "" {
+		return dockerContainer{}, &dockerHTTPError{status: http.StatusNotFound}
+	}
+	var out struct {
+		ID      string `json:"Id"`
+		Created string `json:"Created"`
+		State   struct {
+			Status string `json:"Status"`
+		} `json:"State"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		Mounts []dockerMount `json:"Mounts"`
+	}
+	if err := d.json(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil, &out); err != nil {
+		return dockerContainer{}, err
+	}
+	created, _ := time.Parse(time.RFC3339Nano, out.Created)
+	return dockerContainer{ID: out.ID, State: out.State.Status, Created: created, Labels: out.Config.Labels, Mounts: out.Mounts}, nil
 }
 
 func (d *docker) listVolumes(ctx context.Context) ([]dockerVolume, error) {
