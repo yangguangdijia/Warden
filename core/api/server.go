@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
 	"github.com/yangguangdijia/warden/core/tasks"
+	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/core/watch"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -41,7 +43,12 @@ type Server struct {
 	gate         *grants.Gate
 	secureCookie bool
 	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
+	bootstrap    *users.BootstrapConfig
 }
+
+// SetBootstrap lets the API remove the generated first-run password file once
+// the bootstrap admin has set their own password.
+func (s *Server) SetBootstrap(c users.BootstrapConfig) { s.bootstrap = &c }
 
 // New builds the API server with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
@@ -148,7 +155,7 @@ func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
 	s.planRoutes(api)
 	s.shadowRoutes(api)
-	api.Handle("GET /api/me", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error { return ok(w, u) }))
+	s.userRoutes(api)
 	api.Handle("GET /api/overview", h(s.overview))
 	api.Handle("GET /api/roles", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		list, err := roles.List(r.Context(), s.pool)
@@ -564,6 +571,9 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 	}
 	if immediateStop {
 		_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "stopped"}, nil)
+	} else if (req.Action == "stop" || req.Action == "pause") && s.gw != nil {
+		// Running task: freeze in-flight tool calls now instead of waiting for the next harness turn.
+		_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
 	}
 	if req.Action == "resume" {
 		if err := s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/thaw", nil, nil); err != nil {
@@ -672,6 +682,10 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 			return httpx.Errf(http.StatusForbidden, "forbidden", "全局急停需要管理员或安全角色")
 		}
 	case "team":
+		req.Target = strings.TrimSpace(req.Target)
+		if req.Target == "" {
+			return httpx.Errf(http.StatusBadRequest, "bad_target", "请指定团队")
+		}
 		if !u.Has("admin") && !u.Has("security") && u.Team != req.Target {
 			return httpx.Errf(http.StatusForbidden, "forbidden", "只能急停自己团队")
 		}
@@ -687,9 +701,16 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 	default:
 		return httpx.Errf(http.StatusBadRequest, "bad_scope", "scope 只能是 global/team/bot")
 	}
-	stopped := []string{}
+	// Anyone allowed to pull a stop may pull it; only admin or security may release one.
+	if !req.Active && !u.Has("admin") && !u.Has("security") {
+		return httpx.Errf(http.StatusForbidden, "forbidden", "解除急停需要管理员或安全角色")
+	}
+	stopped, failed := []string{}, []string{}
 	revokedGrants := []string{}
 	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := grants.LockEStopExclusive(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO estops(scope, target, active, reason, actor) VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (scope, target) DO UPDATE SET active=$3, reason=$4, actor=$5, updated_at=now()`, req.Scope, req.Target, req.Active, req.Reason, u.Username); err != nil {
 			return err
@@ -701,7 +722,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 				return err
 			}
 			rows, err := tx.Query(ctx, `UPDATE tasks t SET control='stop' FROM bots b WHERE b.id=t.bot_id AND t.status IN ('blocked','queued','planning','running','waiting_approval','paused')
-				AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND b.team=$2)) RETURNING t.id::text`, req.Scope, req.Target)
+				AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND $2<>'' AND b.team=$2)) RETURNING t.id::text`, req.Scope, req.Target)
 			if err != nil {
 				return err
 			}
@@ -720,6 +741,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 			if s.gw != nil {
 				_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/freeze", nil, nil)
 			}
+			// The stop is committed; finish every task even if one receipt fails.
 			if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 				result, err := tx.Exec(ctx, `UPDATE tasks SET status='stopped', error='急停', finished_at=now(), lease_until=NULL WHERE id=$1 AND status IN ('blocked','queued','waiting_approval','paused')`, id)
 				if err != nil || result.RowsAffected() == 0 {
@@ -728,14 +750,19 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 				_, err = tasks.Delivery(ctx, tx, id, "stopped")
 				return err
 			}); err != nil {
-				return err
+				slog.Error("estop: stop task", "task", id, "err", err)
+				failed = append(failed, id)
 			}
 			if s.gw != nil {
 				_ = s.gw.Do(ctx, "POST", "/v1/tasks/"+id+"/finish", map[string]any{"reason": "estop"}, nil)
 			}
 		}
 	}
-	return ok(w, map[string]any{"ok": true, "stoppedTasks": len(stopped), "revokedGrants": len(revokedGrants)})
+	if len(failed) > 0 {
+		_ = audit.Record(ctx, s.pool, audit.Entry{Actor: "user:" + u.Username, Action: "estop.partial", Target: req.Scope + ":" + req.Target,
+			Detail: map[string]any{"failedTasks": failed}})
+	}
+	return ok(w, map[string]any{"ok": true, "stoppedTasks": len(stopped), "revokedGrants": len(revokedGrants), "failedTasks": len(failed)})
 }
 
 // json helper used by MCP.

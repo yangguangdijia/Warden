@@ -29,6 +29,23 @@ type PGStore struct {
 	Gate *Gate
 }
 
+// EStopLock is the advisory lock that orders emergency stops against tool
+// authorization: an estop takes it exclusively, Authorize takes it shared, so
+// no authorization can commit "not stopped" after an estop has started.
+const EStopLock = 727003
+
+// LockEStopShared takes the shared estop lock for the rest of tx.
+func LockEStopShared(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, EStopLock)
+	return err
+}
+
+// LockEStopExclusive takes the exclusive estop lock for the rest of tx.
+func LockEStopExclusive(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, EStopLock)
+	return err
+}
+
 // ActiveEStop returns the active emergency stop reason matching global, bot, or team scope.
 func ActiveEStop(ctx context.Context, q db.Querier, botID, team string) (string, error) {
 	var reason string
@@ -204,6 +221,9 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 		}
 		if req.Now.IsZero() {
 			req.Now = now.UTC()
+		}
+		if err := LockEStopShared(ctx, tx); err != nil {
+			return err
 		}
 		stop, err := ActiveEStop(ctx, tx, req.BotID, req.Team)
 		if err != nil {
@@ -400,8 +420,19 @@ func (s *PGStore) Revoke(ctx context.Context, req RevokeRequest) (*ExecutionGran
 func RevokeByEStopTx(ctx context.Context, tx pgx.Tx, scope, target, actor, reason string) ([]string, error) {
 	rows, err := tx.Query(ctx, `UPDATE execution_grants g SET status='revoked', revoked_at=now(), revoked_by=$3, revoke_reason=$4
 		FROM bots b WHERE b.id=g.bot_id AND g.status IN ('issued','active')
-		AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND b.team=$2))
+		AND ($1='global' OR ($1='bot' AND b.id::text=$2) OR ($1='team' AND $2<>'' AND b.team=$2))
 		RETURNING g.id::text`, scope, target, actor, "急停联动撤销："+reason)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// RevokeByRequesterTx revokes every live grant requested by a user, used when
+// the account is disabled so its approved work cannot keep executing.
+func RevokeByRequesterTx(ctx context.Context, tx pgx.Tx, userID, actor, reason string) ([]string, error) {
+	rows, err := tx.Query(ctx, `UPDATE execution_grants SET status='revoked', revoked_at=now(), revoked_by=$2, revoke_reason=$3
+		WHERE requested_by=$1 AND status IN ('issued','active') RETURNING id::text`, userID, actor, reason)
 	if err != nil {
 		return nil, err
 	}

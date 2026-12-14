@@ -158,18 +158,18 @@ type subject struct {
 }
 
 type taskCtx struct {
-	ShadowPeriod                                             *string
-	CurrentVersion                                           int
-	ID, BotID, BotName, Team, Status, BotStatus, Role, Image string
-	MissionID, Input, Title, SignalID, GrantID               string
-	Depth                                                    int
-	TrustCap                                                 *int
-	ScopeCap                                                 *charter.Scope
-	Context                                                  []tasks.Ref
-	IntentInput                                              *string
-	BotVersion, Trust                                        int
-	Charter                                                  *charter.Charter
-	Owner, Requester                                         subject
+	ShadowPeriod                                                      *string
+	CurrentVersion                                                    int
+	ID, BotID, BotName, Team, Status, Control, BotStatus, Role, Image string
+	MissionID, Input, Title, SignalID, GrantID                        string
+	Depth                                                             int
+	TrustCap                                                          *int
+	ScopeCap                                                          *charter.Scope
+	Context                                                           []tasks.Ref
+	IntentInput                                                       *string
+	BotVersion, Trust                                                 int
+	Charter                                                           *charter.Charter
+	Owner, Requester                                                  subject
 }
 
 func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
@@ -182,7 +182,7 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 	var scopeCap, refs []byte
 	var roleSpec map[string]any
 	err := g.pool.QueryRow(ctx, `
-		SELECT t.status, t.bot_id, t.bot_version, b.name, b.team, b.status, b.trust_level, b.role, c.yaml,
+		SELECT t.status, t.control, t.bot_id, t.bot_version, b.name, b.team, b.status, b.trust_level, b.role, c.yaml,
 		       o.id, o.username, o.scopes, u.id, u.username, u.scopes, r.spec, coalesce(t.mission_id::text,''), t.input, t.title, coalesce(t.signal_id::text,''), coalesce(t.grant_id::text,''), t.depth, t.trust_cap, t.scope_cap, t.context, t.intent_input
 		       , sp.id, b.current_version
 		FROM tasks t JOIN bots b ON b.id=t.bot_id
@@ -191,7 +191,7 @@ func (g *Gateway) loadTask(ctx context.Context, id string) (*taskCtx, error) {
 		JOIN charters c ON c.id=v.charter_id
 		JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=t.requested_by
 		JOIN roles r ON r.name=b.role
-		WHERE t.id=$1`, id).Scan(&t.Status, &t.BotID, &t.BotVersion, &t.BotName, &t.Team, &t.BotStatus, &t.Trust, &t.Role, &yaml,
+		WHERE t.id=$1`, id).Scan(&t.Status, &t.Control, &t.BotID, &t.BotVersion, &t.BotName, &t.Team, &t.BotStatus, &t.Trust, &t.Role, &yaml,
 		&t.Owner.ID, &t.Owner.Name, &ownerScopes, &t.Requester.ID, &t.Requester.Name, &reqScopes, &roleSpec, &t.MissionID, &t.Input, &t.Title, &t.SignalID, &t.GrantID, &t.Depth, &t.TrustCap, &scopeCap, &refs, &t.IntentInput, &t.ShadowPeriod, &t.CurrentVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "task_not_found", "任务 %s 不存在", id)
@@ -333,6 +333,9 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 	case "running", "waiting_approval", "planning":
 	default:
 		return nil, httpx.Errf(http.StatusConflict, "task_not_running", "任务状态为 %s，不能调用工具", t.Status)
+	}
+	if t.Control == "stop" || t.Control == "pause" {
+		return nil, httpx.Errf(http.StatusConflict, "task_control", "任务已被人工%s，不能调用工具", map[string]string{"stop": "终止", "pause": "暂停"}[t.Control])
 	}
 	tool := g.tools[req.Tool]
 	res := &InvokeResult{ToolCallID: ids.UUID()}
