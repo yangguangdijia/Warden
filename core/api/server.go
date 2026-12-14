@@ -17,6 +17,7 @@ import (
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
+	"github.com/yangguangdijia/warden/core/memory"
 	"github.com/yangguangdijia/warden/core/metrics"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
@@ -39,6 +40,7 @@ type Server struct {
 	metrics      *metrics.Service
 	gate         *grants.Gate
 	secureCookie bool
+	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
 }
 
 // New builds the API server with a fail-closed execution gate by default.
@@ -53,6 +55,11 @@ func (s *Server) WithExecutionGate(gate *grants.Gate) *Server {
 	}
 	s.gate = gate
 	return s
+}
+
+// SetMemoryRecall installs the optional semantic recall provider before serving requests.
+func (s *Server) SetMemoryRecall(recall func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)) {
+	s.mem0Recall = recall
 }
 
 // rows runs a query and returns each row as a JSON-friendly map.
@@ -263,6 +270,7 @@ func (s *Server) Handler() http.Handler {
 		return ok(w, map[string]any{"estops": list})
 	}))
 	s.missionRoutes(api)
+	s.memoryRoutes(api)
 	s.skillRoutes(api)
 	s.inboxRoutes(api)
 	s.scheduleRoutes(api)
