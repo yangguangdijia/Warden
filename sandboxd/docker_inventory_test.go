@@ -85,3 +85,23 @@ func TestDockerInventoryErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestDockerInspectVolume(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.43/volumes/vol-1":
+			fmt.Fprint(w, `{"Name":"vol-1","CreatedAt":"2023-11-14T22:13:20Z","Labels":{"io.warden.container_uid":"ctr-1"}}`)
+		default:
+			http.Error(w, `{"message":"no such volume"}`, http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	d := &docker{http: &http.Client{Transport: rewriteTransport{base: server.URL}}}
+	v, err := d.inspectVolume(context.Background(), "vol-1")
+	if err != nil || v.Name != "vol-1" || v.Labels["io.warden.container_uid"] != "ctr-1" || v.Created.IsZero() {
+		t.Fatalf("volume=%+v err=%v", v, err)
+	}
+	if _, err = d.inspectVolume(context.Background(), "missing"); !IsDockerNotFound(err) {
+		t.Fatalf("missing volume err=%v", err)
+	}
+}

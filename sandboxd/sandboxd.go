@@ -4,6 +4,7 @@ package sandboxd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -190,23 +191,41 @@ func (s *Server) newContainer(ctx context.Context, image string, l Limits, sandb
 		return nil, err
 	}
 	labels := map[string]string{labelKey: "1", "io.warden.schema": "v2", "io.warden.engine_id": s.engineID, "io.warden.daemon_id": s.daemonID, "io.warden.container_uid": uid, "io.warden.volume": name}
-	// A failed or canceled Docker request can complete later; leave its record quarantined.
-	if err := s.client.createVolume(ctx, name, labels); err != nil {
-		return nil, err
+	// Every failure after the write-ahead row exists is cleaned up
+	// deterministically: resources carrying this nonce are removed and the row
+	// is finalized, or left for reconciliation when cleanup cannot finish.
+	var id string
+	fail := func(stage string, err error) (*ownershipRecord, error) {
+		if cleanErr := s.failCreate(ctx, *rec, id, stage, err); cleanErr != nil {
+			return nil, errors.Join(fmt.Errorf("sandbox %s: %w", stage, err), fmt.Errorf("cleanup: %w", cleanErr))
+		}
+		return nil, fmt.Errorf("sandbox %s: %w", stage, err)
 	}
-	id, err := s.client.create(ctx, name, containerSpec(image, name, l, labels))
+	if err := s.client.createVolume(ctx, name, labels); err != nil {
+		return fail("create volume", err)
+	}
+	// Docker returns an existing volume for a duplicate name, so the labels
+	// are verified before the volume is mounted.
+	if err := verifyVolume(ctx, s.client, *rec, s.engineID); err != nil {
+		if isVolumeIdentityError(err) {
+			s.reportVolumeMismatch(ctx, *rec, err)
+		}
+		return fail("verify volume", err)
+	}
+	var err error
+	id, err = s.client.create(ctx, name, containerSpec(image, name, l, labels))
 	if err != nil {
-		return nil, err
+		return fail("create container", err)
 	}
 	if err = s.client.start(ctx, id); err != nil {
-		return nil, err
+		return fail("start container", err)
 	}
 	state := "pooled"
 	if sandboxID != "" {
 		state = "claimed"
 	}
 	if err = s.store.CompleteCreating(ctx, s.engineID, uid, id, state); err != nil {
-		return nil, err
+		return fail("record ownership", err)
 	}
 	rec.DockerContainerID, rec.State = id, state
 	return rec, nil
@@ -308,6 +327,13 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 		if rec.State != "claimed" || rec.EngineID != s.engineID || rec.Image != req.Image || rec.TaskID != req.TaskID || rec.BotID != req.BotID || rec.Limits != l {
 			return fmt.Errorf("sandbox %s cannot be claimed in state %s", id, rec.State)
 		}
+		if err := s.verifyClaimIdentity(r.Context(), *rec); err != nil {
+			if isVolumeIdentityError(err) {
+				s.reportVolumeMismatch(r.Context(), *rec, err)
+				return volumeMismatchHTTP(err)
+			}
+			return err
+		}
 	} else {
 		if l == DefaultLimits {
 			rec, err = s.store.ClaimPooled(r.Context(), s.engineID, s.daemonID, req.Image, id, req.TaskID, req.BotID, l)
@@ -315,6 +341,15 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 			warm = rec != nil
+		}
+		if rec != nil {
+			if err := s.verifyClaimIdentity(r.Context(), *rec); err != nil {
+				if isVolumeIdentityError(err) {
+					s.reportVolumeMismatch(r.Context(), *rec, err)
+					return volumeMismatchHTTP(err)
+				}
+				return err
+			}
 		}
 		if rec == nil {
 			rec, err = s.newContainer(r.Context(), req.Image, l, id, req.TaskID, req.BotID)
