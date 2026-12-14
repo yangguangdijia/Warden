@@ -13,6 +13,7 @@ const sandboxIDLabel = "io.warden.sandbox_id"
 // ReconcileReport records completed actions and objects requiring manual review.
 type ReconcileReport struct {
 	Reaped, ReapedDeadPool, Adopted                                                                       int
+	CleanedFailedCreates, MissingRuntime                                                                  int
 	QuarantinedUnconfirmed, QuarantinedUnknown, QuarantinedLegacy, QuarantinedForeign, QuarantinedVolumes int
 	Errors                                                                                                []error
 }
@@ -78,10 +79,59 @@ func (e *reconciliationEngine) run(ctx context.Context) (ReconcileReport, error)
 		volByName[v.Name] = v
 	}
 	processedVolume := map[string]bool{}
+	// Incomplete creations owned by this daemon are retried first; their
+	// resources are discovered by nonce label because the recorded container
+	// ID may be empty.
+	handled := map[string]bool{}
+	for uid, rec := range snapshot.Containers {
+		if !failedCreation(rec, e.engineID, e.daemonID) {
+			continue
+		}
+		handled[uid] = true
+		processedVolume[rec.VolumeName] = true
+		key := uid
+		if rec.SandboxID != "" {
+			key = rec.SandboxID
+		}
+		unlock := e.lock(key)
+		if unlock == nil {
+			fail(fmt.Errorf("lock %s returned nil unlock", uid))
+			continue
+		}
+		fresh, er := e.store.Snapshot(ctx)
+		if er == nil && fresh == nil {
+			er = fmt.Errorf("empty ownership snapshot")
+		}
+		if er == nil {
+			if r, ok := fresh.Containers[uid]; ok && failedCreation(r, e.engineID, e.daemonID) {
+				c := createCleaner{store: e.store, docker: e.docker, engineID: e.engineID, daemonID: e.daemonID}
+				er = c.cleanup(ctx, &r, "", "reconcile", fmt.Errorf("creation did not complete"))
+				if er == nil {
+					report.CleanedFailedCreates++
+				}
+			}
+		}
+		if er != nil {
+			fail(fmt.Errorf("clean failed creation %s: %w", uid, er))
+		}
+		unlock()
+	}
+	// Records without runtime resources are reported, never rewritten: their
+	// absence alone does not prove the resources were removed by Warden.
+	for uid, rec := range snapshot.Containers {
+		if handled[uid] || rec.EngineID != e.engineID || (rec.State != "claimed" && rec.State != "pooled") || byUID[uid] != 0 {
+			continue
+		}
+		report.MissingRuntime++
+		slog.Warn("sandbox ownership record has no runtime container", "container_uid", uid, "sandbox", rec.SandboxID, "state", rec.State, "volume_present", volByName[rec.VolumeName].Name != "")
+	}
 	for _, c := range containers {
 		if err := ctx.Err(); err != nil {
 			fail(err)
 			break
+		}
+		if handled[c.Labels["io.warden.container_uid"]] {
+			continue
 		}
 		l := c.Labels
 		if l[labelKey] != "1" || l["io.warden.schema"] != "v2" {
@@ -135,6 +185,18 @@ func (e *reconciliationEngine) run(ctx context.Context) (ReconcileReport, error)
 		case "adopt":
 			if e.adopt == nil {
 				fail(fmt.Errorf("adopt callback not configured for %s", uid))
+				break
+			}
+			// An adopted sandbox becomes usable again, so its volume must be
+			// proven to carry the record's nonce and be the mounted workspace.
+			if v, ok := volByName[rec.VolumeName]; !ok || volumeOwned(v, rec, e.engineID) != nil {
+				report.QuarantinedVolumes++
+				slog.Warn("refusing adoption: volume identity not proven", "container_uid", uid, "sandbox", rec.SandboxID, "volume", rec.VolumeName)
+				break
+			}
+			if name, ok := workspaceMount(c); !ok || name != rec.VolumeName {
+				report.QuarantinedVolumes++
+				slog.Warn("refusing adoption: workspace mount does not match record", "container_uid", uid, "sandbox", rec.SandboxID, "volume", rec.VolumeName, "mounted", name)
 				break
 			}
 			changed, er := e.store.Adopt(ctx, e.engineID, uid, rec.OwnerDaemonID, e.daemonID)
@@ -234,7 +296,7 @@ func (e *reconciliationEngine) run(ctx context.Context) (ReconcileReport, error)
 	}
 	// A successful removal followed by an audit failure leaves no inventory entry.
 	for uid, rec := range snapshot.Containers {
-		if rec.State != "destroying" || rec.OwnerDaemonID != e.daemonID || !rec.DeleteRetryable || rec.DeleteAudit == nil || byUID[uid] != 0 || volByName[rec.VolumeName].Name != "" {
+		if handled[uid] || rec.State != "destroying" || rec.OwnerDaemonID != e.daemonID || !rec.DeleteRetryable || rec.DeleteAudit == nil || byUID[uid] != 0 || volByName[rec.VolumeName].Name != "" {
 			continue
 		}
 		key := uid
@@ -423,7 +485,7 @@ func (s *Server) reconcile(ctx context.Context) (ReconcileReport, error) {
 			return nil
 		}}
 	report, err := e.run(ctx)
-	if report.QuarantinedUnconfirmed+report.QuarantinedUnknown+report.QuarantinedLegacy+report.QuarantinedForeign+report.QuarantinedVolumes > 0 {
+	if report.QuarantinedUnconfirmed+report.QuarantinedUnknown+report.QuarantinedLegacy+report.QuarantinedForeign+report.QuarantinedVolumes+report.MissingRuntime > 0 {
 		slog.Warn("sandbox resources quarantined", "report", report)
 	}
 	return report, err

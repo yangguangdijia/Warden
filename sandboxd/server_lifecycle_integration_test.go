@@ -131,7 +131,7 @@ func (d *barrierDocker) listContainers(context.Context) ([]dockerContainer, erro
 	if !d.containers {
 		return nil, nil
 	}
-	return []dockerContainer{{ID: "docker", Labels: reconcileLabels("uid")}}, nil
+	return []dockerContainer{{ID: "docker", Labels: reconcileLabels("uid"), Mounts: workspaceMounts("vol-uid")}}, nil
 }
 func (d *barrierDocker) listVolumes(context.Context) ([]dockerVolume, error) {
 	d.mu.Lock()
@@ -140,6 +140,15 @@ func (d *barrierDocker) listVolumes(context.Context) ([]dockerVolume, error) {
 		return nil, nil
 	}
 	return []dockerVolume{{Name: "vol-uid", Labels: reconcileLabels("uid")}}, nil
+}
+
+func (d *barrierDocker) inspectVolume(_ context.Context, name string) (dockerVolume, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.volumes || name != "vol-uid" {
+		return dockerVolume{}, &dockerHTTPError{status: 404}
+	}
+	return dockerVolume{Name: "vol-uid", Labels: reconcileLabels("uid")}, nil
 }
 
 func TestServerFinishExtractionReconcileBarrier(t *testing.T) {
@@ -207,7 +216,7 @@ func TestServerFinishExtractionReconcileBarrier(t *testing.T) {
 
 func TestServerWarmClaimIdempotent(t *testing.T) {
 	st := &integrationStore{record: ownershipRecord{ContainerUID: "uid", EngineID: "engine", OwnerDaemonID: "now", DockerContainerID: "docker", VolumeName: "vol-uid", Image: "image", State: "pooled"}}
-	s := &Server{started: true, store: st, client: &barrierDocker{}, engineID: "engine", daemonID: "now", images: map[string]bool{"image": true}, boxes: map[string]*sandboxState{}}
+	s := &Server{started: true, store: st, client: &barrierDocker{containers: true, volumes: true}, engineID: "engine", daemonID: "now", images: map[string]bool{"image": true}, boxes: map[string]*sandboxState{}}
 	for i := 0; i < 2; i++ {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"sandboxId":"sandbox","taskId":"task","botId":"bot","image":"image"}`))

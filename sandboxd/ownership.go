@@ -133,6 +133,32 @@ func (s *pgOwnershipStore) MarkDestroyed(ctx context.Context, engine, uid string
 	return nil
 }
 
+// FailCreating moves a resource whose creation failed into an owned deletion
+// intent. The sandbox ID is released so the caller may retry the claim, and the
+// audit event carries the original sandbox identity.
+func (s *pgOwnershipStore) FailCreating(ctx context.Context, engine, uid, daemon, container string, entry audit.Entry) error {
+	if engine == "" || uid == "" || daemon == "" || entry.Action == "" || entry.Actor == "" {
+		return errors.New("engine, container, daemon and audit identity are required")
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE sandbox_containers SET state='destroying',sandbox_id=NULL,docker_container_id=CASE WHEN $4<>'' THEN $4 ELSE docker_container_id END,delete_audit=COALESCE(delete_audit,$5::jsonb),delete_retryable=false,updated_at=now() WHERE engine_id=$1 AND container_uid=$2 AND owner_daemon_id=$3 AND state IN ('creating','pooled','claimed')`, engine, uid, daemon, container, b)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("container %s not eligible for creation failure", uid)
+	}
+	return nil
+}
+
+// RecordAudit appends a standalone audit event.
+func (s *pgOwnershipStore) RecordAudit(ctx context.Context, entry audit.Entry) error {
+	return audit.Record(ctx, s.pool, entry)
+}
+
 // TransferPooledForDeletion requires the host lock and leaves predecessor in-flight deletions quarantined.
 func (s *pgOwnershipStore) TransferPooledForDeletion(ctx context.Context, engine, uid, oldDaemon, newDaemon string) (bool, error) {
 	if engine == "" || uid == "" || oldDaemon == "" || newDaemon == "" || oldDaemon == newDaemon {

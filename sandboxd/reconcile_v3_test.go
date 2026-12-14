@@ -102,6 +102,9 @@ func (f *reconcileDockerFake) removeVolume(_ context.Context, id string) error {
 	f.removedVolumes = append(f.removedVolumes, id)
 	return nil
 }
+func workspaceMounts(volume string) []dockerMount {
+	return []dockerMount{{Type: "volume", Name: volume, Destination: "/workspace"}}
+}
 func reconcileLabels(uid string) map[string]string {
 	return map[string]string{labelKey: "1", "io.warden.schema": "v2", "io.warden.engine_id": "engine", "io.warden.container_uid": uid, "io.warden.volume": "vol-" + uid}
 }
@@ -119,7 +122,7 @@ func TestV3ReconcileBucketsAndPartialFailure(t *testing.T) {
 		} else {
 			s.snap.Sandboxes[r.SandboxID] = false
 		}
-		d.containers = append(d.containers, dockerContainer{ID: uid, State: "running", Labels: reconcileLabels(uid)})
+		d.containers = append(d.containers, dockerContainer{ID: uid, State: "running", Labels: reconcileLabels(uid), Mounts: workspaceMounts(r.VolumeName)})
 		d.volumes = append(d.volumes, dockerVolume{Name: r.VolumeName, Labels: reconcileLabels(uid)})
 	}
 	add("oldcreate", "creating", "old", true)
@@ -162,7 +165,7 @@ func TestV3OrphanVolumeQuarantine(t *testing.T) {
 func TestReconcileIntegrationAdoptsAndReports(t *testing.T) {
 	rec := ownershipRecord{ContainerUID: "uid", EngineID: "engine", OwnerDaemonID: "old", DockerContainerID: "docker", VolumeName: "vol-uid", State: "claimed", SandboxID: "sandbox", TaskID: "task"}
 	st := &reconcileStoreFake{snap: &ownershipSnapshot{Containers: map[string]ownershipRecord{"uid": rec}, Sandboxes: map[string]bool{"sandbox": false}, FinishedTasks: map[string]bool{}}}
-	d := &reconcileDockerFake{containers: []dockerContainer{{ID: "docker", State: "running", Labels: reconcileLabels("uid")}}}
+	d := &reconcileDockerFake{containers: []dockerContainer{{ID: "docker", State: "running", Labels: reconcileLabels("uid"), Mounts: workspaceMounts("vol-uid")}}, volumes: []dockerVolume{{Name: "vol-uid", Labels: reconcileLabels("uid")}}}
 	s := &Server{started: true, store: st, client: d, engineID: "engine", daemonID: "now", hostLock: NewHostLock("unused")}
 	report, err := s.ReconcileWithReport(context.Background())
 	if err != nil || report.Adopted != 1 || s.boxes["sandbox"] == nil || st.snap.Containers["uid"].OwnerDaemonID != "now" {
@@ -191,7 +194,7 @@ func TestReconcileAdoptionDockerState(t *testing.T) {
 		t.Run(tc.state, func(t *testing.T) {
 			rec := ownershipRecord{ContainerUID: "uid", EngineID: "engine", OwnerDaemonID: "old", DockerContainerID: "docker", VolumeName: "vol-uid", State: "claimed", SandboxID: "sandbox", TaskID: "task"}
 			st := &reconcileStoreFake{snap: &ownershipSnapshot{Containers: map[string]ownershipRecord{"uid": rec}, Sandboxes: map[string]bool{"sandbox": false}, FinishedTasks: map[string]bool{}}}
-			d := &reconcileDockerFake{containers: []dockerContainer{{ID: "docker", State: tc.state, Labels: reconcileLabels("uid")}}}
+			d := &reconcileDockerFake{containers: []dockerContainer{{ID: "docker", State: tc.state, Labels: reconcileLabels("uid"), Mounts: workspaceMounts("vol-uid")}}, volumes: []dockerVolume{{Name: "vol-uid", Labels: reconcileLabels("uid")}}}
 			s := &Server{started: true, store: st, client: d, engineID: "engine", daemonID: "now", hostLock: NewHostLock("unused")}
 			report, err := s.ReconcileWithReport(context.Background())
 			if err != nil || report.Adopted != 1 || s.boxes["sandbox"] == nil || s.boxes["sandbox"].Status != tc.want {

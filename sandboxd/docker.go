@@ -21,6 +21,7 @@ type dockerClient interface {
 	remove(context.Context, string) error
 	removeVolume(context.Context, string) error
 	createVolume(context.Context, string, map[string]string) error
+	inspectVolume(context.Context, string) (dockerVolume, error)
 	pause(context.Context, string) error
 	unpause(context.Context, string) error
 	kill(context.Context, string) error
@@ -250,6 +251,19 @@ func (d *docker) removeVolume(ctx context.Context, name string) error {
 
 func (d *docker) createVolume(ctx context.Context, name string, labels map[string]string) error {
 	return d.json(ctx, "POST", "/volumes/create", map[string]any{"Name": name, "Labels": labels}, nil)
+}
+
+func (d *docker) inspectVolume(ctx context.Context, name string) (dockerVolume, error) {
+	var out struct {
+		Name    string            `json:"Name"`
+		Created string            `json:"CreatedAt"`
+		Labels  map[string]string `json:"Labels"`
+	}
+	if err := d.json(ctx, "GET", "/volumes/"+url.PathEscape(name), nil, &out); err != nil {
+		return dockerVolume{}, err
+	}
+	created, _ := time.Parse(time.RFC3339Nano, out.Created)
+	return dockerVolume{Name: out.Name, Created: created, Labels: out.Labels}, nil
 }
 
 func (d *docker) pause(ctx context.Context, id string) error {

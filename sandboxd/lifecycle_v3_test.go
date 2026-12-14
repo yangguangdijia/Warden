@@ -55,6 +55,9 @@ func (f *lifecycleDocker) createVolume(_ context.Context, _ string, l map[string
 	f.labels = l
 	return f.fail
 }
+func (f *lifecycleDocker) inspectVolume(_ context.Context, name string) (dockerVolume, error) {
+	return dockerVolume{Name: name, Labels: f.labels}, nil
+}
 func (f *lifecycleDocker) create(context.Context, string, map[string]any) (string, error) {
 	*f.events = append(*f.events, "create")
 	return "docker", nil
