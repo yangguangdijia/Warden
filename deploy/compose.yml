@@ -71,15 +71,17 @@ services:
     restart: unless-stopped
     command: [sandboxd]
     environment:
+      <<: *env
       WARDEN_SANDBOXD_TOKEN: ${WARDEN_SANDBOXD_TOKEN:?}
       WARDEN_SANDBOX_IMAGES: warden/sandbox-ops:m0,warden/sandbox-dev:m0
+      WARDEN_SANDBOX_LOCK_PATH: /run/warden-sandboxd/daemon.lock
     group_add: ["${DOCKER_GID:-999}"]
-    volumes: [/var/run/docker.sock:/var/run/docker.sock]
+    volumes: [/var/run/docker.sock:/var/run/docker.sock, sandboxd-lock:/run/warden-sandboxd]
     read_only: true
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     depends_on: {core: {condition: service_started}}
-    networks: [control]
+    networks: [data, control]
 
   # 构建沙箱镜像（只构建，不运行）
   sandbox-ops:
@@ -101,6 +103,7 @@ services:
 
 volumes:
   pgdata:
+  sandboxd-lock:
 
 networks:
   data: {internal: true}
