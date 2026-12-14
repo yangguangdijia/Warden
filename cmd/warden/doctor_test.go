@@ -22,8 +22,11 @@ func TestDoctorOutputAndFailure(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"checks"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Checks) != 7 {
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Checks) != 8 {
 		t.Fatalf("invalid report: %v, %s", err, out.String())
+	}
+	if report.Checks[3].Name != "admin_account" || report.Checks[3].Status != "skip" {
+		t.Fatalf("admin_account must be skipped without a database: %+v", report.Checks[3])
 	}
 	out.Reset()
 	if err := runDoctor(context.Background(), nil, &out); err == nil {
