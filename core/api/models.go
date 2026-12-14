@@ -1,0 +1,212 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yangguangdijia/warden/internal/audit"
+	"strings"
+
+	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/modelgw"
+	"github.com/yangguangdijia/warden/internal/httpx"
+)
+
+// modelGovernanceStore must atomically persist each mutation and its audit entry.
+// Implementations must never include provider credentials in audit details or errors.
+type modelGovernanceStore interface {
+	Config(context.Context) (string, []map[string]any, []modelConfigHistory, error)
+	SetConfig(context.Context, string, []modelgw.Provider) (string, error)
+	Budgets(context.Context) ([]modelBudget, error)
+	SetBudget(context.Context, string, modelBudget) error
+}
+
+type modelBudget struct {
+	BotID        string  `json:"botId"`
+	Month        string  `json:"month"`
+	LimitCNY     float64 `json:"limitCNY"`
+	SpentCNY     float64 `json:"spentCNY"`
+	ReservedCNY  float64 `json:"reservedCNY"`
+	RemainingCNY float64 `json:"remainingCNY"`
+}
+type modelConfigHistory struct {
+	Version   int64   `json:"version"`
+	CreatedAt string  `json:"createdAt"`
+	CreatedBy *string `json:"createdBy"`
+}
+
+type modelGovernanceDB struct {
+	pool    *pgxpool.Pool
+	gateway *modelgw.Gateway
+}
+
+func (s modelGovernanceDB) Config(ctx context.Context) (string, []map[string]any, []modelConfigHistory, error) {
+	if err := s.gateway.LoadActiveConfig(ctx); err != nil {
+		return "", nil, nil, err
+	}
+	version, providers := s.gateway.Config()
+	rows, err := s.pool.Query(ctx, `SELECT version, created_at::text, created_by::text FROM model_configs ORDER BY version DESC LIMIT 100`)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer rows.Close()
+	history := []modelConfigHistory{}
+	for rows.Next() {
+		var entry modelConfigHistory
+		if err := rows.Scan(&entry.Version, &entry.CreatedAt, &entry.CreatedBy); err != nil {
+			return "", nil, nil, err
+		}
+		history = append(history, entry)
+	}
+	return version, providers, history, rows.Err()
+}
+func (s modelGovernanceDB) SetConfig(ctx context.Context, actor string, providers []modelgw.Provider) (string, error) {
+	return s.gateway.UpdateConfigAudited(ctx, providers, actor)
+}
+func (s modelGovernanceDB) Budgets(ctx context.Context) ([]modelBudget, error) {
+	rows, err := s.pool.Query(ctx, `SELECT bot_id::text, month::text, limit_cny::float8, spent_cny::float8, reserved_cny::float8, (limit_cny-spent_cny-reserved_cny)::float8 FROM model_budgets WHERE month=date_trunc('month',now())::date ORDER BY bot_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []modelBudget{}
+	for rows.Next() {
+		var b modelBudget
+		if err := rows.Scan(&b.BotID, &b.Month, &b.LimitCNY, &b.SpentCNY, &b.ReservedCNY, &b.RemainingCNY); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+func (s modelGovernanceDB) SetBudget(ctx context.Context, actor string, b modelBudget) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var id string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM bots WHERE id::text=$1 FOR UPDATE`, b.BotID).Scan(&id); err != nil {
+			if err == pgx.ErrNoRows {
+				return httpx.Errf(http.StatusNotFound, "bot_not_found", "Bot 不存在")
+			}
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO model_budgets(bot_id,month,limit_cny,spent_cny) SELECT $1::uuid,date_trunc('month',now())::date,$2::numeric,coalesce(sum(cost_cny),0) FROM usage_ledger WHERE bot_id=$1::uuid AND kind='model' AND at >= date_trunc('month',now()) AND at < date_trunc('month',now()) + interval '1 month' ON CONFLICT(bot_id,month) DO UPDATE SET limit_cny=EXCLUDED.limit_cny, updated_at=now()`, id, b.LimitCNY); err != nil {
+			return err
+		}
+		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor, Action: "model.budget.update", Target: "bot:" + id, Detail: map[string]any{"limitCNY": b.LimitCNY}})
+	})
+}
+
+func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
+	requireAdmin := func(u *bots.User) error {
+		if u == nil || !u.Has("admin") {
+			return httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员角色")
+		}
+		return nil
+	}
+	requireReader := func(u *bots.User) error {
+		if u == nil || (!u.Has("admin") && !u.Has("security") && !u.Has("auditor")) {
+			return httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员、安全或审计角色")
+		}
+		return nil
+	}
+	m.Handle("GET /api/models/config", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireReader(u); err != nil {
+			return err
+		}
+		version, providers, history, err := store.Config(r.Context())
+		if err != nil {
+			return err
+		}
+		views := make([]map[string]any, 0, len(providers))
+		for _, p := range providers {
+			view := map[string]any{}
+			for _, key := range []string{"name", "model", "tier", "priceIn", "priceOut", "rpm", "hasApiKey"} {
+				if v, exists := p[key]; exists {
+					view[key] = v
+				}
+			}
+			if raw, ok := p["baseURL"].(string); ok {
+				if parsed, err := url.Parse(raw); err == nil {
+					parsed.User = nil
+					parsed.RawQuery = ""
+					parsed.Fragment = ""
+					view["baseURL"] = parsed.String()
+				}
+			}
+			views = append(views, view)
+		}
+		return ok(w, map[string]any{"version": version, "providers": views, "history": history})
+	}))
+	m.Handle("PUT /api/models/config", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireAdmin(u); err != nil {
+			return err
+		}
+		var in struct {
+			Providers []struct {
+				modelgw.Provider
+				KeepAPIKey bool `json:"keepApiKey"`
+			} `json:"providers"`
+		}
+		if err := httpx.Decode(r, 1<<16, &in); err != nil {
+			return httpx.Errf(http.StatusBadRequest, "bad_request", "请求体无效")
+		}
+		if in.Providers == nil {
+			return httpx.Errf(http.StatusBadRequest, "bad_request", "providers 必须是数组")
+		}
+		providers := make([]modelgw.Provider, 0, len(in.Providers))
+		for _, p := range in.Providers {
+			if p.APIKey == "" && !p.KeepAPIKey {
+				return httpx.Errf(http.StatusBadRequest, "key_required", "请提供 apiKey 或明确保留现有密钥")
+			}
+			if p.APIKey != "" && p.KeepAPIKey {
+				return httpx.Errf(http.StatusBadRequest, "bad_request", "不能同时设置 apiKey 和 keepApiKey")
+			}
+			parsed, err := url.Parse(p.BaseURL)
+			if err != nil || parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+				return httpx.Errf(http.StatusBadRequest, "bad_request", "模型地址无效")
+			}
+			if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.BaseURL) == "" || strings.TrimSpace(p.Model) == "" || (p.Tier != "small" && p.Tier != "medium" && p.Tier != "large") || p.PriceIn < 0 || p.PriceOut < 0 || p.RPM < 0 {
+				return httpx.Errf(http.StatusBadRequest, "bad_request", "模型配置无效")
+			}
+			providers = append(providers, p.Provider)
+		}
+		version, err := store.SetConfig(r.Context(), u.Username, providers)
+		if err != nil {
+			return httpx.Errf(http.StatusInternalServerError, "internal", "保存模型配置失败")
+		}
+		return ok(w, map[string]any{"version": version})
+	}))
+	m.Handle("GET /api/models/budgets", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireReader(u); err != nil {
+			return err
+		}
+		budgets, err := store.Budgets(r.Context())
+		if err != nil {
+			return err
+		}
+		if budgets == nil {
+			budgets = []modelBudget{}
+		}
+		return ok(w, map[string]any{"budgets": budgets})
+	}))
+	m.Handle("PUT /api/models/budgets/{bot_id}", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+		if err := requireAdmin(u); err != nil {
+			return err
+		}
+		var in struct {
+			LimitCNY *float64 `json:"limitCNY"`
+		}
+		if err := httpx.Decode(r, 4096, &in); err != nil {
+			return err
+		}
+		if strings.TrimSpace(r.PathValue("bot_id")) == "" || in.LimitCNY == nil || *in.LimitCNY < 0 || *in.LimitCNY > 99999999 {
+			return httpx.Errf(http.StatusBadRequest, "bad_request", "预算无效")
+		}
+		if err := store.SetBudget(r.Context(), u.Username, modelBudget{BotID: r.PathValue("bot_id"), LimitCNY: *in.LimitCNY}); err != nil {
+			return err
+		}
+		return ok(w, map[string]any{"ok": true})
+	}))
+}

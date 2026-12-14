@@ -112,6 +112,7 @@ type task struct {
 	Depth, LastStep                                                           int
 	Context                                                                   []tasks.Ref
 	IntentInput                                                               *string
+	Offline                                                                   bool
 	HasPlan                                                                   bool
 }
 
@@ -313,24 +314,20 @@ func (h *Harness) process(ctx context.Context, id string) {
 		slog.Error("load task trace", "task", id, "err", err)
 		return
 	}
+	if err := h.models.FreezeTaskConfig(ctx, id); err != nil {
+		slog.Error("freeze task model config", "task", id, "err", err)
+		h.failUnloaded(ctx, id, "model configuration unavailable")
+		return
+	}
 	t, err := h.load(ctx, id)
 	if err != nil {
 		slog.Error("load task", "task", id, "err", err)
-		loadErr := err
-		err = pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
-			result, err := tx.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_owner='', lease_until=NULL, finished_at=now(), updated_at=now() WHERE id=$1 AND status IN ('planning','running')`, id, loadErr.Error())
-			if err != nil || result.RowsAffected() == 0 {
-				return err
-			}
-			if _, err = tx.Exec(ctx, `INSERT INTO task_events(task_id,kind,data) VALUES ($1,'status',$2)`, id, map[string]any{"status": "failed", "error": loadErr.Error()}); err != nil {
-				return err
-			}
-			_, err = tasks.Delivery(ctx, tx, id, "failed")
-			return err
-		})
-		if err != nil {
-			slog.Error("fail unloaded task", "task", id, "err", err)
-		}
+		h.failUnloaded(ctx, id, err.Error())
+		return
+	}
+	t.Offline, err = h.models.OfflineForTask(ctx, id)
+	if err != nil {
+		h.setStatus(ctx, t, "failed", "model configuration unavailable")
 		return
 	}
 	defer func() {
@@ -519,7 +516,7 @@ func (h *Harness) plan(ctx context.Context, t *task) error {
 	t.Notes.Vars = variables(t)
 	steps := make([]Step, 0, len(t.RoleSpec.Playbook))
 	source := "playbook"
-	if !h.models.Offline() {
+	if !t.Offline {
 		if s, err := h.modelPlan(ctx, t); err == nil {
 			steps, source = s, "model"
 		} else {
@@ -770,7 +767,7 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 	for s.Attempts < maxAttempts+1 {
 		s.Attempts++
 		var calls []call
-		if h.models.Offline() {
+		if t.Offline {
 			calls = h.offlineCalls(t, s)
 		} else {
 			var err error
@@ -794,7 +791,7 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 			Event(ctx, h.pool, t.ID, "step.done", &idx, map[string]any{"verified": s.Verified})
 			return "done"
 		}
-		if h.models.Offline() {
+		if t.Offline {
 			break
 		}
 		if feedback == "" {
@@ -837,4 +834,23 @@ func argSummary(a map[string]any) string {
 		parts = append(parts, fmt.Sprintf("%s=%v", k, a[k]))
 	}
 	return strings.Join(parts, " ")
+}
+
+// failUnloaded fails a claimed task that could not be loaded or configured,
+// writing the status event and delivery receipt in one transaction.
+func (h *Harness) failUnloaded(ctx context.Context, id, msg string) {
+	err := pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+		result, err := tx.Exec(ctx, `UPDATE tasks SET status='failed', error=$2, lease_owner='', lease_until=NULL, finished_at=now(), updated_at=now() WHERE id=$1 AND status IN ('planning','running')`, id, msg)
+		if err != nil || result.RowsAffected() == 0 {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO task_events(task_id,kind,data) VALUES ($1,'status',$2)`, id, map[string]any{"status": "failed", "error": msg}); err != nil {
+			return err
+		}
+		_, err = tasks.Delivery(ctx, tx, id, "failed")
+		return err
+	})
+	if err != nil {
+		slog.Error("fail unloaded task", "task", id, "err", err)
+	}
 }
