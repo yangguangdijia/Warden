@@ -18,6 +18,8 @@ type mockIMIntake struct {
 
 func (m *mockIMIntake) PollOne(context.Context) (bool, error) { return false, nil }
 
+func (m *mockIMIntake) DispatchReceiptOne(context.Context) (bool, error) { return false, nil }
+
 func (m *mockIMIntake) DispatchOne(context.Context) (bool, error) {
 	for i, state := range m.states {
 		if state != "pending" {
@@ -151,5 +153,43 @@ func TestIMConfig(t *testing.T) {
 				t.Fatalf("enabled=%v error=%v", c.enabled, err)
 			}
 		})
+	}
+}
+
+func TestReceiptSinksAddFeishuOnlyWhenEnabled(t *testing.T) {
+	if got := receiptSinks(imConfig{}); len(got) != 1 {
+		t.Fatalf("disabled IM sinks = %d, want notification only", len(got))
+	}
+	got := receiptSinks(imConfig{enabled: true, tenant: "t", origin: "https://warden.example"})
+	if len(got) != 2 {
+		t.Fatalf("enabled IM sinks = %d, want 2", len(got))
+	}
+}
+
+type receiptOnlyIntake struct{ calls chan struct{} }
+
+func (receiptOnlyIntake) PollOne(context.Context) (bool, error)     { return false, nil }
+func (receiptOnlyIntake) DispatchOne(context.Context) (bool, error) { return false, nil }
+func (r receiptOnlyIntake) DispatchReceiptOne(context.Context) (bool, error) {
+	select {
+	case r.calls <- struct{}{}:
+	default:
+	}
+	return true, errors.New("provider error")
+}
+
+func TestIMWorkerDispatchesReceiptsAndToleratesUncertainSend(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	intake := receiptOnlyIntake{calls: make(chan struct{}, 1)}
+	done := make(chan error, 1)
+	go func() { done <- runIMWorker(ctx, intake, time.Millisecond) }()
+	select {
+	case <-intake.calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("receipt dispatch never called")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("worker error = %v", err)
 	}
 }

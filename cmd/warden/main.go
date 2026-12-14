@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/yangguangdijia/warden/core/tasks"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -208,6 +209,7 @@ func runCore(ctx context.Context) error {
 	}
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)
+	go (tasks.ReceiptDeliverer{Pool: pool, Sinks: receiptSinks(config)}).Run(ctx, 2*time.Second)
 	if !config.enabled {
 		return httpx.Serve(ctx, addr, srv.Handler())
 	}
