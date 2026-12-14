@@ -1,0 +1,22 @@
+[Unit]
+Description=Warden Tool gateway
+Wants=network-online.target
+After=network-online.target warden-core.service
+
+[Service]
+Type=simple
+User=warden
+Group=warden
+EnvironmentFile=/etc/warden/warden.env
+WorkingDirectory=/opt/warden
+ExecStart=/usr/local/bin/warden gateway
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
