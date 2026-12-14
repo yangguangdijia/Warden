@@ -106,6 +106,7 @@ func TestDoctorReport(t *testing.T) {
 		{Name: "docker_socket", Status: doctor.Warning, Summary: "Docker socket not configured", Detail: secret},
 		{Name: "model_gateway", Status: doctor.OK, Summary: secret, Detail: secret},
 		{Name: "im_channel", Status: doctor.Skipped, Summary: "IM channel not configured", Detail: secret},
+		{Name: "admin_account", Status: doctor.Failed, Summary: "no enabled admin account", Detail: secret},
 	}}
 	var buf bytes.Buffer
 	if err := Write(&buf, Input{Report: report}); err != nil {

@@ -52,6 +52,9 @@ type Database interface {
 	Version(context.Context) (string, error)
 	Migrations(context.Context) ([]string, error)
 	VerifyAudit(context.Context) (audit.Result, error)
+	// AdminAccounts returns how many enabled admin accounts exist and how many
+	// user rows exist in total.
+	AdminAccounts(context.Context) (enabledAdmins, users int, err error)
 }
 type PoolDB struct{ Pool *pgxpool.Pool }
 
@@ -81,6 +84,12 @@ func (d PoolDB) VerifyAudit(ctx context.Context) (audit.Result, error) {
 	return audit.Verify(ctx, d.Pool)
 }
 
+func (d PoolDB) AdminAccounts(ctx context.Context) (int, int, error) {
+	var admins, users int
+	err := d.Pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE 'admin'=ANY(roles) AND NOT disabled), count(*) FROM users`).Scan(&admins, &users)
+	return admins, users, err
+}
+
 type Options struct {
 	DB                 Database
 	ExpectedMigrations []string
@@ -92,7 +101,13 @@ type Options struct {
 	DockerProbe        func(context.Context, string) error
 	ModelProbe         func(context.Context, modelgw.Provider) error
 	IMProbe            func(context.Context) (bool, error)
+	// BootstrapAdmin reports whether first-run admin creation is enabled
+	// (WARDEN_BOOTSTRAP_ADMIN is not "false").
+	BootstrapAdmin bool
 }
+
+// adminHint tells operators how to restore an administrator.
+const adminHint = "run `warden user add -username <name> -roles admin` (or `warden user enable` for a disabled admin), or enable first-run admin (WARDEN_BOOTSTRAP_ADMIN=true on an empty users table)"
 
 // Run never mutates the database or sends model requests unless probing is enabled.
 func Run(ctx context.Context, o Options) Report {
@@ -127,6 +142,7 @@ func Run(ctx context.Context, o Options) Report {
 	if !reachable {
 		add("migrations", Skipped, "database unavailable")
 		add("audit_chain", Skipped, "database unavailable")
+		add("admin_account", Skipped, "database unavailable")
 	} else {
 		r.Checks = append(r.Checks, run(func(ctx context.Context) Check {
 			if o.ExpectedMigrations == nil {
@@ -162,7 +178,14 @@ func Run(ctx context.Context, o Options) Report {
 			sort.Strings(missing)
 			sort.Strings(unknown)
 			if len(missing) > 0 || len(unknown) > 0 {
-				return Check{"migrations", Failed, fmt.Sprintf("migration mismatch: %d missing, %d unknown", len(missing), len(unknown)), ""}
+				var detail []string
+				if len(missing) > 0 {
+					detail = append(detail, "missing: "+strings.Join(missing, ","))
+				}
+				if len(unknown) > 0 {
+					detail = append(detail, "unknown (not in this binary): "+strings.Join(unknown, ","))
+				}
+				return Check{"migrations", Failed, fmt.Sprintf("migration mismatch: %d missing, %d unknown", len(missing), len(unknown)), strings.Join(detail, "; ")}
 			}
 			return Check{"migrations", OK, fmt.Sprintf("%d migrations applied", len(expected)), ""}
 		}))
@@ -175,6 +198,19 @@ func Run(ctx context.Context, o Options) Report {
 				return Check{"audit_chain", Failed, fmt.Sprintf("audit chain broken at sequence %d", result.BrokeAt), ""}
 			}
 			return Check{"audit_chain", OK, fmt.Sprintf("%d entries verified", result.Count), ""}
+		}))
+		r.Checks = append(r.Checks, run(func(ctx context.Context) Check {
+			admins, users, err := o.DB.AdminAccounts(ctx)
+			switch {
+			case err != nil:
+				return Check{"admin_account", Failed, "cannot read user accounts", ""}
+			case admins > 0:
+				return Check{"admin_account", OK, fmt.Sprintf("%d enabled admin account(s)", admins), ""}
+			case users == 0 && o.BootstrapAdmin:
+				return Check{"admin_account", Warning, "no users yet; first-run admin will be created on next start", ""}
+			default:
+				return Check{"admin_account", Failed, "no enabled admin account", adminHint}
+			}
 		}))
 	}
 	if len(o.BrokerKey) < 32 {
