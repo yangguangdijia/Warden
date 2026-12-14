@@ -37,6 +37,12 @@ type User struct {
 // Has reports whether the user holds a platform role (admin, security, ...).
 func (u *User) Has(role string) bool { return slices.Contains(u.Roles, role) }
 
+// LeadOf reports whether u is the team lead ("lead" role) of team. The role only
+// applies to the user's own team; a lead without a team leads nothing.
+func (u *User) LeadOf(team string) bool {
+	return u != nil && team != "" && u.Team == team && u.Has("lead")
+}
+
 // Form is the Bot application form.
 type Form struct {
 	Role             string   `json:"role"`

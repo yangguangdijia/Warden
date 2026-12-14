@@ -139,3 +139,33 @@ func TestAccountLifecycle(t *testing.T) {
 		t.Fatalf("expected 5 user audit entries, got %d", n)
 	}
 }
+
+func TestTeamLeadRequiresTeam(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	svc := users.Service{Pool: pool}
+	adminID := testdb.User(t, pool, "root", "", []string{"admin"}, charter.Scope{})
+	lead := []string{"lead"}
+	if _, _, err := svc.Create(ctx, "user:root", users.Spec{Username: "lena", Roles: &lead}); err == nil || !strings.Contains(err.Error(), "lead_requires_team") {
+		t.Fatalf("lead without team accepted: %v", err)
+	}
+	team := "sre"
+	a, _, err := svc.Create(ctx, "user:root", users.Spec{Username: "lena", Team: &team, Roles: &lead})
+	if err != nil || len(a.Roles) != 1 || a.Roles[0] != "lead" || a.Team != "sre" {
+		t.Fatalf("create lead: %+v %v", a, err)
+	}
+	empty := ""
+	if _, err := svc.Update(ctx, adminID, "user:root", a.ID, users.Spec{Team: &empty}); err == nil || !strings.Contains(err.Error(), "lead_requires_team") {
+		t.Fatalf("clearing a lead's team accepted: %v", err)
+	}
+	none := []string{}
+	if b, err := svc.Update(ctx, adminID, "user:root", a.ID, users.Spec{Team: &empty, Roles: &none}); err != nil || b.Team != "" || len(b.Roles) != 0 {
+		t.Fatalf("drop lead and team together: %+v %v", b, err)
+	}
+	if err := svc.UpsertCLI(ctx, "cli-lead", "", "a-long-enough-password", "", []string{"lead"}, charter.Scope{}, false); err == nil {
+		t.Fatal("CLI accepted lead without team")
+	}
+	if err := svc.UpsertCLI(ctx, "cli-lead", "", "a-long-enough-password", "orders", []string{"lead"}, charter.Scope{}, false); err != nil {
+		t.Fatalf("CLI lead with team: %v", err)
+	}
+}

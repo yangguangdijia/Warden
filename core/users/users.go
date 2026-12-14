@@ -33,8 +33,17 @@ const (
 	bcryptCost  = 12
 )
 
-// PlatformRoles are the only roles an account can hold.
-var PlatformRoles = []string{"admin", "security", "auditor"}
+// PlatformRoles are the only roles an account can hold. "lead" (团队负责人) only
+// applies to the account's own team and therefore requires a team.
+var PlatformRoles = []string{"admin", "security", "auditor", "lead"}
+
+// ValidateRoleTeam enforces role/team invariants: a team lead must belong to a team.
+func ValidateRoleTeam(roles []string, team string) error {
+	if slices.Contains(roles, "lead") && strings.TrimSpace(team) == "" {
+		return httpx.Errf(http.StatusBadRequest, "lead_requires_team", "团队负责人必须填写所属团队")
+	}
+	return nil
+}
 
 var usernameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
@@ -179,6 +188,9 @@ func (s Service) Create(ctx context.Context, actor string, spec Spec) (*Account,
 	if spec.Scopes != nil {
 		scope = normScope(*spec.Scopes)
 	}
+	if err := ValidateRoleTeam(roles, team); err != nil {
+		return nil, "", err
+	}
 	temp := TemporaryPassword()
 	hash, err := HashPassword(temp)
 	if err != nil {
@@ -254,6 +266,9 @@ func (s Service) Update(ctx context.Context, actorID, actor, id string, spec Spe
 		}
 		if spec.Scopes != nil {
 			scope = normScope(*spec.Scopes)
+		}
+		if err := ValidateRoleTeam(roles, team); err != nil {
+			return err
 		}
 		losesAdmin := slices.Contains(cur.Roles, "admin") && !slices.Contains(roles, "admin")
 		if losesAdmin && cur.ID == actorID {
@@ -402,6 +417,9 @@ func (s Service) UpsertCLI(ctx context.Context, username, display, password, tea
 	}
 	roles, err := normRoles(roles)
 	if err != nil {
+		return err
+	}
+	if err := ValidateRoleTeam(roles, team); err != nil {
 		return err
 	}
 	hash, err := HashPassword(password)

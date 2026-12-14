@@ -54,6 +54,9 @@ func TestMemoryScopeAuthorization(t *testing.T) {
 	admin := &bots.User{ID: "admin", Roles: []string{"admin"}}
 	security := &bots.User{ID: "security", Roles: []string{"security"}}
 	auditor := &bots.User{ID: "aud", Roles: []string{"auditor"}}
+	lead := &bots.User{ID: "lena", Team: "sre", Roles: []string{"lead"}}
+	otherLead := &bots.User{ID: "olaf", Team: "other", Roles: []string{"lead"}}
+	teamlessLead := &bots.User{ID: "tom", Roles: []string{"lead"}}
 	acl := memoryBotACL{
 		see: func(_ context.Context, u *bots.User, id string) error {
 			if id == "visible" || id == "owned" || u.Has("admin") || u.Has("security") {
@@ -91,6 +94,13 @@ func TestMemoryScopeAuthorization(t *testing.T) {
 		{"cross team project hidden", other, memoryScope{Type: "project", ID: "sre"}, memoryRead, 404},
 		{"no team never matches", noTeam, memoryScope{Type: "project", ID: "sre"}, memoryRead, 404},
 		{"auditor has no project read", auditor, memoryScope{Type: "project", ID: "sre"}, memoryRead, 404},
+		{"team lead reviews own team project", lead, memoryScope{Type: "project", ID: "sre"}, memoryReview, 0},
+		{"team lead reads own team project", lead, memoryScope{Type: "project", ID: "sre"}, memoryRead, 0},
+		{"other team lead cannot see project", otherLead, memoryScope{Type: "project", ID: "sre"}, memoryReview, 404},
+		{"teamless lead has no project access", teamlessLead, memoryScope{Type: "project", ID: "sre"}, memoryReview, 404},
+		{"team lead cannot review global", lead, memoryScope{Type: "global", ID: "global"}, memoryReview, 403},
+		{"team lead cannot review other user", lead, memoryScope{Type: "user", ID: "alice"}, memoryReview, 403},
+		{"team lead cannot review unowned bot", lead, memoryScope{Type: "bot", ID: "visible"}, memoryReview, 403},
 		{"admin project review", admin, memoryScope{Type: "project", ID: "p"}, memoryReview, 0},
 		{"security project review", security, memoryScope{Type: "project", ID: "p"}, memoryReview, 0},
 		{"visible bot read", user, memoryScope{Type: "bot", ID: "visible"}, memoryRead, 0},

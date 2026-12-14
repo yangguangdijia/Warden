@@ -38,7 +38,8 @@ type memoryBotACL struct {
 //   - global: everyone reads; only admin/security submit or review.
 //   - user: the user themself reads and submits; review is admin/security.
 //   - project: the scope ID is a team. Members of that team read and submit;
-//     review is admin/security. Other teams cannot see it.
+//     review (approve/reject/forget) is admin/security or that team's lead.
+//     Other teams cannot see it.
 //   - bot: anyone who can see the bot (owner, same team, admin/security) reads
 //     and submits; the bot owner and admin/security review and forget.
 func authorizeMemoryScope(ctx context.Context, u *bots.User, scope memoryScope, access memoryAccess, acl memoryBotACL) error {
@@ -69,9 +70,10 @@ func authorizeMemoryScope(ctx context.Context, u *bots.User, scope memoryScope, 
 		if u.Team == "" || u.Team != scope.ID {
 			return httpx.Errf(http.StatusNotFound, "scope_not_found", "作用域不存在或无权访问")
 		}
-		if access != memoryReview {
+		if access != memoryReview || u.LeadOf(scope.ID) {
 			return nil
 		}
+		return httpx.Errf(http.StatusForbidden, "forbidden", "仅本团队负责人、管理员或安全角色可审核团队记忆")
 	case "bot":
 		if acl.see == nil {
 			break
@@ -198,14 +200,20 @@ func (s *Server) memoryRoutes(api *http.ServeMux) {
 	}))
 	api.Handle("GET /api/memory/candidates", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		// Auditors, admins and security see every candidate. Everyone else sees
-		// what they submitted plus candidates they may review (bots they own).
+		// what they submitted plus candidates they may review (bots they own, and
+		// for a team lead the team's project scope).
 		const cols = `SELECT c.id,c.scope_type,c.scope_id,c.mem_key AS key,c.content,c.content_sha256 AS content_hash,c.source_task_id,c.source_bot_id,c.submitted_by,c.status,c.expires_at,c.reviewed_by,c.reviewed_at,c.review_note,c.promoted_memory_id,c.created_at FROM memory_candidates c`
 		var list []map[string]any
 		var err error
 		if memoryAuditor(u) {
 			list, err = s.rows(r.Context(), cols+` ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100))
 		} else {
-			list, err = s.rows(r.Context(), cols+` WHERE c.submitted_by=$2::uuid OR (c.scope_type='bot' AND EXISTS (SELECT 1 FROM bots b WHERE b.id::text=c.scope_id AND b.owner_id=$2::uuid)) ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100), u.ID)
+			// Team leads also see their team's project-scope candidates, which they review.
+			leadTeam := ""
+			if u.LeadOf(u.Team) {
+				leadTeam = u.Team
+			}
+			list, err = s.rows(r.Context(), cols+` WHERE c.submitted_by=$2::uuid OR (c.scope_type='bot' AND EXISTS (SELECT 1 FROM bots b WHERE b.id::text=c.scope_id AND b.owner_id=$2::uuid)) OR ($3<>'' AND c.scope_type='project' AND c.scope_id=$3) ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100), u.ID, leadTeam)
 		}
 		if err != nil {
 			return err

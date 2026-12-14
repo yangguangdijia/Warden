@@ -3,6 +3,7 @@ const ROLES = [
   ['admin', '管理员', 'info'],
   ['security', '安全', 'warn'],
   ['auditor', '审计', ''],
+  ['lead', '团队负责人', 'ok'],
 ];
 const ROLE_LABEL = Object.fromEntries(ROLES.map(([key, label]) => [key, label]));
 const ROLE_TONE = Object.fromEntries(ROLES.map(([key, , tone]) => [key, tone]));
@@ -153,6 +154,7 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
       <fieldset class="role-options"><legend>角色（可多选，都不选即为普通成员）</legend>
         ${ROLES.map(([key, label]) => `<label><input type="checkbox" name="role" value="${key}"${roles.has(key) ? ' checked' : ''}${key === 'admin' && lockAdmin ? ' disabled' : ''}> ${label}</label>`).join('')}
       </fieldset>
+      <p class="hint" data-lead-hint hidden>团队负责人只对所属团队生效（可审核本团队记忆、查看本团队全部 Bot 与任务），请先填写团队。</p>
       ${lockAdmin ? '<p class="hint">不能去掉自己的管理员角色。</p>' : ''}
       <label for="uClusters">可访问的集群</label>
       <input id="uClusters" name="clusters" value="${esc((scopes.clusters || []).join(', '))}" placeholder="多个用逗号分隔；* 表示全部，留空表示无权限">
@@ -163,6 +165,11 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
     </form>`, editing ? '编辑用户' : '新建用户');
     const form = dialog.querySelector('form'), error = form.querySelector('.err'), submit = form.querySelector('[type=submit]');
     (form.elements.username || form.elements.displayName).focus();
+    const leadBox = form.querySelector('input[name=role][value=lead]'), leadHint = form.querySelector('[data-lead-hint]');
+    const syncLeadHint = () => { leadHint.hidden = !(leadBox?.checked && !form.elements.team.value.trim()); };
+    leadBox?.addEventListener('change', syncLeadHint);
+    form.elements.team.addEventListener('input', syncLeadHint);
+    syncLeadHint();
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -174,6 +181,11 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
         roles: chosen,
         scopes: {...scopes, clusters: list(form.elements.clusters.value), namespaces: list(form.elements.namespaces.value)},
       };
+      if (chosen.includes('lead') && !body.team) {
+        error.textContent = '团队负责人必须填写所属团队。';
+        form.elements.team.focus();
+        return;
+      }
       if (!editing) {
         body.username = form.elements.username.value.trim();
         if (!body.username) { error.textContent = '请填写用户名。'; form.elements.username.focus(); return; }

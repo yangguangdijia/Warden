@@ -50,7 +50,7 @@ const usage = `用法: warden <命令> [参数]
   migrate                          执行数据库迁移并同步角色模板
   doctor [-json] [-probe-models]  只读环境体检
   support-bundle [-out path.tar.gz] [-audit-limit 200]  生成脱敏诊断包
-  user add -username u [-password-file f] [-display 名] [-team t] [-roles admin,security,auditor] [-scopes '{...}'] [-update]
+  user add -username u [-password-file f] [-display 名] [-team t] [-roles admin,security,auditor,lead（lead 须同时指定 -team）] [-scopes '{...}'] [-update]
                                    未给 -password-file 时从标准输入读一行密码；默认不覆盖已有账号
   user reset-password -username u  生成临时密码（下次登录强制修改），并吊销其会话与令牌
   user disable|enable -username u  禁用/启用账号（禁用同时吊销会话、令牌与其发起的执行授权）
