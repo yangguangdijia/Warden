@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/yangguangdijia/warden/core/modelgw"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ import (
 )
 
 func collectDoctor(ctx context.Context, probe bool) (doctor.Report, *pgxpool.Pool) {
-	options := doctor.Options{BrokerKey: os.Getenv("WARDEN_BROKER_KEY"), DockerSocket: os.Getenv("WARDEN_DOCKER_SOCKET"), Models: os.Getenv("WARDEN_MODELS"), ProbeModels: probe}
+	options := doctor.Options{BrokerKey: os.Getenv("WARDEN_BROKER_KEY"), DockerSocket: os.Getenv("WARDEN_DOCKER_SOCKET"), Models: os.Getenv("WARDEN_MODELS"), ProbeModels: probe, ModelConfigKey: os.Getenv(modelgw.ConfigKeyEnv)}
 	options.ExpectedMigrations, _ = db.EmbeddedMigrationNames()
 	var pool *pgxpool.Pool
 	if url := os.Getenv("WARDEN_DATABASE_URL"); url != "" {
@@ -29,6 +30,9 @@ func collectDoctor(ctx context.Context, probe bool) (doctor.Report, *pgxpool.Poo
 		cancel()
 		if pool != nil {
 			options.DB = doctor.PoolDB{Pool: pool}
+			options.ModelCredentials = func(ctx context.Context) (modelgw.CredentialStatus, error) {
+				return modelgw.InspectStoredCredentials(ctx, pool)
+			}
 		}
 	}
 	return doctor.Run(ctx, options), pool

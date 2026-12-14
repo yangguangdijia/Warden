@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -63,14 +62,17 @@ func validateProviders(ps []Provider) ([]Provider, error) {
 }
 
 // The JSONB envelope separates encrypted ciphertext from plaintext provider arrays.
-func sealConfig(b []byte) ([]byte, error) {
-	key := os.Getenv("WARDEN_MODEL_CONFIG_KEY")
-	if key == "" {
-		return b, nil
+// A plaintext array is only produced when it carries no API key (fail closed).
+func sealConfig(b []byte, secret bool) ([]byte, error) {
+	k, err := configKey()
+	if err != nil {
+		return nil, err
 	}
-	k, err := base64.StdEncoding.DecodeString(key)
-	if err != nil || len(k) != 32 {
-		return nil, errors.New("WARDEN_MODEL_CONFIG_KEY must be base64 encoded 32-byte key")
+	if k == nil {
+		if secret {
+			return nil, ErrConfigKeyRequired
+		}
+		return b, nil
 	}
 	block, _ := aes.NewCipher(k)
 	a, err := cipher.NewGCM(block)
@@ -98,9 +100,12 @@ func openConfig(b []byte) ([]byte, error) {
 	if json.Unmarshal(b, &envelope) != nil || envelope.Algorithm != "aes-256-gcm" {
 		return nil, errors.New("invalid stored model config")
 	}
-	k, err := base64.StdEncoding.DecodeString(os.Getenv("WARDEN_MODEL_CONFIG_KEY"))
-	if err != nil || len(k) != 32 {
-		return nil, errors.New("model config encryption key unavailable")
+	k, err := configKey()
+	if err != nil {
+		return nil, err
+	}
+	if k == nil {
+		return nil, ErrConfigKeyMissing
 	}
 	data, err := base64.StdEncoding.DecodeString(envelope.Data)
 	if err != nil {
@@ -129,7 +134,7 @@ func encodeSnapshot(s configSnapshot) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sealConfig(b)
+	return sealConfig(b, hasAPIKey(providers))
 }
 func decodeSnapshot(version int64, b []byte) (configSnapshot, error) {
 	var s configSnapshot
@@ -193,9 +198,12 @@ func (g *Gateway) LoadActiveConfig(ctx context.Context) error {
 		return err
 	}
 	g.configMu.Lock()
+	defer g.configMu.Unlock()
+	if current, ok := dbVersion(g.version); ok && current > version {
+		return nil
+	}
 	g.providers = s.Providers
 	g.version = s.Version
-	g.configMu.Unlock()
 	return nil
 }
 

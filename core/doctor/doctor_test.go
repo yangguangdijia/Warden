@@ -1,7 +1,9 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -26,7 +28,7 @@ func TestRun(t *testing.T) {
 	db := fakeDB{migrations: []string{"001.sql"}, audit: audit.Result{OK: true, Count: 3}}
 	o := Options{DB: db, ExpectedMigrations: []string{"001.sql"}, BrokerKey: "0123456789abcdefghijklmnopqrstuv", DockerSocket: "/test.sock", DockerProbe: func(context.Context, string) error { return nil }}
 	r := Run(context.Background(), o)
-	if len(r.Checks) != 7 {
+	if len(r.Checks) != 8 {
 		t.Fatalf("checks: %+v", r)
 	}
 	for _, i := range []int{0, 1, 2, 3, 4} {
@@ -34,7 +36,7 @@ func TestRun(t *testing.T) {
 			t.Fatalf("check: %+v", r.Checks[i])
 		}
 	}
-	if r.Checks[5].Status != Warning || r.Checks[6].Status != Skipped {
+	if r.Checks[5].Status != Warning || r.Checks[6].Status != Warning || r.Checks[7].Status != Skipped {
 		t.Fatal(r)
 	}
 	o.ExpectedMigrations = []string{"002.sql"}
@@ -82,16 +84,53 @@ func TestContractAndWeakKeys(t *testing.T) {
 		}
 	}
 	r := Run(context.Background(), Options{})
-	names := []string{"database", "migrations", "audit_chain", "broker_key", "docker_socket", "model_gateway", "im_channel"}
+	names := []string{"database", "migrations", "audit_chain", "broker_key", "docker_socket", "model_gateway", "model_config_key", "im_channel"}
 	for i, name := range names {
 		if r.Checks[i].Name != name {
 			t.Fatalf("name %d: %+v", i, r.Checks[i])
 		}
 	}
-	if r.Checks[4].Status != Warning || r.Checks[6].Status != Skipped {
+	if r.Checks[4].Status != Warning || r.Checks[6].Status != Warning || r.Checks[7].Status != Skipped {
 		t.Fatal(r)
 	}
 	if string(OK) != "ok" || string(Warning) != "warn" || string(Failed) != "fail" || string(Skipped) != "skip" {
 		t.Fatal("incorrect status encoding")
+	}
+}
+
+func TestModelConfigKeyCheck(t *testing.T) {
+	find := func(r Report) Check {
+		for _, c := range r.Checks {
+			if c.Name == "model_config_key" {
+				return c
+			}
+		}
+		t.Fatal("model_config_key check missing")
+		return Check{}
+	}
+	db := fakeDB{migrations: nil}
+	valid := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))
+	cases := []struct {
+		name   string
+		key    string
+		models string
+		status modelgw.CredentialStatus
+		want   Status
+	}{
+		{"unset", "", "", modelgw.CredentialStatus{}, Warning},
+		{"malformed", "abc", "", modelgw.CredentialStatus{}, Failed},
+		{"env key without config key", "", `[{"name":"p","baseURL":"https://e.com/v1","apiKey":"sk","model":"m","tier":"small"}]`, modelgw.CredentialStatus{}, Failed},
+		{"encrypted rows without key", "", "", modelgw.CredentialStatus{Encrypted: 2}, Failed},
+		{"plaintext rows", valid, "", modelgw.CredentialStatus{KeyConfigured: true, KeyValid: true, PlaintextWithKeys: 1}, Failed},
+		{"wrong key", valid, "", modelgw.CredentialStatus{KeyConfigured: true, KeyValid: true, Encrypted: 1, DecryptFailures: 1}, Failed},
+		{"healthy", valid, "", modelgw.CredentialStatus{KeyConfigured: true, KeyValid: true, Encrypted: 1}, OK},
+	}
+	for _, tc := range cases {
+		status := tc.status
+		r := Run(context.Background(), Options{DB: db, BrokerKey: strings.Repeat("x", 40), Models: tc.models, ModelConfigKey: tc.key, ModelCredentials: func(context.Context) (modelgw.CredentialStatus, error) { return status, nil }})
+		c := find(r)
+		if c.Status != tc.want {
+			t.Fatalf("%s: %+v", tc.name, c)
+		}
 	}
 }

@@ -12,6 +12,7 @@ func TestDoctorOutputAndFailure(t *testing.T) {
 	t.Setenv("WARDEN_DATABASE_URL", "")
 	t.Setenv("WARDEN_BROKER_KEY", "")
 	t.Setenv("WARDEN_MODELS", "")
+	t.Setenv("WARDEN_MODEL_CONFIG_KEY", "")
 	var out bytes.Buffer
 	if err := runDoctor(context.Background(), []string{"-json"}, &out); err == nil {
 		t.Fatal("missing failure exit")
@@ -22,7 +23,7 @@ func TestDoctorOutputAndFailure(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"checks"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Checks) != 7 {
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Checks) != 8 {
 		t.Fatalf("invalid report: %v, %s", err, out.String())
 	}
 	out.Reset()
