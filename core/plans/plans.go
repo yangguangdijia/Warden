@@ -1,7 +1,6 @@
 package plans
 
 import (
-	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/httpx"
-	"github.com/yangguangdijia/warden/internal/ids"
 )
 
 type Details struct {
@@ -126,12 +124,4 @@ func (draft Draft) questions() []string {
 		questions = append(questions, "本次需求涉及哪个环境？")
 	}
 	return questions
-}
-
-func digestOf(parts ...any) (string, error) {
-	data, err := json.Marshal(parts)
-	if err != nil {
-		return "", err
-	}
-	return ids.SHA256(string(data)), nil
 }

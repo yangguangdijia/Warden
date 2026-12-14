@@ -31,8 +31,8 @@ type ApprovalContext struct {
 // Any error returned by any step rolls back the entire transaction.
 type ApprovalTx interface {
 	LoadForApproval(ctx context.Context, actor *bots.User, planID string) (*ApprovalContext, error)
-	FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, int, string, string, bool, error)
-	RecordDecision(ctx context.Context, planID string, revision int, reviewerID, key, decision, reason string) error
+	FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, DecisionRecord, bool, error)
+	RecordDecision(ctx context.Context, rec DecisionRecord) error
 	IssueGrant(ctx context.Context, team string, req grants.IssueRequest) (*grants.ExecutionGrant, error)
 	EnqueueTask(ctx context.Context, plan *Plan, grant *grants.ExecutionGrant, actor *bots.User) (string, error)
 	BindGrantTask(ctx context.Context, grant *grants.ExecutionGrant, taskID string) error
@@ -69,8 +69,12 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 		return nil, httpx.Errf(http.StatusBadRequest, "invalid_decision", "决策须为 return、reject 或 approve")
 	}
 
+	optionsDigest, err := GrantOptionsDigest(input.Grant)
+	if err != nil {
+		return nil, err
+	}
 	var result *Plan
-	err := c.Run(ctx, func(tx ApprovalTx) error {
+	err = c.Run(ctx, func(tx ApprovalTx) error {
 		ac, err := tx.LoadForApproval(ctx, actor, planID)
 		if err != nil {
 			return err
@@ -85,17 +89,26 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 		if actor.ID != ac.BotOwnerID {
 			return httpx.Errf(http.StatusForbidden, "not_reviewer", "Bot 负责人已变更")
 		}
-		existing, prevRev, prevDec, prevReason, found, err := tx.FindDecisionByKey(ctx, planID, actor.ID, input.IdempotencyKey)
+		existing, prev, found, err := tx.FindDecisionByKey(ctx, planID, actor.ID, input.IdempotencyKey)
 		if err != nil {
 			return err
 		}
 		if found {
-			if prevRev != input.Revision || prevDec != input.Decision || prevReason != input.Reason {
+			if prev.Revision != input.Revision || prev.Decision != input.Decision || prev.Reason != input.Reason {
 				return httpx.Errf(http.StatusConflict, "key_conflict", "幂等键已用于不同决策")
+			}
+			if prev.OptionsDigest != nil {
+				if *prev.OptionsDigest != optionsDigest {
+					return grants.ReplayMismatchError()
+				}
+			} else if !legacyReplayMatches(existing, input.Grant) {
+				return grants.ReplayMismatchError()
 			}
 			result = existing
 			return nil
 		}
+		record := DecisionRecord{PlanID: planID, Revision: plan.Revision, ReviewerID: actor.ID, Key: input.IdempotencyKey,
+			Decision: input.Decision, Reason: input.Reason, OptionsDigest: &optionsDigest}
 		if plan.Review != nil || plan.Status != "pending_review" {
 			return httpx.Errf(http.StatusConflict, "plan_closed", "本版本已处理、未待审或已过期")
 		}
@@ -114,7 +127,8 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 			if err != nil {
 				return err
 			}
-			if err := tx.RecordDecision(ctx, planID, plan.Revision, actor.ID, input.IdempotencyKey, "approve", input.Reason); err != nil {
+			issueReq.OptionsDigest = optionsDigest
+			if err := tx.RecordDecision(ctx, record); err != nil {
 				return err
 			}
 			grant, err := tx.IssueGrant(ctx, ac.BotTeam, issueReq)
@@ -137,7 +151,7 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 			return tx.RecordAuditAndNotice(ctx, actor, "plan.approve", plan.RequestedBy, "你的需求方案已批准并签发执行授权", result)
 		}
 
-		if err := tx.RecordDecision(ctx, planID, plan.Revision, actor.ID, input.IdempotencyKey, input.Decision, input.Reason); err != nil {
+		if err := tx.RecordDecision(ctx, record); err != nil {
 			return err
 		}
 		result, err = tx.ReloadPlan(ctx, actor, planID)

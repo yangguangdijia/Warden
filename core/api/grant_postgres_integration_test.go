@@ -137,9 +137,10 @@ func TestGrantPostgresTriggerAndReplayKey(t *testing.T) {
 	if err != nil || result.Allowed || result.Code != "grant_replay" {
 		t.Fatalf("replay: %+v %v", result, err)
 	}
+	// Read-only uses are recorded (step_kind='read') but never spend maxExecutions.
 	var count, used int
-	err = f.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM execution_grant_uses WHERE grant_id=$1), executions_used FROM execution_grants WHERE id=$1`, p.Grant.ID).Scan(&count, &used)
-	if err != nil || count != 1 || used != 1 {
+	err = f.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM execution_grant_uses WHERE grant_id=$1 AND step_kind='read'), executions_used FROM execution_grants WHERE id=$1`, p.Grant.ID).Scan(&count, &used)
+	if err != nil || count != 1 || used != 0 {
 		t.Fatalf("uses/counter %d/%d: %v", count, used, err)
 	}
 	_, err = f.pool.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id,invocation_id,task_id,tool) VALUES ($1,'once',$2,'k8s.read.pods')`, p.Grant.ID, p.TaskID)
@@ -180,4 +181,31 @@ func TestGrantPostgresHTTPRevokeAndEStop(t *testing.T) {
 			t.Fatalf("E-Stop audit %s: %v", detail, err)
 		}
 	})
+}
+
+func TestGrantPostgresReplayOptionsMismatch(t *testing.T) {
+	f, owner, requester := grantPGFixture(t)
+	p := grantPGSubmit(t, f, requester, "replay-options")
+	path := "/api/v3/plans/" + p.PlanID + "/decisions"
+	approved := grantPGApprove(t, f, owner, p)
+	same := grantPGDecision(p, "approve")
+	same.Grant.StepAllowlist = []string{"k8s.read.pods", "k8s.read.pods"}
+	again := f.check(t, owner, "POST", path, same, 200, "")
+	if again.Grant == nil || again.Grant.ID != approved.Grant.ID {
+		t.Fatalf("equivalent replay changed identity: %+v", again)
+	}
+	changed := grantPGDecision(p, "approve")
+	changed.Grant.MaxExecutions = 5
+	f.check(t, owner, "POST", path, changed, 409, "grant_replay_mismatch")
+	changed = grantPGDecision(p, "approve")
+	changed.Grant.TTLSeconds = 120
+	f.check(t, owner, "POST", path, changed, 409, "grant_replay_mismatch")
+	changed = grantPGDecision(p, "approve")
+	changed.Grant.TargetScope = &charter.Scope{Namespaces: []string{"demo"}}
+	f.check(t, owner, "POST", path, changed, 409, "grant_replay_mismatch")
+	var digest *string
+	var grantsN int
+	if err := f.pool.QueryRow(t.Context(), `SELECT grant_options_digest, (SELECT count(*) FROM execution_grants WHERE plan_id=$1) FROM plan_decisions WHERE plan_id=$1`, p.PlanID).Scan(&digest, &grantsN); err != nil || digest == nil || len(*digest) != 64 || grantsN != 1 {
+		t.Fatalf("decision options digest %v grants=%d: %v", digest, grantsN, err)
+	}
 }

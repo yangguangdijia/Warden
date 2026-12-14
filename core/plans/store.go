@@ -175,7 +175,7 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		return err
 	}
 	plan.ExpiresAt = plan.ExpiresAt.UTC()
-	digest, err := digestOf(plan.RequestID, plan.PlanID, plan.RequestedBy, plan.Revision, plan.ExpiresAt, draft)
+	digest, err := revisionDigest(plan, draft)
 	if err != nil {
 		return err
 	}
@@ -186,13 +186,6 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		return err
 	}
 	return record(ctx, tx, actor, "plan.revision.create", draft.ReviewerID, message, plan)
-}
-
-func submissionDigest(botID string, details Details, steps []string, scope *charter.Scope) (string, error) {
-	if len(steps) == 0 && scope == nil {
-		return digestOf(botID, details)
-	}
-	return digestOf(botID, details, steps, scope)
 }
 
 func (service Service) Submit(ctx context.Context, actor *bots.User, input Submission) (*Plan, error) {
@@ -216,11 +209,11 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 			if err != nil {
 				return err
 			}
-			signature, err := submissionDigest(original.Draft.BotID, input.Details, input.Steps, input.TargetScope)
+			same, err := submissionMatches(previous, original.Draft.BotID, input.Details, input.Steps, input.TargetScope)
 			if err != nil {
 				return err
 			}
-			if previous != signature || (botRef != original.Draft.BotID && botRef != original.Draft.Bot) {
+			if !same || (botRef != original.Draft.BotID && botRef != original.Draft.Bot) {
 				return httpx.Errf(409, "key_conflict", "幂等键已用于不同需求")
 			}
 			plan = original
@@ -335,27 +328,26 @@ func (p *pgApprovalTx) LoadForApproval(ctx context.Context, actor *bots.User, pl
 	}, nil
 }
 
-func (p *pgApprovalTx) FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, int, string, string, bool, error) {
-	var revision int
-	var decision, reason string
-	err := p.tx.QueryRow(ctx, `SELECT revision,decision,reason FROM plan_decisions WHERE plan_id=$1 AND reviewer_id=$2 AND idempotency_key=$3`,
-		planID, reviewerID, key).Scan(&revision, &decision, &reason)
+func (p *pgApprovalTx) FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, DecisionRecord, bool, error) {
+	rec := DecisionRecord{PlanID: planID, ReviewerID: reviewerID, Key: key}
+	err := p.tx.QueryRow(ctx, `SELECT revision,decision,reason,grant_options_digest FROM plan_decisions WHERE plan_id=$1 AND reviewer_id=$2 AND idempotency_key=$3`,
+		planID, reviewerID, key).Scan(&rec.Revision, &rec.Decision, &rec.Reason, &rec.OptionsDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, 0, "", "", false, nil
+		return nil, DecisionRecord{}, false, nil
 	}
 	if err != nil {
-		return nil, 0, "", "", false, err
+		return nil, DecisionRecord{}, false, err
 	}
-	existing, err := readPlan(ctx, p.tx, p.actor.ID, planID, revision)
+	existing, err := readPlan(ctx, p.tx, p.actor.ID, planID, rec.Revision)
 	if err != nil {
-		return nil, 0, "", "", false, err
+		return nil, DecisionRecord{}, false, err
 	}
-	return existing, revision, decision, reason, true, nil
+	return existing, rec, true, nil
 }
 
-func (p *pgApprovalTx) RecordDecision(ctx context.Context, planID string, revision int, reviewerID, key, decision, reason string) error {
-	_, err := p.tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason)
-		VALUES ($1,$2,$3,$4,$5,$6)`, planID, revision, reviewerID, key, decision, reason)
+func (p *pgApprovalTx) RecordDecision(ctx context.Context, rec DecisionRecord) error {
+	_, err := p.tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason,grant_options_digest)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`, rec.PlanID, rec.Revision, rec.ReviewerID, rec.Key, rec.Decision, rec.Reason, rec.OptionsDigest)
 	return err
 }
 

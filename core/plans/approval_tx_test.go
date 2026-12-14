@@ -25,6 +25,8 @@ type fakeDecisionRow struct {
 	Decision   string
 	Reason     string
 	At         time.Time
+
+	OptionsDigest *string
 }
 
 type fakeTaskRow struct {
@@ -216,19 +218,21 @@ func (tx *fakeTx) LoadForApproval(ctx context.Context, actor *bots.User, planID 
 	}, nil
 }
 
-func (tx *fakeTx) FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, int, string, string, bool, error) {
+func (tx *fakeTx) FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, DecisionRecord, bool, error) {
 	row, ok := tx.store.decisions[planID+"|"+reviewerID+"|"+key]
 	if !ok {
-		return nil, 0, "", "", false, nil
+		return nil, DecisionRecord{}, false, nil
 	}
-	return tx.store.clonePlan(), row.Revision, row.Decision, row.Reason, true, nil
+	return tx.store.clonePlan(), DecisionRecord{PlanID: row.PlanID, Revision: row.Revision, ReviewerID: row.ReviewerID, Key: row.Key,
+		Decision: row.Decision, Reason: row.Reason, OptionsDigest: row.OptionsDigest}, true, nil
 }
 
-func (tx *fakeTx) RecordDecision(ctx context.Context, planID string, revision int, reviewerID, key, decision, reason string) error {
+func (tx *fakeTx) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 	if tx.store.failStep == "decision" {
 		return errors.New("injected decision error")
 	}
-	row := fakeDecisionRow{PlanID: planID, Revision: revision, ReviewerID: reviewerID, Key: key, Decision: decision, Reason: reason, At: tx.store.now}
+	planID, revision, reviewerID, key, decision, reason := rec.PlanID, rec.Revision, rec.ReviewerID, rec.Key, rec.Decision, rec.Reason
+	row := fakeDecisionRow{PlanID: planID, Revision: revision, ReviewerID: reviewerID, Key: key, Decision: decision, Reason: reason, At: tx.store.now, OptionsDigest: rec.OptionsDigest}
 	tx.store.decisions[planID+"|"+reviewerID+"|"+key] = row
 	tx.store.decByPlanRev[planID+"#"+string(rune('0'+revision))] = row
 	tx.store.plan.Review = &Review{Decision: decision, Reason: reason, By: reviewerID, At: tx.store.now}
@@ -556,4 +560,86 @@ func TestApproveRejectsUnauthorizedStaleExpiredBotChangedEStopRedline(t *testing
 			t.Fatalf("redline rejection did not roll back decision/grant/task")
 		}
 	})
+}
+
+func TestReplayWithChangedGrantOptionsConflicts(t *testing.T) {
+	store, owner, _ := newFakeApprovalStore(t, grants.NewGate(true))
+	coord := store.coordinator()
+	steps := append([]string(nil), store.plan.Draft.Steps...)
+	decision := func(opts *GrantOptions) Decision {
+		return Decision{Expected: Expected{Revision: 1, Digest: store.plan.Digest}, Decision: "approve", Reason: "ok",
+			IdempotencyKey: "replay-opts", Grant: opts}
+	}
+	first, err := coord.Decide(context.Background(), owner, store.plan.PlanID, decision(&GrantOptions{StepAllowlist: steps, MaxExecutions: 1, TTLSeconds: 600}))
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// Same options (TTL spelled identically, allowlist reordered/duplicated as a set) replay the original result.
+	reordered := append(append([]string(nil), steps...), steps[0])
+	slices.Reverse(reordered)
+	again, err := coord.Decide(context.Background(), owner, store.plan.PlanID, decision(&GrantOptions{StepAllowlist: reordered, MaxExecutions: 1, TTLSeconds: 600}))
+	if err != nil || again.TaskID != first.TaskID {
+		t.Fatalf("identical replay must return original: %v", err)
+	}
+	for name, opts := range map[string]*GrantOptions{
+		"maxExecutions": {StepAllowlist: steps, MaxExecutions: 2, TTLSeconds: 600},
+		"ttl":           {StepAllowlist: steps, MaxExecutions: 1, TTLSeconds: 900},
+		"scope":         {StepAllowlist: steps, MaxExecutions: 1, TTLSeconds: 600, TargetScope: &charter.Scope{Clusters: []string{"lab"}}},
+		"defaults":      nil,
+	} {
+		_, err := coord.Decide(context.Background(), owner, store.plan.PlanID, decision(opts))
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Code != "grant_replay_mismatch" || he.Status != http.StatusConflict {
+			t.Fatalf("%s: expected 409 grant_replay_mismatch, got %v", name, err)
+		}
+	}
+	if store.grantsStore.Count() != 1 || len(store.tasks) != 1 {
+		t.Fatalf("replay must not issue again: grants=%d tasks=%d", store.grantsStore.Count(), len(store.tasks))
+	}
+}
+
+func TestLegacyDecisionReplayFallback(t *testing.T) {
+	existing := &Plan{Grant: &grants.ExecutionGrant{StepAllowlist: []string{"a", "b"}, MaxExecutions: 2}}
+	if !legacyReplayMatches(existing, nil) || !legacyReplayMatches(existing, &GrantOptions{StepAllowlist: []string{"b", "a"}, MaxExecutions: 2}) {
+		t.Fatal("legacy replay with matching provable options must pass")
+	}
+	if legacyReplayMatches(existing, &GrantOptions{StepAllowlist: []string{"a"}}) || legacyReplayMatches(existing, &GrantOptions{MaxExecutions: 3}) {
+		t.Fatal("legacy replay with different allowlist or maxExecutions must fail")
+	}
+}
+
+func TestCanonicalDigests(t *testing.T) {
+	d1, _ := GrantOptionsDigest(nil)
+	d2, _ := GrantOptionsDigest(&GrantOptions{TTLSeconds: int(grants.DefaultTTL.Seconds())})
+	d3, _ := GrantOptionsDigest(&GrantOptions{StepAllowlist: []string{}})
+	if d1 != d2 || d1 != d3 {
+		t.Fatal("default-equivalent options must share a digest")
+	}
+	s1, _ := GrantOptionsDigest(&GrantOptions{TargetScope: &charter.Scope{Clusters: []string{"b", "a"}}})
+	s2, _ := GrantOptionsDigest(&GrantOptions{TargetScope: &charter.Scope{Clusters: []string{"a", "b", "a"}}})
+	s3, _ := GrantOptionsDigest(&GrantOptions{TargetScope: &charter.Scope{}})
+	if s1 != s2 || s1 == s3 || s3 == d1 {
+		t.Fatal("scope lists are sets; explicit empty scope differs from absent scope")
+	}
+	details := Details{Input: "x"}
+	scopeA := &charter.Scope{Namespaces: []string{"n2", "n1"}}
+	scopeB := &charter.Scope{Namespaces: []string{"n1", "n2"}}
+	a, _ := submissionDigest("bot", details, []string{"s1", "s2"}, scopeA)
+	b, _ := submissionDigest("bot", details, []string{"s1", "s2"}, scopeB)
+	c, _ := submissionDigest("bot", details, []string{"s2", "s1"}, scopeB)
+	if a != b || a == c {
+		t.Fatal("scope order must not matter, step order must")
+	}
+	legacy, _ := legacySubmissionDigest("bot", details, []string{"s1", "s2"}, scopeA)
+	if legacy == a {
+		t.Fatal("v2 digest expected to differ from legacy encoding")
+	}
+	for _, stored := range []string{a, legacy} {
+		if ok, err := submissionMatches(stored, "bot", details, []string{"s1", "s2"}, scopeA); err != nil || !ok {
+			t.Fatalf("stored digest %s must verify", stored)
+		}
+	}
+	if ok, _ := submissionMatches(legacy, "bot", details, []string{"s2", "s1"}, scopeA); ok {
+		t.Fatal("different steps must not match")
+	}
 }
