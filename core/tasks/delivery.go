@@ -10,12 +10,6 @@ import (
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
-// DeliverySink is a future subscriber for committed delivery events. Consumers must
-// checkpoint task event sequence numbers and handle retries idempotently.
-type DeliverySink interface {
-	Deliver(context.Context, int64, map[string]any) error
-}
-
 // Delivery records a terminal task outcome in the durable task event stream and audit log.
 // The caller must commit the transaction before notifying external subscribers.
 func Delivery(ctx context.Context, tx pgx.Tx, id, status string) (bool, error) {
@@ -46,6 +40,10 @@ func Delivery(ctx context.Context, tx pgx.Tx, id, status string) (bool, error) {
 		data["trace_id"] = traceID
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id,kind,data) VALUES ($1,'run.delivery',$2)`, id, data); err != nil {
+		return false, err
+	}
+	// The receipt outbox row commits atomically with the event; ReceiptDeliverer fans it out.
+	if _, err := tx.Exec(ctx, `INSERT INTO task_receipts(task_id,terminal_status,trace_id) VALUES ($1,$2,$3) ON CONFLICT (task_id) DO NOTHING`, id, status, httpx.TraceIDFromContext(ctx)); err != nil {
 		return false, err
 	}
 	if err := audit.Append(ctx, tx, audit.Entry{Actor: "system:tasks", Action: "run.delivery", Target: "task:" + id, Detail: data}); err != nil {

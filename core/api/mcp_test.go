@@ -56,7 +56,7 @@ func TestMCPClientNegotiationAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	want := map[string]bool{"dispatch_mission": false, "get_mission": false, "match_bots": false, "list_bots": false, "delegate_task": false, "get_task": false, "list_approvals": false}
+	want := map[string]bool{"get_mission": false, "match_bots": false, "list_bots": false, "get_task": false, "list_approvals": false}
 	for _, tool := range result.Tools {
 		if _, ok := want[tool.Name]; !ok {
 			t.Errorf("unexpected tool %q", tool.Name)
@@ -80,18 +80,18 @@ func TestMCPClientNegotiationAndTools(t *testing.T) {
 func TestMCPClientBlockedDispatchAndValidation(t *testing.T) {
 	ts := mcpTestServer(t)
 	session := mcpTestConnect(t, ts.URL)
+	// Retired direct-dispatch tools are not registered and must be rejected as unknown.
 	for _, name := range []string{"delegate_task", "dispatch_mission"} {
 		t.Run(name, func(t *testing.T) {
 			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"bot": "order-sre", "input": "restart api"}})
-			if err != nil {
-				t.Fatalf("call tool: %v", err)
+			if err == nil && (result == nil || !result.IsError) {
+				t.Fatalf("retired tool %s accepted: %#v", name, result)
 			}
-			data, err := json.Marshal(result)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !result.IsError || !strings.Contains(string(data), "direct_dispatch_blocked") {
-				t.Fatalf("expected blocked dispatch: %s", data)
+			if err == nil {
+				data, _ := json.Marshal(result)
+				if strings.Contains(string(data), "\"ok\"") {
+					t.Fatalf("retired tool %s returned success: %s", name, data)
+				}
 			}
 		})
 	}
@@ -99,10 +99,10 @@ func TestMCPClientBlockedDispatchAndValidation(t *testing.T) {
 		name string
 		args map[string]any
 	}{
-		{"delegate_task", map[string]any{"bot": "order-sre"}},
-		{"dispatch_mission", map[string]any{"input": 42}},
-		{"dispatch_mission", map[string]any{"input": strings.Repeat("x", 4001)}},
-		{"dispatch_mission", map[string]any{"input": "test", "bots": []string{"1", "2", "3", "4", "5", "6", "7", "8", "9"}}},
+		{"get_task", map[string]any{}},
+		{"get_task", map[string]any{"id": 42}},
+		{"match_bots", map[string]any{"input": strings.Repeat("x", 4001)}},
+		{"get_mission", map[string]any{}},
 	} {
 		t.Run(tc.name+"_invalid", func(t *testing.T) {
 			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})

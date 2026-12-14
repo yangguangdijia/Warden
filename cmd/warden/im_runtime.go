@@ -14,6 +14,7 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/ws"
 	"github.com/yangguangdijia/warden/core/im"
 	"github.com/yangguangdijia/warden/core/im/feishu"
+	"github.com/yangguangdijia/warden/core/tasks"
 )
 
 type imConfig struct {
@@ -55,6 +56,17 @@ func (quietSDKLogger) Error(context.Context, ...interface{}) {}
 type imWorkerIntake interface {
 	PollOne(context.Context) (bool, error)
 	DispatchOne(context.Context) (bool, error)
+	DispatchReceiptOne(context.Context) (bool, error)
+}
+
+// receiptSinks returns the terminal-receipt fan-out for this instance. Feishu is
+// added only when IM is explicitly enabled; approved destinations are checked per receipt.
+func receiptSinks(c imConfig) []tasks.DeliverySink {
+	sinks := []tasks.DeliverySink{tasks.NotificationSink{}}
+	if c.enabled {
+		sinks = append(sinks, im.ReceiptSink{Tenant: c.tenant, Origin: c.origin, Enabled: true})
+	}
+	return sinks
 }
 
 func runIMWorker(ctx context.Context, intake imWorkerIntake, interval time.Duration) error {
@@ -77,7 +89,18 @@ func runIMWorker(ctx context.Context, intake imWorkerIntake, interval time.Durat
 			}
 			slog.Warn("IM outbox dispatch failed; reconciliation may be required")
 		}
-		if claimed {
+		receipt, err := intake.DispatchReceiptOne(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !receipt {
+				return errors.New("IM receipt dispatch failed")
+			}
+			// The row stays uncertain; it is never resent automatically.
+			slog.Warn("IM receipt dispatch failed; reconciliation may be required")
+		}
+		if claimed || receipt {
 			continue
 		}
 		select {
