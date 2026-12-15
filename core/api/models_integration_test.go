@@ -115,6 +115,21 @@ func TestModelGovernancePostgres(t *testing.T) {
 		t.Fatal("provider did not receive retained key")
 	}
 
+	// Presets are readable by any signed-in user; connectivity tests need admin or security
+	// and reuse the saved key without ever returning it.
+	if b := call("ordinary", "GET", "/api/models/presets", nil, 200); !strings.Contains(string(b), `"anthropic"`) {
+		t.Fatalf("presets: %s", b)
+	}
+	testBody := map[string]any{"name": "provider", "baseURL": provider.URL, "model": "second"}
+	call("auditor", "POST", "/api/models/test", testBody, 403)
+	call("ordinary", "POST", "/api/models/test", testBody, 403)
+	if b := call("security", "POST", "/api/models/test", testBody, 200); !strings.Contains(string(b), `"ok":true`) || strings.Contains(string(b), secret) {
+		t.Fatalf("test: %s", b)
+	}
+	if got := <-auth; got != "Bearer "+secret {
+		t.Fatal("connectivity test did not use saved key")
+	}
+
 	budgetPath := "/api/models/budgets/" + bot
 	for _, role := range []string{"security", "auditor", "ordinary"} {
 		call(role, "PUT", "/api/models/config", config("", true, "forbidden"), 403)

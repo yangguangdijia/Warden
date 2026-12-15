@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -294,30 +292,8 @@ func probeDocker(ctx context.Context, socket string) error {
 	return err
 }
 func probeModel(ctx context.Context, p modelgw.Provider) error {
-	u, err := url.Parse(p.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return fmt.Errorf("invalid provider URL")
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/models"
-	u.RawQuery = ""
-	u.Fragment = ""
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return err
-	}
-	if p.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.APIKey)
-	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
-	}
-	return nil
+	_, err := modelgw.ListModels(ctx, p)
+	return err
 }
 
 func weakKey(key string) bool {

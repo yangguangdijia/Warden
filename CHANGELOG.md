@@ -22,6 +22,7 @@
 
 - 任务终态回执：任务完成、失败或停止时发送站内通知；启用飞书且发起人有已批准的目的地时，同时发送只含状态和跳转链接的飞书卡片。投递失败自动退避重试，结果不确定时不重发、留待核对。
 - `warden model-config reencrypt`：把数据库中明文保存的模型 API Key 加密。
+- 模型网关多协议：除 OpenAI 兼容接口外，原生支持 Anthropic Messages、Google Gemini、Azure OpenAI 和 Ollama（`protocol`、`apiVersion`、`deployment`、`headers` 字段，`WARDEN_MODELS` 同样适用，旧配置默认 `openai`）；新增厂商预置 `GET /api/models/presets`、连通性测试 `POST /api/models/test` 与模型列表 `POST /api/models/list`，均不回显 API Key；`warden doctor` 按协议探测。
 - 模型配置多实例同步：配置更新后其他 core 实例约 5 秒内切换到新版本（`WARDEN_MODEL_CONFIG_POLL_INTERVAL` 可调）。
 - 变更步骤失败后可在同一执行授权下有限重试：每个变更步骤最多首次执行 1 次 + 重试 2 次（批准时可用授权选项 `maxStepRetries` 调整为 0–5）。只有上一次执行被明确记录为失败才允许重试；超时或未回报等结果未知的情况不自动重试，需人工核查；步骤成功后不再允许执行。重试仍做完整的授权校验（撤销、过期、急停、范围、摘要）并计入最大执行次数，审计记录每次重试的序号。升级前签发的授权保持只执行一次。
 - 新增「团队负责人」角色（`lead`）：只对所属团队生效，可审核、驳回和遗忘本团队范围的记忆，并可查看本团队全部 Bot 与任务；不能管理用户、解除急停或修改模型配置。Web 用户管理和 `warden user add -roles lead -team ...` 均可分配，团队负责人必须填写所属团队。
