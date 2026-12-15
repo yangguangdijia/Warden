@@ -77,7 +77,13 @@ func (s *Server) userRoutes(api *http.ServeMux) {
 	}))
 	for path, disabled := range map[string]bool{"disable": true, "enable": false} {
 		api.Handle("POST /api/admin/users/{id}/"+path, admin(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
-			return okOr(w, svc.SetDisabled(r.Context(), u.ID, actor(u), r.PathValue("id"), disabled))
+			if err := svc.SetDisabled(r.Context(), u.ID, actor(u), r.PathValue("id"), disabled); err != nil {
+				return err
+			}
+			if disabled {
+				s.reassignAfterDisable(r.Context())
+			}
+			return okOr(w, nil)
 		}))
 	}
 	api.Handle("POST /api/admin/users/{id}/reset-password", admin(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {

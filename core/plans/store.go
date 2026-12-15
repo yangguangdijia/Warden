@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
+	"github.com/yangguangdijia/warden/core/notify"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
@@ -55,8 +57,15 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	return draft, team, err
 }
 
-const planVisibility = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
-		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team))`
+// planActionable: the viewer is the requester (own plans) or a current reviewer / active delegate of one.
+const planActionable = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
+		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team)
+		OR EXISTS (SELECT 1 FROM plan_review_assignments a WHERE a.plan_id=rev.plan_id AND a.revision=rev.revision AND a.revoked_at IS NULL
+			AND (a.reviewer_id=viewer.id OR EXISTS (SELECT 1 FROM review_delegations d WHERE d.user_id=a.reviewer_id AND d.delegate_id=viewer.id
+				AND d.revoked_at IS NULL AND clock_timestamp()>=d.starts_at AND clock_timestamp()<d.ends_at))))`
+
+// planVisibility adds the read-only ledger roles: admin, security and auditor see every plan.
+const planVisibility = `(` + planActionable + ` OR viewer.roles && ARRAY['admin','security','auditor']::text[])`
 
 func readPlan(ctx context.Context, query db.Querier, actorID, planID string, revision int) (*Plan, error) {
 	if !planIDFormat.MatchString(planID) {
@@ -75,6 +84,9 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 		Scan(&plan.RequestID, &plan.PlanID, &plan.RequestedBy, &plan.Revision, &plan.Digest, &plan.ExpiresAt, &plan.Draft, &plan.Status, &plan.Review)
 	if err != nil {
 		return nil, notFound(err)
+	}
+	if plan.ReviewState, err = loadReviewState(ctx, query, actorID, &plan); err != nil {
+		return nil, err
 	}
 	if plan.Status == "approved" {
 		if grant, gerr := (&grants.PGStore{}).GetByPlanRevision(ctx, query, plan.PlanID, plan.Revision); gerr == nil && grant != nil {
@@ -99,7 +111,7 @@ func (service Service) ListPending(ctx context.Context, actor *bots.User, limit 
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
 		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
 		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
-		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+planVisibility+`
+		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+planActionable+`
 		ORDER BY rev.created_at DESC, req.plan_id DESC LIMIT $2`, actor.ID, limit+1)
 	if err != nil {
 		return nil, false, err
@@ -131,8 +143,8 @@ func lockedPlan(ctx context.Context, tx pgx.Tx, actor *bots.User, planID string)
 	var id string
 	err := tx.QueryRow(ctx, `SELECT req.id FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
-		WHERE req.plan_id=$2 AND ((b.team<>'' AND b.team=viewer.team AND (b.owner_id=viewer.id OR req.requested_by=viewer.id))
-		OR (b.team='' AND b.owner_id=viewer.id AND req.requested_by=viewer.id))
+		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
+		WHERE req.plan_id=$2 AND `+planActionable+`
 		FOR UPDATE OF req FOR SHARE OF b,viewer`, actor.ID, planID).Scan(&id)
 	if err != nil {
 		return nil, notFound(err)
@@ -141,6 +153,11 @@ func lockedPlan(ctx context.Context, tx pgx.Tx, actor *bots.User, planID string)
 }
 
 func record(ctx context.Context, tx pgx.Tx, actor *bots.User, action, recipient, message string, plan *Plan) error {
+	return recordAs(ctx, tx, actor, "", action, recipient, message, plan)
+}
+
+// recordAs writes the notice and audit entry; onBehalfOf names the reviewer a delegate acted for ("代 X 审批").
+func recordAs(ctx context.Context, tx pgx.Tx, actor *bots.User, onBehalfOf, action, recipient, message string, plan *Plan) error {
 	if recipient != "" {
 		link := fmt.Sprintf("/api/v3/plans/%s?revision=%d", plan.PlanID, plan.Revision)
 		if err := inbox.Add(ctx, tx, recipient, "plan", message, fmt.Sprintf("方案 %s · 修订 %d", plan.PlanID, plan.Revision), link); err != nil {
@@ -154,7 +171,17 @@ func record(ctx context.Context, tx pgx.Tx, actor *bots.User, action, recipient,
 	if plan.TaskID != "" {
 		detail["taskId"] = plan.TaskID
 	}
-	return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor.Username, Action: action, Target: "plan:" + plan.PlanID, Detail: detail})
+	entry := audit.Entry{Actor: "user:" + actor.Username, Action: action, Target: "plan:" + plan.PlanID, Detail: detail}
+	if onBehalfOf != "" {
+		entry.OnBehalfOf = "user:" + onBehalfOf
+		detail["onBehalfOf"] = onBehalfOf
+		detail["note"] = "代 " + onBehalfOf + " 审批"
+	}
+	if plan.ReviewState != nil && len(plan.ReviewState.Approvals) > 0 {
+		detail["approvals"] = len(plan.ReviewState.Approvals)
+		detail["requiredApprovals"] = plan.ReviewState.Required
+	}
+	return audit.Append(ctx, tx, entry)
 }
 
 func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, draft Draft, details Details) error {
@@ -164,11 +191,21 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		draft.Steps = []string{}
 	}
 	plan.Status = "pending_review"
-	message := "有新的待审需求方案"
+	var resolution Resolution
 	if len(draft.Questions) != 0 {
 		plan.Status, draft.ReviewerID = "needs_clarification", ""
-	} else if draft.ReviewerID == "" {
-		plan.Status = "awaiting_reviewer"
+	} else {
+		var err error
+		resolution, err = ResolveReviewers(ctx, tx, draft.BotID, plan.RequestedBy, draft.Steps, details, draft.TargetScope)
+		if err != nil {
+			return err
+		}
+		draft.ReviewerID = ""
+		if resolution.Ready() {
+			draft.ReviewerID = resolution.Reviewers[0].ID
+		} else {
+			plan.Status = "awaiting_reviewer"
+		}
 	}
 	plan.Draft = draft
 	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()+interval '24 hours'`).Scan(&plan.ExpiresAt); err != nil {
@@ -185,7 +222,28 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		draft.ReviewerID, plan.Status, draft, digest, plan.ExpiresAt); err != nil {
 		return err
 	}
-	return record(ctx, tx, actor, "plan.revision.create", draft.ReviewerID, message, plan)
+	if plan.Status != "needs_clarification" {
+		if err := writeAssignments(ctx, tx, plan, resolution); err != nil {
+			return err
+		}
+	}
+	if err := record(ctx, tx, actor, "plan.revision.create", "", "", plan); err != nil {
+		return err
+	}
+	if plan.Status != "pending_review" {
+		return nil
+	}
+	recipients := []string{}
+	for _, list := range [][]Candidate{resolution.Reviewers, resolution.Security} {
+		for _, c := range list {
+			recipients = append(recipients, c.ID)
+		}
+	}
+	message := "有新的待审需求方案"
+	if resolution.Fallback == SourceAdmin {
+		message = "有新的待审需求方案（团队内无可用评审人，已转给管理员）"
+	}
+	return notifyReviewers(ctx, tx, plan, recipients, notify.TypeReviewPending, message, "pending")
 }
 
 func (service Service) Submit(ctx context.Context, actor *bots.User, input Submission) (*Plan, error) {
@@ -275,9 +333,10 @@ func (service Service) Revise(ctx context.Context, actor *bots.User, planID stri
 }
 
 type pgApprovalTx struct {
-	tx     pgx.Tx
-	grants *grants.PGStore
-	actor  *bots.User
+	tx       pgx.Tx
+	grants   *grants.PGStore
+	actor    *bots.User
+	onBehalf string // username of the reviewer the actor stands in for
 }
 
 func (p *pgApprovalTx) LoadForApproval(ctx context.Context, actor *bots.User, planID string) (*ApprovalContext, error) {
@@ -314,7 +373,19 @@ func (p *pgApprovalTx) LoadForApproval(ctx context.Context, actor *bots.User, pl
 	if err != nil {
 		return nil, err
 	}
+	var el *Eligibility
+	var hasMeta bool
+	if err := p.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM plan_review_meta WHERE plan_id=$1 AND revision=$2)`, plan.PlanID, plan.Revision).Scan(&hasMeta); err != nil {
+		return nil, err
+	}
+	if hasMeta {
+		if el, err = eligibilityFor(ctx, p.tx, actor.ID, plan, plan.Draft.BotID); err != nil {
+			return nil, err
+		}
+		p.onBehalf = el.OnBehalfName
+	}
 	return &ApprovalContext{
+		Eligibility:    el,
 		Plan:           plan,
 		BotTeam:        team,
 		BotRunning:     botRunning,
@@ -346,9 +417,39 @@ func (p *pgApprovalTx) FindDecisionByKey(ctx context.Context, planID, reviewerID
 }
 
 func (p *pgApprovalTx) RecordDecision(ctx context.Context, rec DecisionRecord) error {
-	_, err := p.tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason,grant_options_digest)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`, rec.PlanID, rec.Revision, rec.ReviewerID, rec.Key, rec.Decision, rec.Reason, rec.OptionsDigest)
+	_, err := p.tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason,grant_options_digest,on_behalf_of)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8::text,'')::uuid)`, rec.PlanID, rec.Revision, rec.ReviewerID, rec.Key, rec.Decision, rec.Reason, rec.OptionsDigest, rec.OnBehalfOf)
 	return err
+}
+
+func (p *pgApprovalTx) FindVoteByKey(ctx context.Context, planID, reviewerID, key string) (int, string, bool, error) {
+	var revision int
+	var reason string
+	err := p.tx.QueryRow(ctx, `SELECT revision, reason FROM plan_approvals WHERE plan_id=$1 AND reviewer_id=$2 AND idempotency_key=$3`,
+		planID, reviewerID, key).Scan(&revision, &reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	return revision, reason, err == nil, err
+}
+
+func (p *pgApprovalTx) RecordVote(ctx context.Context, plan *Plan, actor *bots.User, el *Eligibility, key, reason string) error {
+	if _, err := p.tx.Exec(ctx, `INSERT INTO plan_approvals(plan_id,revision,reviewer_id,on_behalf_of,as_security,idempotency_key,reason)
+		VALUES ($1,$2,$3,NULLIF($4::text,'')::uuid,$5,$6,$7)`, plan.PlanID, plan.Revision, actor.ID, el.OnBehalfOf, el.AsSecurity, key, reason); err != nil {
+		return err
+	}
+	others, err := activeReviewers(ctx, p.tx, plan)
+	if err != nil {
+		return err
+	}
+	pending := others[:0]
+	for _, id := range others {
+		if id == actor.ID || id == el.OnBehalfOf || slices.ContainsFunc(el.Votes, func(v Vote) bool { return v.ReviewerID == id || v.OnBehalfOf == id }) {
+			continue
+		}
+		pending = append(pending, id)
+	}
+	return notifyReviewers(ctx, p.tx, plan, pending, notify.TypeReviewPending, "方案已有评审人批准，还需要你的批准", fmt.Sprintf("vote:%s", actor.ID))
 }
 
 func (p *pgApprovalTx) IssueGrant(ctx context.Context, team string, req grants.IssueRequest) (*grants.ExecutionGrant, error) {
@@ -374,7 +475,7 @@ func (p *pgApprovalTx) BindGrantTask(ctx context.Context, grant *grants.Executio
 }
 
 func (p *pgApprovalTx) RecordAuditAndNotice(ctx context.Context, actor *bots.User, action, recipient, message string, plan *Plan) error {
-	return record(ctx, p.tx, actor, action, recipient, message, plan)
+	return recordAs(ctx, p.tx, actor, p.onBehalf, action, recipient, message, plan)
 }
 
 func (p *pgApprovalTx) ReloadPlan(ctx context.Context, actor *bots.User, planID string) (*Plan, error) {

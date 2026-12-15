@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/yangguangdijia/warden/core/notify"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -62,7 +63,7 @@ type imWorkerIntake interface {
 // receiptSinks returns the terminal-receipt fan-out for this instance. Feishu is
 // added only when IM is explicitly enabled; approved destinations are checked per receipt.
 func receiptSinks(c imConfig) []tasks.DeliverySink {
-	sinks := []tasks.DeliverySink{tasks.NotificationSink{}}
+	sinks := []tasks.DeliverySink{tasks.NotificationSink{}, notify.ReceiptSink{}}
 	if c.enabled {
 		sinks = append(sinks, im.ReceiptSink{Tenant: c.tenant, Origin: c.origin, Enabled: true})
 	}

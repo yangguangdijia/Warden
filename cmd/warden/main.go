@@ -26,6 +26,8 @@ import (
 	"github.com/yangguangdijia/warden/core/memory"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
+	"github.com/yangguangdijia/warden/core/notify"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/roles"
 	"github.com/yangguangdijia/warden/core/schedules"
 	"github.com/yangguangdijia/warden/core/tasks"
@@ -182,7 +184,13 @@ func runCore(ctx context.Context) error {
 		go harness.New(pool, models, gw).WithGate(execGate).Run(ctx)
 	}
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
-	go (schedules.Service{Pool: pool}).Run(ctx)
+	go (schedules.Service{Pool: pool, Jobs: []func(context.Context) error{
+		func(ctx context.Context) error { _, err := (plans.ReviewSweeper{Pool: pool}).Sweep(ctx); return err },
+		func(ctx context.Context) error {
+			_, err := (notify.Dispatcher{Pool: pool}).DeliverDue(ctx, 50)
+			return err
+		},
+	}}).Run(ctx)
 	boot := users.BootstrapConfigFromEnv(os.Getenv)
 	if res, err := (users.Service{Pool: pool}).Bootstrap(ctx, boot); err != nil {
 		return fmt.Errorf("初始化管理员: %w", err)

@@ -87,6 +87,7 @@ type Plan struct {
 	Review      *Review                `json:"review,omitempty"`
 	Grant       *grants.ExecutionGrant `json:"grant,omitempty"`
 	TaskID      string                 `json:"taskId,omitempty"`
+	ReviewState *ReviewState           `json:"reviewState,omitempty"`
 }
 
 var keyFormat = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)

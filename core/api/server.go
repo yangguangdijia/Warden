@@ -155,6 +155,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	api := http.NewServeMux()
 	s.planRoutes(api)
+	s.reviewerRoutes(api)
 	s.shadowRoutes(api)
 	s.userRoutes(api)
 	api.Handle("GET /api/overview", h(s.overview))
