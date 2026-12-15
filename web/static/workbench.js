@@ -1,5 +1,5 @@
 const taskLimit = 200;
-const taskPath = `/api/tasks?mine=1&limit=${taskLimit}`;
+const taskPath = `/api/tasks?mine=1&sort=priority&limit=${taskLimit}`;
 const lanes = [
   {id: 'attention', label: '需关注', statuses: ['waiting_approval', 'paused', 'needs_human', 'failed'], empty: '近期没有需要关注的任务。'},
   {id: 'active', label: '进行中', statuses: ['blocked', 'queued', 'planning', 'running'], empty: '当前没有进行中的近期任务。'},

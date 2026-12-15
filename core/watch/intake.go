@@ -22,6 +22,7 @@ type Outcome struct {
 	Status    string `json:"status"`
 	Reason    string `json:"reason,omitempty"`
 	TaskID    string `json:"taskId,omitempty"`
+	PlanID    string `json:"planId,omitempty"`
 	Duplicate bool   `json:"duplicate,omitempty"`
 }
 

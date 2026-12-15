@@ -1,4 +1,4 @@
-// Package schedules creates proposal-only tasks on a fixed interval. Missed slots coalesce.
+// Package schedules turns due rules into requirements (plan drafts) for normal review. Missed slots coalesce.
 package schedules
 
 import (
@@ -8,9 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"strconv"
+
+	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/grants"
+	"github.com/yangguangdijia/warden/core/inbox"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -24,6 +30,7 @@ type Input struct {
 }
 type Rule struct {
 	ID          string    `json:"id"`
+	LastPlan    string    `json:"lastPlan"`
 	Bot         string    `json:"bot"`
 	Instruction string    `json:"instruction"`
 	Minutes     int       `json:"minutes"`
@@ -65,7 +72,7 @@ func (s Service) Create(ctx context.Context, uid string, in Input) (string, erro
 	return id, err
 }
 func (s Service) List(ctx context.Context, uid string) ([]Rule, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT s.id,b.name,s.instruction,s.minutes,s.enabled,s.next_at,coalesce(s.last_task::text,''),s.last_reason FROM schedules s JOIN bots b ON b.id=s.bot_id WHERE s.owner_id=$1 ORDER BY s.created_at DESC`, uid)
+	rows, err := s.Pool.Query(ctx, `SELECT s.id,coalesce(s.last_plan::text,''),b.name,s.instruction,s.minutes,s.enabled,s.next_at,coalesce(s.last_task::text,''),s.last_reason FROM schedules s JOIN bots b ON b.id=s.bot_id WHERE s.owner_id=$1 ORDER BY s.created_at DESC`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +105,8 @@ func (s Service) Tick(ctx context.Context) error {
 		err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 			var id, uid, bot, in, user string
 			var allowed bool
-			err := tx.QueryRow(ctx, `SELECT s.id,s.owner_id,s.bot_id,s.instruction,u.username,(`+usable+`) FROM schedules s JOIN users u ON u.id=s.owner_id JOIN bots b ON b.id=s.bot_id WHERE s.enabled AND s.next_at<=now() ORDER BY s.next_at,s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`).Scan(&id, &uid, &bot, &in, &user, &allowed)
+			var next time.Time
+			err := tx.QueryRow(ctx, `SELECT s.id,s.owner_id,s.bot_id,s.instruction,u.username,(`+usable+`),s.next_at FROM schedules s JOIN users u ON u.id=s.owner_id JOIN bots b ON b.id=s.bot_id WHERE s.enabled AND s.next_at<=now() ORDER BY s.next_at,s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`).Scan(&id, &uid, &bot, &in, &user, &allowed, &next)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -112,14 +120,21 @@ func (s Service) Tick(ctx context.Context) error {
 				}
 				return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", Action: "schedule.suspend", Target: "schedule:" + id})
 			}
-			// P0 bypass closure: scheduled runs cannot enqueue ungranted tasks directly.
-			_ = bot
-			_ = in
-			const blockedReason = "直接派发已关闭：周期任务需经由计划审批与 ExecutionGrant 授权"
-			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_reason=$2,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, blockedReason); err != nil {
+			// C4: a due schedule never enqueues a task. It generates a requirement on behalf of
+			// the rule creator, which then goes through normal plan review and grant issuance.
+			plan, perr := generateRequest(ctx, tx, id, uid, user, bot, in, next)
+			if perr != nil {
+				reason := "生成需求失败：" + errMessage(perr)
+				if _, err = tx.Exec(ctx, `UPDATE schedules SET last_reason=$2,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, tasks.Clip(reason, 200)); err != nil {
+					return err
+				}
+				return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.request.failed", Target: "schedule:" + id, Detail: map[string]any{"reason": reason}})
+			}
+			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_plan=$2,last_reason=$3,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, plan.PlanID, requestedReason); err != nil {
 				return err
 			}
-			return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.dispatch.blocked", Target: "schedule:" + id, Detail: map[string]any{"reason": blockedReason, "code": "direct_dispatch_blocked"}})
+			return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.request.create", Target: "schedule:" + id,
+				Detail: map[string]any{"planId": plan.PlanID, "revision": plan.Revision, "status": plan.Status}})
 		})
 		if err != nil {
 			return err
@@ -129,6 +144,41 @@ func (s Service) Tick(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+const requestedReason = "已生成需求，等待补全目标与工具后评审"
+
+// generateRequest submits the schedule's instruction as a requirement inside a savepoint, so a
+// rejected submission (Bot no longer visible, reviewer missing...) never aborts the tick.
+func generateRequest(ctx context.Context, tx pgx.Tx, id, uid, user, bot, instruction string, slot time.Time) (*plans.Plan, error) {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer sp.Rollback(ctx)
+	actor := &bots.User{ID: uid, Username: user}
+	plan, err := plans.SubmitTx(ctx, sp, actor, plans.Submission{
+		Details:        plans.Details{Input: instruction},
+		Bot:            bot,
+		IdempotencyKey: "schedule:" + id + ":" + strconv.FormatInt(slot.Unix(), 10),
+		Source:         &plans.Source{Kind: "schedule", Ref: id, Label: "周期任务"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	link := fmt.Sprintf("/api/v3/plans/%s?revision=%d", plan.PlanID, plan.Revision)
+	if err := inbox.Add(ctx, sp, uid, "plan", "周期任务已生成需求，请补全后提交评审", tasks.Clip(instruction, 120), link); err != nil {
+		return nil, err
+	}
+	return plan, sp.Commit(ctx)
+}
+
+func errMessage(err error) string {
+	var he *httpx.Error
+	if errors.As(err, &he) {
+		return he.Message
+	}
+	return "内部错误"
 }
 
 // CheckDirectDispatch returns the P0 bypass-closure error for direct schedule task dispatch.

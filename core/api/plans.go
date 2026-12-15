@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/yangguangdijia/warden/core/bots"
@@ -15,7 +16,7 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 	grantStore := &grants.PGStore{Pool: server.pool, Gate: server.gate}
 	mux.Handle("POST /api/v3/requests", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		var input plans.Submission
-		if err := httpx.Decode(request, 1<<16, &input); err != nil {
+		if err := httpx.Decode(request, plans.MaxRequestBody, &input); err != nil {
 			return err
 		}
 		plan, err := service.Submit(request.Context(), user, input)
@@ -25,6 +26,64 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 		response.Header().Set("Location", "/api/v3/plans/"+plan.PlanID)
 		httpx.JSON(response, http.StatusCreated, plan)
 		return nil
+	}))
+	mux.Handle("GET /api/v3/requests", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		limit := 100
+		if raw := request.URL.Query().Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 200 {
+				return httpx.Errf(400, "invalid_limit", "limit 须为 1 至 200 的整数")
+			}
+			limit = n
+		}
+		items, err := service.ListMine(request.Context(), user, limit)
+		if err != nil {
+			return err
+		}
+		return ok(response, map[string]any{"requests": items})
+	}))
+	mux.Handle("GET /api/v3/requests/options", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		options, err := service.Options(request.Context(), user, request.URL.Query().Get("bot"))
+		if err != nil {
+			return err
+		}
+		return ok(response, options)
+	}))
+	// Read-only: computes the effective authorization the form would request. Writes nothing.
+	mux.Handle("POST /api/v3/requests/preview", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		var input plans.PreviewInput
+		if err := httpx.Decode(request, 1<<16, &input); err != nil {
+			return err
+		}
+		preview, err := service.PreviewScope(request.Context(), user, input)
+		if err != nil {
+			return err
+		}
+		return ok(response, preview)
+	}))
+	mux.Handle("GET /api/v3/request-drafts/{id}", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		draft, err := service.GetDraft(request.Context(), user, request.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		return ok(response, draft)
+	}))
+	mux.Handle("GET /api/v3/plans/{id}/attachments/{sha}", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		file, data, err := service.AttachmentContent(request.Context(), user.ID, request.PathValue("id"), request.PathValue("sha"))
+		if err != nil {
+			return err
+		}
+		contentType := "text/plain; charset=utf-8"
+		if file.IsImage() {
+			contentType = file.Mime
+		}
+		response.Header().Set("Content-Type", contentType)
+		response.Header().Set("X-Content-Type-Options", "nosniff")
+		response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		response.Header().Set("Cache-Control", "private, no-store")
+		response.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+url.PathEscape(file.Name))
+		_, err = response.Write(data)
+		return err
 	}))
 	mux.Handle("GET /api/v3/plans", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		limit := 50
@@ -62,7 +121,7 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 	}))
 	mux.Handle("POST /api/v3/plans/{id}/revisions", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		var input plans.Revision
-		if err := httpx.Decode(request, 1<<16, &input); err != nil {
+		if err := httpx.Decode(request, plans.MaxRequestBody, &input); err != nil {
 			return err
 		}
 		plan, err := service.Revise(request.Context(), user, request.PathValue("id"), input)

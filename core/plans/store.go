@@ -100,7 +100,7 @@ func (service Service) ListPending(ctx context.Context, actor *bots.User, limit 
 		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
 		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
 		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+planVisibility+`
-		ORDER BY rev.created_at DESC, req.plan_id DESC LIMIT $2`, actor.ID, limit+1)
+		ORDER BY `+PriorityOrderSQL+`, req.due_at ASC NULLS LAST, rev.created_at DESC, req.plan_id DESC LIMIT $2`, actor.ID, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -148,6 +148,27 @@ func record(ctx context.Context, tx pgx.Tx, actor *bots.User, action, recipient,
 		}
 	}
 	detail := map[string]any{"requestId": plan.RequestID, "revision": plan.Revision, "digest": plan.Digest, "status": plan.Status}
+	if d := plan.Draft; d.Priority != "" || d.DueAt != nil || len(d.Links) > 0 || len(d.Attachments) > 0 || d.Source != nil {
+		if d.Priority != "" {
+			detail["priority"] = d.Priority
+		}
+		if d.DueAt != nil {
+			detail["dueAt"] = d.DueAt.UTC().Format(time.RFC3339)
+		}
+		if len(d.Links) > 0 {
+			detail["links"] = d.Links
+		}
+		if len(d.Attachments) > 0 {
+			files := make([]map[string]any, 0, len(d.Attachments))
+			for _, a := range d.Attachments {
+				files = append(files, map[string]any{"name": a.Name, "sha256": a.SHA256, "size": a.Size, "mime": a.Mime})
+			}
+			detail["attachments"] = files
+		}
+		if d.Source != nil {
+			detail["source"] = d.Source
+		}
+	}
 	if plan.Grant != nil {
 		detail["grantId"] = plan.Grant.ID
 	}
@@ -158,6 +179,11 @@ func record(ctx context.Context, tx pgx.Tx, actor *bots.User, action, recipient,
 }
 
 func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, draft Draft, details Details) error {
+	stored, err := storeAttachments(ctx, tx, plan.PlanID, actor.ID, details.Attachments)
+	if err != nil {
+		return err
+	}
+	details.Attachments = stored
 	draft.Details = details
 	draft.Questions = draft.questions()
 	if draft.Steps == nil {
@@ -180,6 +206,10 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		return err
 	}
 	plan.Digest = digest
+	if _, err := tx.Exec(ctx, `UPDATE plan_requests SET priority=COALESCE(NULLIF($2,''),'normal'), due_at=$3 WHERE plan_id=$1`,
+		plan.PlanID, draft.Priority, draft.DueAt); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO plan_revisions(plan_id,revision,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,digest,expires_at)
 		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,'')::uuid,$7,$8,$9,$10)`, plan.PlanID, plan.Revision, draft.BotID, draft.BotVersion, plan.RequestedBy,
 		draft.ReviewerID, plan.Status, draft, digest, plan.ExpiresAt); err != nil {
@@ -189,14 +219,30 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 }
 
 func (service Service) Submit(ctx context.Context, actor *bots.User, input Submission) (*Plan, error) {
+	var plan *Plan
+	err := db.Tx(ctx, service.Pool, func(tx pgx.Tx) error {
+		var err error
+		plan, err = SubmitTx(ctx, tx, actor, input)
+		return err
+	})
+	return plan, err
+}
+
+// SubmitTx submits a requirement inside the caller's transaction (used by schedules and
+// watches so generating the requirement and advancing the rule commit together).
+func SubmitTx(ctx context.Context, tx pgx.Tx, actor *bots.User, input Submission) (*Plan, error) {
 	if err := input.Details.normalize(); err != nil {
 		return nil, err
 	}
 	if err := checkKey(input.IdempotencyKey); err != nil {
 		return nil, err
 	}
+	input.DraftID = strings.TrimSpace(input.DraftID)
+	if input.DraftID != "" && !planIDFormat.MatchString(input.DraftID) {
+		return nil, httpx.Errf(400, "invalid_draft", "需求草稿无效")
+	}
 	plan := &Plan{RequestedBy: actor.ID, Revision: 1}
-	err := db.Tx(ctx, service.Pool, func(tx pgx.Tx) error {
+	err := func() error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))`, actor.ID, input.IdempotencyKey); err != nil {
 			return err
 		}
@@ -209,7 +255,7 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 			if err != nil {
 				return err
 			}
-			same, err := submissionMatches(previous, original.Draft.BotID, input.Details, input.Steps, input.TargetScope)
+			same, err := submissionMatches(previous, original.Draft.BotID, input.Details.forDigest(), input.Steps, input.TargetScope)
 			if err != nil {
 				return err
 			}
@@ -226,7 +272,7 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 		if err != nil {
 			return err
 		}
-		signature, err := submissionDigest(draft.BotID, input.Details, input.Steps, input.TargetScope)
+		signature, err := submissionDigest(draft.BotID, input.Details.forDigest(), input.Steps, input.TargetScope)
 		if err != nil {
 			return err
 		}
@@ -235,9 +281,30 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 			actor.ID, draft.BotID, team, input.IdempotencyKey, signature).Scan(&plan.RequestID, &plan.PlanID); err != nil {
 			return err
 		}
-		draft.Steps, draft.TargetScope = input.Steps, input.TargetScope
+		source := input.Source
+		if input.DraftID != "" {
+			var fromDraft Source
+			err := tx.QueryRow(ctx, `UPDATE request_drafts SET consumed_at=clock_timestamp(), plan_id=$3
+				WHERE id=$1 AND user_id=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING source`,
+				input.DraftID, actor.ID, plan.PlanID).Scan(&fromDraft)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.Errf(409, "draft_unavailable", "需求草稿已提交、已过期或不属于你")
+			}
+			if err != nil {
+				return err
+			}
+			if fromDraft.Kind != "" {
+				source = &fromDraft
+			}
+		}
+		if source != nil {
+			if _, err := tx.Exec(ctx, `UPDATE plan_requests SET source=$2 WHERE plan_id=$1`, plan.PlanID, source); err != nil {
+				return err
+			}
+		}
+		draft.Steps, draft.TargetScope, draft.Source, draft.IntentInput = input.Steps, input.TargetScope, source, input.IntentInput
 		return addRevision(ctx, tx, actor, plan, draft, input.Details)
-	})
+	}()
 	return plan, err
 }
 
@@ -269,6 +336,7 @@ func (service Service) Revise(ctx context.Context, actor *bots.User, planID stri
 			return err
 		}
 		draft.Steps, draft.TargetScope = input.Steps, input.TargetScope
+		draft.Source, draft.IntentInput = current.Draft.Source, current.Draft.IntentInput
 		return addRevision(ctx, tx, actor, plan, draft, input.Details)
 	})
 	return plan, err
@@ -357,12 +425,18 @@ func (p *pgApprovalTx) IssueGrant(ctx context.Context, team string, req grants.I
 
 func (p *pgApprovalTx) EnqueueTask(ctx context.Context, plan *Plan, grant *grants.ExecutionGrant, actor *bots.User) (string, error) {
 	scope := grant.TargetScope
+	input, intent, err := composeTaskInput(ctx, p.tx, plan)
+	if err != nil {
+		return "", err
+	}
 	return tasks.Insert(ctx, p.tx, tasks.Spec{
 		BotID:       plan.Draft.BotID,
 		BotVersion:  plan.Draft.BotVersion,
 		RequestedBy: plan.RequestedBy,
 		Source:      "plan",
-		Input:       plan.Draft.Input,
+		Title:       tasks.Clip(Redact(plan.Draft.Input), 60),
+		Input:       input,
+		IntentInput: &intent,
 		GrantID:     grant.ID,
 		ScopeCap:    &scope,
 		Actor:       "user:" + actor.Username,

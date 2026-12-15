@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/memory"
@@ -435,10 +436,14 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, u *bots.Use
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 	q := r.URL.Query()
-	list, err := s.rows(r.Context(), `SELECT t.id, t.title, t.status, t.source, t.confidence, t.created_at, t.finished_at, b.name AS bot, b.id AS bot_id, u.username AS requester
+	// sort=priority (task board): requirement priority, then due time, then recency.
+	list, err := s.rows(r.Context(), `SELECT t.id, t.title, t.status, t.source, t.confidence, t.created_at, t.finished_at, b.name AS bot, b.id AS bot_id, u.username AS requester,
+		coalesce(req.priority,'normal') AS priority, req.due_at
 		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by
+		LEFT JOIN execution_grants g ON g.task_id=t.id LEFT JOIN plan_requests req ON req.plan_id=g.plan_id
 		WHERE (t.requested_by=$1::uuid OR `+visibleBot+`) AND ($4='' OR t.status=$4) AND ($5='' OR b.id::text=$5 OR b.name=$5) AND (NOT $7 OR t.requested_by=$1::uuid)
-		ORDER BY t.created_at DESC LIMIT $6`, u.ID, u.Team, u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1")
+		ORDER BY CASE WHEN $8 THEN `+plans.PriorityOrderSQL+` ELSE 0 END, CASE WHEN $8 THEN req.due_at END ASC NULLS LAST, t.created_at DESC LIMIT $6`,
+		u.ID, u.Team, u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1", q.Get("sort") == "priority")
 	if err != nil {
 		return err
 	}

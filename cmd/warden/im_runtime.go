@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/larksuite/oapi-sdk-go/v3/ws"
 	"github.com/yangguangdijia/warden/core/im"
 	"github.com/yangguangdijia/warden/core/im/feishu"
@@ -119,7 +120,20 @@ func serveWithIM(ctx context.Context, cancel context.CancelFunc, pool *pgxpool.P
 	if err != nil {
 		return errors.New("IM adapter initialization failed")
 	}
-	d := dispatcher.NewEventDispatcher("", "").OnP2CardActionTrigger(adapter.HandleEvent)
+	tasks := im.TaskIntake{Store: im.Store{Pool: pool}, Adapter: adapter, Origin: c.origin, Tenant: c.tenant, SendTimeout: 10 * time.Second, Enabled: true}
+	d := dispatcher.NewEventDispatcher("", "").OnP2CardActionTrigger(adapter.HandleEvent).
+		OnP2MessageReceiveV1(func(ctx context.Context, e *larkim.P2MessageReceiveV1) error {
+			// "/任务 描述" from a bound user creates a requirement draft and replies with a Web link.
+			err := adapter.HandleMessage(ctx, e, func(ctx context.Context, m feishu.Message) error {
+				_, err := tasks.HandleMessage(ctx, im.TaskMessage{Tenant: m.TenantKey, EventID: m.EventID, OpenID: m.OpenID, ChatID: m.ChatID,
+					ChatType: m.ChatType, MessageID: m.MessageID, Text: m.Text, MentionedBot: m.MentionedBot})
+				return err
+			})
+			if err != nil && !errors.Is(err, im.ErrUnbound) && !errors.Is(err, im.ErrUnavailable) {
+				slog.Warn("IM task message handling failed")
+			}
+			return nil
+		})
 	client := ws.NewClient(c.appID, c.secret, ws.WithEventHandler(d), ws.WithLogger(quietSDKLogger{}))
 	intake := im.Intake{Store: im.Store{Pool: pool}, Adapter: adapter, Origin: c.origin, Tenant: c.tenant, SendTimeout: 10 * time.Second, Enabled: true}
 	return superviseIM(ctx, cancel, serve, func(ctx context.Context) error {
