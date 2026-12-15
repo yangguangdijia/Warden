@@ -33,6 +33,7 @@ class Console(unittest.TestCase):
             '/api/estop': {'estops': []}, '/api/approvals': {'approvals': []}, '/api/bots': {'bots': BOTS},
             '/api/notifications': {'unread': 0, 'notifications': []}, '/api/missions': {'missions': []},
             '/api/tasks': {'tasks': []}, ('GET', '/api/v3/plans'): {'plans': [], 'truncated': False},
+            '/api/memory/candidates': {'candidates': []}, '/api/admin/users': {'users': [], 'roles': []},
         }
         self.page.route('**/*', self.respond)
 
@@ -72,40 +73,49 @@ class Console(unittest.TestCase):
             with self.subTest(path=path):
                 self.open(path)
                 expect(self.page).to_have_url(BASE + '#/console')
-                expect(self.page.get_by_text('旧入口已迁移至治理指挥台。')).to_be_visible()
-                expect(self.page.get_by_role('heading', name='整案指挥台')).to_be_visible()
+                expect(self.page.get_by_text('旧入口已迁移至方案审阅。')).to_be_visible()
+                expect(self.page.get_by_role('heading', name='方案审阅')).to_be_visible()
 
     def test_estop_status_and_release_warning(self):
-        self.answers['/api/estop'] = {'estops': [dict(scope='global', target='*', reason='测试原因', active=True)]}
+        # 新界面：顶栏急停状态胶囊 + 生效时的横幅；解除在急停页逐条进行，并提示旧授权不恢复。
+        self.answers['/api/estop'] = {'estops': [dict(scope='global', target='*', reason='测试原因', active=True, actor='user:alice', updated_at='2026-12-15T01:00:00Z')]}
         self.open('/console')
         banner = self.page.locator('.estop-banner')
         expect(banner).to_contain_text('急停生效中')
         expect(banner).to_contain_text('测试原因')
-        expect(banner).to_contain_text('解除急停不恢复旧 ExecutionGrant，须重新审批签发。')
-        button = self.page.get_by_role('button', name='解除全局急停')
-        expect(button).to_have_attribute('aria-pressed', 'true')
-        dialogs = []
+        expect(banner).to_contain_text('解除后原有执行授权不会恢复，须重新审批签发。')
+        pill = self.page.locator('.top-status .estop-pill')
+        expect(pill).to_have_text('急停中 1')
+        pill.click()
+        expect(self.page.get_by_role('heading', name='急停', exact=True)).to_be_visible()
+        current = self.page.get_by_role('region', name='当前状态')
+        expect(current).to_contain_text('急停生效中')
+        expect(current).to_contain_text('解除后原有执行授权不会恢复，须重新审批签发。')
+        prompts = []
         def dismiss(dialog):
-            dialogs.append(dialog.message)
+            prompts.append(dialog.message)
             dialog.dismiss()
         self.page.once('dialog', dismiss)
-        button.click()
-        self.assertIn('旧授权不会恢复，须重新审批签发', dialogs[0])
+        current.get_by_role('button', name='解除').click()
+        expect(current.get_by_role('button', name='解除')).to_be_visible()
+        self.assertIn('原有执行授权不会恢复', prompts[0])
         self.assertFalse(self.posts('/api/estop'))
 
         self.answers['/api/me']['roles'] = []
         self.page.reload()
-        expect(self.page.get_by_role('button', name='解除全局急停')).to_be_disabled()
+        expect(self.page.get_by_role('region', name='当前状态').get_by_role('button', name='解除')).to_have_count(0)
+        expect(self.page.get_by_text('仅管理员或安全人员可解除')).to_be_visible()
         self.assertFalse(self.posts('/api/estop'))
 
     def test_estop_inactive_and_unavailable_states(self):
         self.open('/console')
-        expect(self.page.locator('.estop-banner')).to_contain_text('急停未生效')
-        expect(self.page.get_by_role('button', name='全局急停 E-Stop')).to_have_attribute('aria-pressed', 'false')
+        pill = self.page.locator('.top-status .estop-pill')
+        expect(pill).to_have_text('运行正常')
+        expect(self.page.locator('.estop-banner')).to_have_count(0)
         self.page.route('**/api/estop', lambda route: route.fulfill(status=503, json={}))
         self.page.reload()
-        expect(self.page.locator('.estop-banner')).to_contain_text('急停状态不可用')
-        expect(self.page.get_by_role('button', name='全局急停 E-Stop')).to_be_disabled()
+        expect(pill).to_have_text('急停状态未知')
+        expect(pill).to_have_class('estop-pill unknown')
         self.assertFalse(self.posts('/api/estop'))
 
     def test_notification_opens_exact_plan_revision(self):
@@ -148,15 +158,15 @@ class Console(unittest.TestCase):
         expect(nav).to_be_hidden()
         menu.focus()
         page.keyboard.press('Enter')
-        expect(nav.get_by_role('link', name='整案指挥台')).to_have_attribute('aria-current', 'page')
+        expect(nav.get_by_role('link', name='方案审阅')).to_have_attribute('aria-current', 'page')
         nav.get_by_role('link', name='周期任务').focus()
         page.keyboard.press('Escape')
         expect(nav).to_be_hidden()
         expect(menu).to_be_focused()
         page.keyboard.press('Enter')
-        nav.get_by_role('link', name='Bot 管理').focus()
+        nav.get_by_role('link', name='Bot', exact=True).focus()
         page.keyboard.press('Enter')
-        expect(page.get_by_role('heading', name='Bot 管理')).to_be_focused()
+        expect(page.get_by_role('heading', name='Bot', exact=True)).to_be_focused()
         expect(nav).to_be_hidden()
         expect(page.get_by_role('link', name='订单排障')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
@@ -187,7 +197,7 @@ class Console(unittest.TestCase):
         page.unroute('**/api/login')
         self.answers[('POST', '/api/login')] = {'ok': True}
         page.get_by_role('button', name='登录', exact=True).click()
-        expect(page.get_by_role('heading', name='整案指挥台')).to_be_focused()
+        expect(page.get_by_role('heading', name='方案审阅')).to_be_focused()
 
     def test_filtered_board_survives_refresh(self):
         page = self.page
@@ -199,12 +209,9 @@ class Console(unittest.TestCase):
             dict(id='other', title='其他任务', status='new_status', bot='order-dev'),
         ]
         self.answers['/api/tasks'] = {'tasks': tasks}
-        self.open('/console')
-        page.get_by_role('button', name='菜单', exact=True).click()
-        board_link = page.get_by_role('navigation', name='主导航').get_by_role('link', name='任务看板')
-        board_link.focus()
-        page.keyboard.press('Enter')
-        expect(page.get_by_role('heading', name='任务看板')).to_be_focused()
+        self.open('/board')
+        expect(page.get_by_role('heading', name='任务看板')).to_be_visible()
+        expect(page.locator('.side-nav a[aria-current="page"]')).to_have_text('任务')
         page.get_by_label('处理状态').select_option('attention')
         lane = page.get_by_label('处理状态')
         expect(lane).to_have_value('attention')
@@ -255,37 +262,42 @@ class Console(unittest.TestCase):
         page.set_viewport_size({'width': 320, 'height': 660})
         menu = page.get_by_role('button', name='菜单', exact=True)
         menu.click()
-        trigger.click()
+        expect(menu).to_have_attribute('aria-expanded', 'true')
+        page.keyboard.press('Control+k')
         expect(dialog).to_be_visible()
         page.keyboard.press('Escape')
         expect(dialog).to_be_hidden()
         expect(menu).to_have_attribute('aria-expanded', 'true')
+        page.keyboard.press('Escape')
+        expect(menu).to_have_attribute('aria-expanded', 'false')
         trigger.click()
-        query.fill('任务看板')
+        query.fill('通知')
         query.press('Enter')
-        expect(page.get_by_role('heading', name='任务看板')).to_be_focused()
+        expect(page.get_by_role('heading', name='通知', exact=True)).to_be_focused()
         assert page.evaluate('document.documentElement.scrollWidth === window.innerWidth')
 
     def test_console_responsive_alignment_and_skip_link(self):
         page = self.page
         page.emulate_media(reduced_motion='reduce')
-        self.open('/console')
+        stats = dict(bots=2, running=1, active=1, tasks24h=1, pendingapprovals=0, modelcostmonth=0)
+        self.answers.update({'/api/overview': {'stats': stats, 'recentTasks': []}, '/api/models/budgets': {'budgets': []}, '/api/audit': {'entries': []}})
+        self.open('/admin')
         page.keyboard.press('Tab')
         skip = page.get_by_role('link', name='跳到主内容')
         expect(skip).to_be_focused()
         expect(skip).to_be_in_viewport()
         page.keyboard.press('Enter')
-        expect(page.get_by_role('heading', name='整案指挥台')).to_be_focused()
-        self.assertEqual(urlsplit(page.url).fragment, '/console')
+        expect(page.get_by_role('heading', name='总览', exact=True)).to_be_focused()
+        self.assertEqual(urlsplit(page.url).fragment, '/admin')
 
         screenshots = os.getenv('WARDEN_CONSOLE_SCREENSHOTS')
         for width in (1440, 1024, 768, 390, 320):
             with self.subTest(width=width):
                 page.set_viewport_size({'width': width, 'height': 900 if width > 768 else 844})
-                panels = page.locator('#view > .panel')
+                panels = page.locator('#view .split > .panel')
                 self.assertGreaterEqual(panels.count(), 2)
                 first, second = panels.nth(0).bounding_box(), panels.nth(1).bounding_box()
-                if width > 680:
+                if width > 1180:
                     self.assertGreaterEqual(second['x'], first['x'] + first['width'])
                     self.assertAlmostEqual(first['y'], second['y'], delta=1)
                 else:
@@ -319,12 +331,23 @@ class Console(unittest.TestCase):
         stats = dict(bots=4, running=3, active=2, tasks24h=5, completed7d=3, escalated7d=1,
                      pendingapprovals=2, sandboxes=0, modelcostmonth=1.25, estops=1)
         self.answers['/api/overview'] = {'stats': stats, 'recentTasks': [task], 'offlineModel': True}
+        self.answers['/api/estop'] = {'estops': [dict(scope='team', target='order', reason='演练', active=True)]}
+        self.answers['/api/models/budgets'] = {'budgets': [dict(botId='order-sre', limitCNY=5)]}
+        self.answers['/api/admin/users'] = {'users': [dict(id='9f1c2d3e-0000-4000-8000-000000000001', username='bob', displayName='鲍勃')], 'roles': []}
+        self.answers['/api/audit'] = {'entries': [
+            dict(seq=2, action='estop.release', actor='user:9f1c2d3e-0000-4000-8000-000000000001', target='bot:order-sre', at='2026-12-15T01:00:00Z'),
+            dict(seq=1, action='user.login', actor='user:7a7b7c7d-1111-4111-8111-111111111111', at='2026-12-15T00:59:00Z')]}
         self.open('/admin')
-        expect(page.get_by_role('heading', name='需要关注')).to_be_visible()
-        expect(page.locator('.ops-attention a[href="#/admin/approvals"]')).to_contain_text('2')
-        expect(page.locator('.ops-attention a[href="#/admin/estop"]')).to_contain_text('1')
-        expect(page.get_by_text('75%', exact=True)).to_be_visible()
-        expect(page.get_by_text('内置离线模型', exact=True)).to_be_visible()
+        expect(page.locator('.stat[href="#/inbox"]')).to_contain_text('2')
+        expect(page.locator('.stat[href="#/admin/estop"]')).to_contain_text('生效 1 项')
+        expect(page.locator('.stat[href="#/admin/models"]')).to_contain_text('已用 25%')
+        activity = page.get_by_role('region', name='最近活动')
+        expect(activity).to_contain_text('解除急停')
+        expect(activity).to_contain_text('鲍勃 → Bot 订单排障')
+        expect(activity).to_contain_text('登录')
+        expect(activity).to_contain_text('用户 7a7b7c7d…')
+        expect(activity).not_to_contain_text('estop.release')
+        expect(activity).not_to_contain_text('7a7b7c7d-1111')
         expect(page.get_by_role('link', name='核对订单服务')).to_have_attribute('href', '#/admin/tasks/t1')
 
     @unittest.skip('Legacy workbench/chat entry redirects to the plan console; replacement workflow not yet available')
@@ -566,7 +589,7 @@ class Console(unittest.TestCase):
                              '/api/missions/m1': {'mission': mission, 'tasks': tasks},
                              '/api/missions/m1/stop': lambda _: mission.update(status='stopped') or {'status': 'stopped'}})
         self.open('/missions')
-        expect(page.locator('nav')).to_contain_text('整案指挥台')
+        expect(page.get_by_role('navigation', name='主导航')).to_contain_text('方案审阅')
         page.fill('#missionInput', '排查 order')
         page.click('#matchBtn')
         expect(page.locator('#candidates')).to_contain_text('资源：order')
@@ -664,7 +687,7 @@ class Console(unittest.TestCase):
         expect(p.locator('#tokenBox')).to_contain_text('test_rotated_token')
         self.open('/digest')
         expect(p).to_have_url(BASE + '#/console')
-        expect(p.get_by_text('旧入口已迁移至治理指挥台。')).to_be_visible()
+        expect(p.get_by_text('旧入口已迁移至方案审阅。')).to_be_visible()
         expect(p.locator('body')).not_to_contain_text('test_rotated_token')
 
     def test_metrics_and_inbox(self):
