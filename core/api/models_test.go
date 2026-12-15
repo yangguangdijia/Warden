@@ -18,6 +18,7 @@ type fakeModelGovernance struct {
 	budget    modelBudget
 	stored    []modelgw.Provider
 	audits    []fakeProbeAudit
+	keep      []bool
 }
 
 type fakeProbeAudit struct {
@@ -33,8 +34,9 @@ func (f *fakeModelGovernance) AuditProbe(_ context.Context, actor, action, provi
 func (*fakeModelGovernance) Config(context.Context) (string, []map[string]any, []modelConfigHistory, error) {
 	return "db-1", []map[string]any{{"name": "p", "apiKey": "secret-key", "baseURL": "https://u:secret-key@example.com/?key=secret-key", "hasApiKey": true}}, []modelConfigHistory{{Version: 1}}, nil
 }
-func (f *fakeModelGovernance) SetConfig(_ context.Context, _ string, providers []modelgw.Provider) (string, error) {
+func (f *fakeModelGovernance) SetConfig(_ context.Context, _ string, providers []modelgw.Provider, keep []bool) (string, error) {
 	f.providers = providers
+	f.keep = keep
 	f.writes++
 	return "", errors.New("secret-key")
 }
@@ -119,7 +121,7 @@ func TestModelGovernanceAuthorizationAndRedaction(t *testing.T) {
 
 type keylessModelGovernance struct{ fakeModelGovernance }
 
-func (f *keylessModelGovernance) SetConfig(context.Context, string, []modelgw.Provider) (string, error) {
+func (f *keylessModelGovernance) SetConfig(context.Context, string, []modelgw.Provider, []bool) (string, error) {
 	f.writes++
 	return "", modelgw.ErrConfigKeyRequired
 }

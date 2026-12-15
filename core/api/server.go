@@ -466,6 +466,10 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 		return err
 	}
 	boxes, _ := s.rows(ctx, `SELECT id, level, image, status, limits, files, created_at, destroyed_at FROM sandboxes WHERE task_id::text=$1`, id)
+	grantSteps, err := s.rows(ctx, grantStepsSQL, id)
+	if err != nil {
+		return err
+	}
 	sessions, _ := s.rows(ctx, `SELECT id, sandbox_id, actor, command, exit_code, duration_ms, created_at FROM sandbox_sessions WHERE task_id::text=$1 ORDER BY created_at`, id)
 	usage, _ := s.row(ctx, `SELECT coalesce(sum(tokens_in),0) AS tokens_in, coalesce(sum(tokens_out),0) AS tokens_out, coalesce(sum(cost_cny),0)::float8 AS cost, count(*) FILTER (WHERE kind='model') AS model_calls FROM usage_ledger WHERE task_id::text=$1`, id)
 	auditLog, _ := audit.List(ctx, s.pool, "task:"+id, 200)
@@ -492,8 +496,16 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 		control, _ := task["control"].(string)
 		actions = taskActions(status, control)
 	}
-	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "sessions": sessions, "usage": usage, "audit": auditLog})
+	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog})
 }
+
+// grantStepsSQL lists every mutating step attempt consumed under the task's
+// execution grant, with the attempt ceiling the grant allows (one run plus
+// max_step_retries). Visibility follows the task: callers check canSeeTask.
+const grantStepsSQL = `SELECT u.grant_id, u.tool, u.attempt, u.result, u.used_at, u.result_at,
+	g.max_step_retries + 1 AS max_attempts
+	FROM execution_grant_uses u JOIN execution_grants g ON g.id=u.grant_id
+	WHERE u.task_id::text=$1 AND u.step_kind='mutate' ORDER BY u.used_at, u.tool, u.attempt`
 
 func first(list []map[string]any) any {
 	if len(list) == 0 {
@@ -623,10 +635,29 @@ func (s *Server) listSandboxes(w http.ResponseWriter, r *http.Request, u *bots.U
 	if err != nil {
 		return err
 	}
+	// Warm-pool containers quarantined before any sandbox claimed them (or whose
+	// sandbox binding was released on quarantine) have no sandbox row; only roles
+	// that may review or purge quarantined resources see them.
+	warm := []map[string]any{}
+	if u.Has("admin") || u.Has("security") || u.Has("auditor") {
+		warm, err = s.rows(r.Context(), warmQuarantineSQL)
+		if err != nil {
+			return err
+		}
+	}
 	var live map[string]any
-	_ = s.gw.Do(r.Context(), "GET", "/v1/sandboxes", nil, &live)
-	return ok(w, map[string]any{"sandboxes": list, "live": live})
+	if s.gw != nil {
+		_ = s.gw.Do(r.Context(), "GET", "/v1/sandboxes", nil, &live)
+	}
+	return ok(w, map[string]any{"sandboxes": list, "warmQuarantined": warm, "live": live})
 }
+
+// warmQuarantineSQL lists quarantined containers that are not bound to a
+// sandbox record: their container UID is the purge key.
+const warmQuarantineSQL = `SELECT q.container_uid, q.image, q.quarantine_reason, q.quarantined_at, q.created_at,
+	coalesce(q.task_id::text, '') AS task_id, coalesce(b.name, '') AS bot
+	FROM sandbox_containers q LEFT JOIN bots b ON b.id=q.bot_id
+	WHERE q.state='quarantined' AND q.sandbox_id IS NULL ORDER BY q.quarantined_at DESC NULLS LAST, q.container_uid LIMIT 100`
 
 // purgeSandbox releases a quarantined sandbox (by sandbox ID or container UID
 // from the reconciliation report) after explicit administrator confirmation.
@@ -654,13 +685,28 @@ func (s *Server) purgeSandbox(w http.ResponseWriter, r *http.Request, u *bots.Us
 	if err != nil {
 		detail["error"] = err.Error()
 	}
-	if aerr := audit.Record(r.Context(), s.pool, audit.Entry{Actor: "user:" + u.Username, Action: "sandbox.quarantine.purge_requested", Target: "sandbox:" + id, Detail: detail}); aerr != nil {
+	target := "sandbox:" + id
+	if s.isWarmContainer(r.Context(), id) {
+		target = "container:" + id
+	}
+	if aerr := audit.Record(r.Context(), s.pool, audit.Entry{Actor: "user:" + u.Username, Action: "sandbox.quarantine.purge_requested", Target: target, Detail: detail}); aerr != nil {
 		slog.Error("audit sandbox purge", "sandbox", id, "err", aerr)
 	}
 	if err != nil {
 		return err
 	}
 	return ok(w, out)
+}
+
+// isWarmContainer reports whether id names a container UID with no sandbox
+// binding, so the purge request is audited against the container.
+func (s *Server) isWarmContainer(ctx context.Context, id string) bool {
+	if s.pool == nil {
+		return false
+	}
+	var found bool
+	_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sandbox_containers WHERE container_uid=$1 AND sandbox_id IS NULL)`, id).Scan(&found)
+	return found
 }
 
 func (s *Server) getCast(w http.ResponseWriter, r *http.Request, u *bots.User) error {
@@ -701,7 +747,52 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request, u *bots.User)
 	if err != nil {
 		return err
 	}
-	return ok(w, map[string]any{"entries": list})
+	names, err := s.memoryTargetNames(r.Context(), list)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"entries": list, "targetNames": names})
+}
+
+// memoryTargetNames maps "memory:<id>" audit targets to the memory key. The id
+// is a memory or a memory candidate ID; unknown IDs are left out so the console
+// falls back to a shortened ID.
+func (s *Server) memoryTargetNames(ctx context.Context, list []audit.Entry) (map[string]string, error) {
+	ids := memoryTargetIDs(list)
+	names := map[string]string{}
+	if len(ids) == 0 {
+		return names, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id::text, mem_key FROM memories WHERE id::text = ANY($1)
+		UNION ALL SELECT id::text, mem_key FROM memory_candidates WHERE id::text = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		if _, seen := names["memory:"+id]; !seen {
+			names["memory:"+id] = key
+		}
+	}
+	return names, rows.Err()
+}
+
+func memoryTargetIDs(list []audit.Entry) []string {
+	seen := map[string]bool{}
+	ids := []string{}
+	for _, e := range list {
+		id, found := strings.CutPrefix(e.Target, "memory:")
+		if !found || id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) error {

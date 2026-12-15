@@ -20,7 +20,9 @@ import (
 // Implementations must never include provider credentials in audit details or errors.
 type modelGovernanceStore interface {
 	Config(context.Context) (string, []map[string]any, []modelConfigHistory, error)
-	SetConfig(context.Context, string, []modelgw.Provider) (string, error)
+	// SetConfig saves providers; keep[i] says whether an empty key on
+	// providers[i] keeps the saved key (otherwise it is cleared).
+	SetConfig(context.Context, string, []modelgw.Provider, []bool) (string, error)
 	Budgets(context.Context) ([]modelBudget, error)
 	SetBudget(context.Context, string, modelBudget) error
 	// StoredProvider returns the saved provider (with credential) for server-side use only.
@@ -69,8 +71,8 @@ func (s modelGovernanceDB) Config(ctx context.Context) (string, []map[string]any
 	}
 	return version, providers, history, rows.Err()
 }
-func (s modelGovernanceDB) SetConfig(ctx context.Context, actor string, providers []modelgw.Provider) (string, error) {
-	return s.gateway.UpdateConfigAudited(ctx, providers, actor)
+func (s modelGovernanceDB) SetConfig(ctx context.Context, actor string, providers []modelgw.Provider, keep []bool) (string, error) {
+	return s.gateway.UpdateConfigExplicit(ctx, providers, keep, actor)
 }
 func (s modelGovernanceDB) StoredProvider(ctx context.Context, name string) (modelgw.Provider, bool, error) {
 	if err := s.gateway.LoadActiveConfig(ctx); err != nil {
@@ -174,6 +176,7 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 			return httpx.Errf(http.StatusBadRequest, "bad_request", "providers 必须是数组")
 		}
 		providers := make([]modelgw.Provider, 0, len(in.Providers))
+		keep := make([]bool, 0, len(in.Providers))
 		for _, p := range in.Providers {
 			if p.APIKey != "" && p.KeepAPIKey {
 				return httpx.Errf(http.StatusBadRequest, "bad_request", "不能同时设置 apiKey 和 keepApiKey")
@@ -203,8 +206,11 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 				return httpx.Errf(http.StatusBadRequest, "invalid_provider", "%s：%s", p.Name, validationMessage(err))
 			}
 			providers = append(providers, p.Provider)
+			// An empty key without keepApiKey clears the saved key (keyless local
+			// endpoints); it never silently inherits the previous credential.
+			keep = append(keep, p.APIKey == "" && p.KeepAPIKey)
 		}
-		version, err := store.SetConfig(r.Context(), u.Username, providers)
+		version, err := store.SetConfig(r.Context(), u.Username, providers, keep)
 		if errors.Is(err, modelgw.ErrConfigKeyRequired) || errors.Is(err, modelgw.ErrConfigKeyInvalid) || errors.Is(err, modelgw.ErrConfigKeyMissing) {
 			return httpx.Errf(http.StatusConflict, "model_config_key_required", "服务端未正确配置 WARDEN_MODEL_CONFIG_KEY，拒绝以明文保存模型 API Key；请管理员配置 base64 编码的 32 字节密钥后重试")
 		}

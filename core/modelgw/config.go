@@ -212,7 +212,7 @@ func (g *Gateway) LoadActiveConfig(ctx context.Context) error {
 
 // UpdateConfig persists a new version. Empty API keys retain keys of providers with the same name.
 func (g *Gateway) UpdateConfig(ctx context.Context, providers []Provider) (string, error) {
-	return g.updateConfig(ctx, providers, "")
+	return g.updateConfig(ctx, providers, nil, "")
 }
 
 // UpdateConfigAudited records the actor atomically with the configuration version.
@@ -220,10 +220,24 @@ func (g *Gateway) UpdateConfigAudited(ctx context.Context, providers []Provider,
 	if actor == "" {
 		return "", errors.New("model config actor required")
 	}
-	return g.updateConfig(ctx, providers, actor)
+	return g.updateConfig(ctx, providers, nil, actor)
 }
 
-func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, actor string) (string, error) {
+// UpdateConfigExplicit is UpdateConfigAudited where an empty APIKey inherits
+// the saved key only when keep[i] is true: an entry the caller did not mark as
+// kept is saved without a key instead of silently reusing the old one. keep
+// must have one flag per provider.
+func (g *Gateway) UpdateConfigExplicit(ctx context.Context, providers []Provider, keep []bool, actor string) (string, error) {
+	if actor == "" {
+		return "", errors.New("model config actor required")
+	}
+	if len(keep) != len(providers) {
+		return "", errors.New("model config keep flags must match providers")
+	}
+	return g.updateConfig(ctx, providers, keep, actor)
+}
+
+func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, keep []bool, actor string) (string, error) {
 	if g.pool == nil {
 		return "", errors.New("model config database unavailable")
 	}
@@ -255,7 +269,7 @@ func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, actor 
 		return "", e
 	}
 	for i := range providers {
-		if providers[i].APIKey == "" {
+		if providers[i].APIKey == "" && (keep == nil || keep[i]) {
 			// Keep a saved key only for the same name, protocol and base URL, so a
 			// renamed endpoint never receives the old credential; ollama inherits none.
 			for _, p := range old {

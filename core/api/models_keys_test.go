@@ -126,3 +126,26 @@ func TestModelProbeOllamaNoBorrowAndAudit(t *testing.T) {
 		}
 	}
 }
+
+// The handler passes one keep flag per provider: an empty key keeps the saved
+// key only when keepApiKey was sent, so a keyless local endpoint without it is
+// saved with its key cleared.
+func TestModelConfigKeepFlags(t *testing.T) {
+	saved := []modelgw.Provider{{Name: "vllm", Protocol: "openai", BaseURL: "http://127.0.0.1:8000/v1", Model: "m", Tier: "small", APIKey: "local-token"}}
+	for _, tc := range []struct {
+		name, body string
+		keep       []bool
+	}{
+		{"empty key without keep clears", `{"name":"vllm","protocol":"openai","baseURL":"http://127.0.0.1:8000/v1","model":"m","tier":"small"}`, []bool{false}},
+		{"empty key with keep keeps", `{"name":"vllm","protocol":"openai","baseURL":"http://127.0.0.1:8000/v1","model":"m","tier":"small","keepApiKey":true}`, []bool{true}},
+		{"new key is not a keep", `{"name":"vllm","protocol":"openai","baseURL":"http://127.0.0.1:8000/v1","model":"m","tier":"small","apiKey":"new"}`, []bool{false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeModelGovernance{stored: saved}
+			modelCall(t, store, "PUT", "/api/models/config", `{"providers":[`+tc.body+`]}`)
+			if store.writes != 1 || fmt.Sprint(store.keep) != fmt.Sprint(tc.keep) {
+				t.Fatalf("writes=%d keep=%v", store.writes, store.keep)
+			}
+		})
+	}
+}

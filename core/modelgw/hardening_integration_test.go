@@ -327,3 +327,33 @@ func TestIntegrationConfigKeyReuseRule(t *testing.T) {
 		t.Fatal("ollama must not inherit a saved key")
 	}
 }
+
+// A keyless local openai endpoint saved without the explicit keep flag drops
+// the saved key; with the flag it keeps it.
+func TestIntegrationConfigExplicitKeep(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	t.Setenv(modelgw.ConfigKeyEnv, testKey(8))
+	g := modelgw.New(pool, nil)
+	local := modelgw.Provider{Name: "vllm", Protocol: modelgw.ProtocolOpenAI, BaseURL: "http://127.0.0.1:8000/v1", Model: "m", Tier: "small", APIKey: "local-token"}
+	if _, err := g.UpdateConfigAudited(ctx, []modelgw.Provider{local}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	empty := local
+	empty.APIKey = ""
+	if _, err := g.UpdateConfigExplicit(ctx, []modelgw.Provider{empty}, []bool{true}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := g.StoredProvider("vllm"); p.APIKey != "local-token" {
+		t.Fatal("keep=true must keep the saved key")
+	}
+	if _, err := g.UpdateConfigExplicit(ctx, []modelgw.Provider{empty}, []bool{false}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := g.StoredProvider("vllm"); p.APIKey != "" {
+		t.Fatal("keep=false must clear the saved key instead of inheriting it")
+	}
+	if _, err := g.UpdateConfigExplicit(ctx, []modelgw.Provider{empty}, nil, "alice"); err == nil {
+		t.Fatal("mismatched keep flags must be rejected")
+	}
+}
