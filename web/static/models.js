@@ -28,13 +28,18 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
 
   route('/admin/models', '模型', async (v, _, params) => {
     const admin = (user()?.roles || []).includes('admin');
-    const [usage, config, presetInfo] = await Promise.all([api('/api/models'), api('/api/models/config').catch(e => ({ error: e })), loadPresets()]);
+    const [usage, config, presetInfo, budgets, bots] = await Promise.all([api('/api/models'), api('/api/models/config').catch(e => ({ error: e })), loadPresets(),
+      api('/api/models/budgets').catch(() => null), api('/api/bots').catch(() => null)]);
     if (!current(v)) return;
     const { presets, extended } = presetInfo;
     const providers = config.providers || [];
     const editing = params.edit === 'new' ? { isNew: true } : params.edit != null ? providers[Number(params.edit)] : null;
     const presetOf = (p) => presets.find(x => x.baseURL && p?.baseURL && x.baseURL.replace(/\/$/, '') === p.baseURL.replace(/\/$/, ''));
     const usageRows = usage.byModel || [];
+    // 月度预算以模型预算表为准，Charter 里的预算作为兜底。
+    const botNames = new Map((bots?.bots || []).map(b => [b.id, b.name]));
+    const limits = new Map((budgets?.budgets || []).map(b => [botNames.get(b.botId), Number(b.limitCNY)]));
+    const byBot = (usage.byBot || []).map(r => ({ ...r, budget: limits.get(r.bot) || r.budget }));
     v.innerHTML = `${usage.offline && !providers.length ? '<div class="notice warn">尚未配置模型供应商，当前使用内置离线模型（仅用于演示和测试）。</div>' : ''}
       ${config.error ? `<div class="notice bad" role="alert">模型配置暂不可读取：${esc(config.error.message)}</div>` : ''}
       <div class="split">
@@ -54,7 +59,7 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
       <section class="panel flush"><div class="panel-head"><h2>本月按模型</h2></div><div style="padding:12px 0 0">${table([['供应商', (r) => esc(r.provider)], ['模型', (r) => esc(r.model)], ['调用', (r) => fmt.num(r.calls)], ['缓存命中', (r) => fmt.num(r.cached)], ['失败', (r) => fmt.num(r.failed)],
         ['输入 / 输出 tokens', (r) => `${fmt.num(r.tokens_in)} / ${fmt.num(r.tokens_out)}`], ['成本', (r) => fmt.cny(r.cost)], ['平均延迟', (r) => Math.round(r.avg_latency || 0) + ' ms']], usageRows)}</div></section>
       <section class="panel flush"><div class="panel-head"><h2>本月按 Bot（预算）</h2></div><div style="padding:12px 0 0">${table([['Bot', (r) => esc(r.bot)], ['成本', (r) => fmt.cny(r.cost)], ['预算', (r) => r.budget ? fmt.cny(r.budget) : '未设置'],
-        ['使用率', (r) => r.budget ? Math.round(100 * r.cost / r.budget) + '%' : '—'], ['tokens', (r) => fmt.num(r.tokens)]], usage.byBot || [])}</div></section>`;
+        ['使用率', (r) => r.budget ? Math.round(100 * r.cost / r.budget) + '%' : '—'], ['tokens', (r) => fmt.num(r.tokens)]], byBot)}</div></section>`;
     if (!editing) { if (params.edit != null) toast('找不到该供应商'); return; }
 
     const box = v.querySelector('#providerForm');
@@ -62,23 +67,23 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
     box.innerHTML = `<div class="panel-head"><h2 id="formTitle">${editing.isNew ? '新增供应商' : '编辑「' + esc(editing.name) + '」'}</h2><a href="#/admin/models">取消</a></div>
       <form id="pf" novalidate>
         <label for="pfPreset">厂商</label>
-        <select id="pfPreset" name="preset"><option value="">自定义（OpenAI 兼容）</option>${presets.map(p => `<option value="${esc(p.id)}"${initialPreset?.id === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+        <select id="pfPreset" name="preset"><option value="">${extended ? '自定义' : '自定义（OpenAI 兼容）'}</option>${presets.map(p => `<option value="${esc(p.id)}"${initialPreset?.id === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
         <p class="field-hint" id="pfDocs"></p>
         <div class="form-grid">
           <div><label for="pfName">名称</label><input id="pfName" name="name" required maxlength="64" value="${esc(editing.name || '')}" placeholder="例如：deepseek-main"></div>
           ${extended ? `<div><label for="pfProtocol">协议</label><select id="pfProtocol" name="protocol">${Object.entries(PROTOCOL).map(([k, t]) => `<option value="${k}"${(editing.protocol || 'openai') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></div>` : '<div><label>协议</label><input value="OpenAI 兼容" disabled></div>'}
         </div>
         <label for="pfBase">接口地址</label><input id="pfBase" name="baseURL" required inputmode="url" value="${esc(editing.baseURL || '')}" placeholder="https://…/v1">
+        <label for="pfModel">模型</label>${extended ? `<div class="input-action"><input id="pfModel" name="model" required list="pfModels" value="${esc(editing.model || '')}" aria-describedby="pfModelHint"><button type="button" id="pfList">获取模型列表</button></div>` : `<input id="pfModel" name="model" required list="pfModels" value="${esc(editing.model || '')}">`}<datalist id="pfModels"></datalist>${extended ? '<p class="field-hint" id="pfModelHint" role="status"></p>' : ''}
         <div class="form-grid">
-          <div><label for="pfModel">模型</label><input id="pfModel" name="model" required list="pfModels" value="${esc(editing.model || '')}"><datalist id="pfModels"></datalist></div>
           <div><label for="pfTier">档位</label><select id="pfTier" name="tier">${Object.entries(TIER).map(([k, t]) => `<option value="${k}"${(editing.tier || 'medium') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></div>
+          <div><label for="pfRpm">每分钟请求上限</label><input id="pfRpm" name="rpm" type="number" min="0" step="1" value="${esc(editing.rpm ?? 0)}" aria-describedby="pfRpmHint"><p class="field-hint" id="pfRpmHint">0 表示不限制</p></div>
         </div>
         <label for="pfKey">API Key</label><input id="pfKey" name="apiKey" type="password" autocomplete="off" placeholder="${editing.hasApiKey ? '已配置，留空不修改' : '请输入 API Key'}" aria-describedby="pfKeyHint">
-        <p class="field-hint" id="pfKeyHint">${editing.hasApiKey ? '密钥不会回显；留空则保留现有密钥。' : '密钥加密保存，保存后不再显示。'}</p>
+        <p class="field-hint" id="pfKeyHint">${editing.hasApiKey ? '密钥不会回显；留空则保留现有密钥。' + (extended ? '留空测试连接时，若协议和接口地址与已保存配置一致，将使用已保存的密钥。' : '') : '密钥加密保存，保存后不再显示。'}</p>
         <div class="form-grid">
           <div><label for="pfIn">输入单价（元 / 百万 tokens）</label><input id="pfIn" name="priceIn" type="number" min="0" step="any" value="${esc(editing.priceIn ?? 0)}"></div>
           <div><label for="pfOut">输出单价（元 / 百万 tokens）</label><input id="pfOut" name="priceOut" type="number" min="0" step="any" value="${esc(editing.priceOut ?? 0)}"></div>
-          <div><label for="pfRpm">每分钟请求上限</label><input id="pfRpm" name="rpm" type="number" min="0" step="1" value="${esc(editing.rpm ?? 0)}" aria-describedby="pfRpmHint"><p class="field-hint" id="pfRpmHint">0 表示不限制</p></div>
         </div>
         ${extended ? `<details id="pfAdvanced"><summary>高级设置</summary>
           <div class="form-grid"><div><label for="pfApiVersion">API 版本</label><input id="pfApiVersion" name="apiVersion" value="${esc(editing.apiVersion || '')}" placeholder="Azure 必填，如 2024-10-21"></div>
@@ -91,7 +96,7 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
     const f = box.querySelector('#pf');
     const applyPreset = (preset, fill) => {
       box.querySelector('#pfModels').innerHTML = (preset?.models || []).map(m => `<option value="${esc(m)}">`).join('');
-      box.querySelector('#pfDocs').innerHTML = preset ? `${esc(preset.name)} · ${esc(PROTOCOL[preset.protocol] || preset.protocol)}${preset.models?.length ? ' · 推荐模型：' + preset.models.map(esc).join('、') : ''}${preset.docsURL ? ` · <a href="${esc(preset.docsURL)}" target="_blank" rel="noopener">接入文档</a>` : ''}` : '手动填写任意 OpenAI 兼容接口。';
+      box.querySelector('#pfDocs').innerHTML = preset ? `${esc(preset.name)} · ${esc(PROTOCOL[preset.protocol] || preset.protocol)}${preset.models?.length ? ' · 推荐模型：' + preset.models.map(esc).join('、') : ''}${preset.docsURL ? ` · <a href="${esc(preset.docsURL)}" target="_blank" rel="noopener">接入文档</a>` : ''}` : (extended ? '手动填写接口地址并选择协议。' : '手动填写任意 OpenAI 兼容接口。');
       if (f.elements.protocol) f.elements.protocol.disabled = !!preset;
       if (!fill) return;
       if (preset) {
@@ -154,21 +159,56 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
       if (!confirm(`确认删除供应商「${editing.name}」？`)) return;
       try { await save(providers.filter(x => x !== editing).map(existing)); } catch (error) { err.textContent = error.message; err.hidden = false; }
     };
+    // 测试与获取模型列表共用的请求体；留空 Key 时按已保存的供应商名借用密钥（后端校验协议和地址一致）。
+    const probe = (needModel) => {
+      const name = f.elements.name.value.trim(), baseURL = f.elements.baseURL.value.trim(), model = f.elements.model.value.trim(), key = f.elements.apiKey.value;
+      if (!baseURL) throw new Error('请先填写接口地址');
+      if (needModel && !model) throw new Error('请先填写模型');
+      const borrow = !key && !editing.isNew && editing.hasApiKey;
+      const body = { name: borrow ? editing.name : name, protocol: f.elements.protocol.value, baseURL, apiKey: key, model, apiVersion: f.elements.apiVersion.value.trim(), deployment: f.elements.deployment.value.trim(), headers: headers() };
+      return { body, borrow };
+    };
+    const probeError = (error, borrow) => error.code === 'key_required' ? '协议或接口地址与已保存配置不同，请重新填写 API Key' :
+      error.status === 404 ? '服务端暂不支持该操作' : error.message;
     const test = box.querySelector('#pfTest');
     if (test) test.onclick = async () => {
       result.className = 'test-result'; result.textContent = '正在测试…'; test.disabled = true;
+      let borrow = false;
       try {
-        const p = entry(), key = f.elements.apiKey.value;
-        const body = { name: p.name, protocol: p.protocol, baseURL: p.baseURL, apiKey: key, model: p.model, apiVersion: p.apiVersion || '', deployment: p.deployment || '', headers: p.headers || {} };
-        const r = await api('/api/models/test', { body });
+        const req = probe(true); borrow = req.borrow;
+        const r = await api('/api/models/test', { body: req.body });
         if (!result.isConnected) return;
         result.className = 'test-result ' + (r.ok ? 'ok' : 'bad');
-        result.textContent = r.ok ? `连接成功，耗时 ${r.latencyMs} ms` : '连接失败：' + (r.error || '未知错误');
+        result.textContent = r.ok ? `连接成功，耗时 ${r.latencyMs} ms${borrow ? '（使用已保存的密钥）' : ''}` : '连接失败：' + (r.error || '未知错误');
       } catch (error) {
         if (!result.isConnected) return;
         result.className = 'test-result bad';
-        result.textContent = error.status === 404 ? '服务端暂不支持连接测试' : '连接失败：' + error.message;
+        result.textContent = '连接失败：' + probeError(error, borrow);
       } finally { test.disabled = false; }
     };
+    const listBtn = box.querySelector('#pfList'), listHint = box.querySelector('#pfModelHint');
+    if (listBtn) listBtn.onclick = async () => {
+      listHint.className = 'field-hint'; listHint.textContent = '正在获取模型列表…'; listBtn.disabled = true;
+      let borrow = false;
+      try {
+        const req = probe(false); borrow = req.borrow;
+        const r = await api('/api/models/list', { body: req.body });
+        if (!listHint.isConnected) return;
+        const models = r.models || [];
+        if (!r.ok) throw new Error(r.error || '未知错误');
+        box.querySelector('#pfModels').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
+        if (models.length && !f.elements.model.value.trim()) f.elements.model.value = models[0];
+        listHint.className = 'field-hint ok-text';
+        listHint.textContent = models.length ? `已获取 ${models.length} 个模型，可在输入框中选择：${models.slice(0, 6).join('、')}${models.length > 6 ? ' 等' : ''}` : '接口未返回模型，请手动填写。';
+      } catch (error) {
+        if (!listHint.isConnected) return;
+        listHint.className = 'field-hint bad-text';
+        listHint.textContent = '获取失败：' + probeError(error, borrow);
+      } finally { listBtn.disabled = false; }
+    };
+    if (f.elements.protocol) {
+      const syncProtocol = () => { if (f.elements.protocol.value === 'azure') box.querySelector('#pfAdvanced').open = true; };
+      f.elements.protocol.addEventListener('change', syncProtocol); syncProtocol();
+    }
   }, { description: '管理模型供应商、密钥与用量。' });
 }

@@ -22,7 +22,7 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
     const historical = !latestError && latest.revision !== plan.revision;
     const draft = plan.draft || {};
     const reviewer = user()?.id === draft.reviewerId && user()?.id !== plan.requestedBy;
-    v.innerHTML = `<div class="plan-layout"><aside id="planQueue" aria-label="待处理事项"><p>正在加载…</p></aside><article class="plan-detail" aria-label="整案审阅"><p><a href="#/console">返回指挥台</a> · <a href="` + esc(planLink(id)) + `">查看当前版本</a></p>` +
+    v.innerHTML = `<div class="plan-layout"><aside id="planQueue" aria-label="待处理事项"><p>正在加载…</p></aside><article class="plan-detail" aria-label="方案审阅详情"><p><a href="#/console">返回方案列表</a> · <a href="` + esc(planLink(id)) + `">查看当前版本</a></p>` +
       panel('方案与版本', `<p>方案 ID：<code>` + esc(plan.planId) + `</code> · 修订 ` + esc(plan.revision) + ` · 状态：` + esc(plan.status) + `</p>
       <p>摘要：<code>` + esc(plan.digest) + `</code></p><p>到期：` + esc(fmt.time(plan.expiresAt)) + `</p>
       <p>需求：` + esc(draft.input || '—') + `</p><p>目标：` + esc(draft.target || '—') + ` · 环境：` + esc(draft.environment || '—') + `</p>
@@ -84,9 +84,9 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
     const pending = plans.status === 'fulfilled' ? plans.value.plans || [] : [];
     const approvalList = approvals.status === 'fulfilled' ? approvals.value.approvals || [] : [];
     const notifications = notes.status === 'fulfilled' ? (notes.value.notifications || []).filter(n => noteLink(n.link)) : [];
-    queue.innerHTML = panel('待审方案', plans.status !== 'fulfilled' ? fail(plans) : (pending.length ? '<ul>' + pending.map(p => '<li><a href="' + esc(planLink(p.planId, p.revision)) + '">' + esc(p.planId) + ' · 修订 ' + esc(p.revision) + '</a> ' + esc(p.draft?.input || '') + '</li>').join('') + '</ul>' : '<p>没有可见的待审方案。</p>') + (plans.value.truncated ? '<p>仅显示最近 100 条。</p>' : '')) +
+    queue.innerHTML = panel('待审方案', plans.status !== 'fulfilled' ? fail(plans) : (pending.length ? '<ul class="activity-list">' + pending.map(p => '<li><div class="what"><a href="' + esc(planLink(p.planId, p.revision)) + '">' + esc(p.draft?.input || p.draft?.target || '未命名方案') + '</a><span class="hint">修订 ' + esc(p.revision) + ' · 方案 <code title="' + esc(p.planId) + '">' + esc(String(p.planId).slice(0, 8)) + '</code></span></div></li>').join('') + '</ul>' : '<p>没有可见的待审方案。</p>') + (plans.value.truncated ? '<p>仅显示最近 100 条。</p>' : '')) +
       panel('其他待处理审批', approvals.status !== 'fulfilled' ? fail(approvals) : (approvalList.length ? '<ul>' + approvalList.map(a => '<li><a href="#/admin/approvals?id=' + encodeURIComponent(a.id) + '">' + esc(a.title) + '</a></li>').join('') + '</ul>' : '<p>没有返回待处理审批。</p>')) +
-      panel('方案通知', notes.status !== 'fulfilled' ? fail(notes) : (notifications.length ? '<ul>' + notifications.map(n => '<li><a href="' + esc(noteLink(n.link)) + '">' + esc(n.title) + '</a> ' + esc(n.body || '') + ' ' + esc(fmt.time(n.createdAt)) + '</li>').join('') + '</ul>' : '<p>最近 200 条通知中没有方案链接。</p>'));
+      panel('方案通知', notes.status !== 'fulfilled' ? fail(notes) : (notifications.length ? '<ul class="activity-list">' + notifications.map(n => '<li><div class="what"><a href="' + esc(noteLink(n.link)) + '">' + esc(n.title) + '</a><span class="hint">' + esc(String(n.body || '').replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, (m) => m.slice(0, 8))) + ' · ' + esc(fmt.time(n.createdAt)) + '</span></div></li>').join('') + '</ul>' : '<p>最近 200 条通知中没有方案链接。</p>'));
     if (task) {
       const summary = v.querySelector('#planTaskSummary');
       if (!summary) return;
@@ -98,17 +98,17 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
   }
 
   route('/plans/:id', '方案审阅', showPlan);
-  route('/console', '整案指挥台', async (v, _, params) => {
+  route('/console', '方案审阅', async (v, _, params) => {
     const id = params.planId || params.id;
     if (id) return showPlan(v, id, params);
     const [notes, approvals, plans] = await Promise.allSettled([api('/api/notifications?limit=200'), api('/api/approvals?status=pending'), api('/api/v3/plans?limit=100')]);
     if (!current(v)) return;
     const items = notes.status === 'fulfilled' ? (notes.value.notifications || []).filter(n => noteLink(n.link)) : [];
-    const list = items.length ? `<ul>` + items.map(n => `<li><a href="` + esc(noteLink(n.link)) + `">` + esc(n.title) + `</a> · ` + esc(n.body || '') + ` · ` + esc(fmt.time(n.createdAt)) + `</li>`).join('') + `</ul>` : '<p>最近通知中没有方案链接。</p>';
+    const list = items.length ? `<ul class="activity-list">` + items.map(n => `<li><div class="what"><a href="` + esc(noteLink(n.link)) + `">` + esc(n.title) + `</a><span class="hint">` + esc(String(n.body || '').replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, (m) => m.slice(0, 8))) + `</span></div><time>` + esc(fmt.time(n.createdAt)) + `</time></li>`).join('') + `</ul>` : '<p>最近通知中没有方案链接。</p>';
     const queue = approvals.status === 'fulfilled' ? (approvals.value.approvals || []) : [];
     const pending = plans.status === 'fulfilled' ? (plans.value.plans || []) : [];
     const pendingList = plans.status !== 'fulfilled' ? '<p role="alert">方案队列加载失败：' + esc(plans.reason.message) + '</p>' :
-      (pending.length ? '<ul>' + pending.map(p => '<li><a href="' + esc(planLink(p.planId, p.revision)) + '">' + esc(p.planId) + ' · 修订 ' + esc(p.revision) + '</a> · ' + esc(p.draft?.input || '') + ' · 到期 ' + esc(fmt.time(p.expiresAt)) + '</li>').join('') + '</ul>' : '<p>没有可见的待审方案。</p>') + (plans.value.truncated ? '<p>仅显示最近 100 条可见待审方案。</p>' : '');
+      (pending.length ? '<ul class="activity-list plan-queue">' + pending.map(p => '<li><div class="what"><a href="' + esc(planLink(p.planId, p.revision)) + '">' + esc(p.draft?.input || p.draft?.target || '未命名方案') + '</a><span class="hint">修订 ' + esc(p.revision) + (p.draft?.target ? ' · 目标 ' + esc(p.draft.target) : '') + (p.draft?.environment ? ' · ' + esc(p.draft.environment) : '') + ' · 方案 <code title="' + esc(p.planId) + '">' + esc(String(p.planId).slice(0, 8)) + '</code></span></div><time datetime="' + esc(p.expiresAt) + '">到期 ' + esc(fmt.time(p.expiresAt)) + '</time></li>').join('') + '</ul>' : '<p>没有可见的待审方案。</p>') + (plans.value.truncated ? '<p>仅显示最近 100 条可见待审方案。</p>' : '');
     v.innerHTML = panel('待审方案', '<p>显示当前账户可访问、尚未到期的待审方案；实际操作仍需服务端授权。</p>' + pendingList) + panel('方案入口', '<p>以下显示最近 200 条通知中的方案链接；链接可能指向历史版本。</p>' +
       (notes.status === 'fulfilled' ? list : '<p role="alert">通知加载失败：' + esc(notes.reason.message) + '</p>') +
       '<form id="openPlan"><label for="planId">方案 ID</label><input id="planId" required pattern="[A-Za-z0-9_-]+"><label for="planRevision">修订号（留空查看当前版本）</label><input id="planRevision" inputmode="numeric" pattern="[1-9][0-9]*"><button>打开方案</button></form>') +

@@ -269,7 +269,10 @@ dialog::backdrop { background: rgba(20, 28, 40, .35); }
 .card-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
 .bot-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 18px; }
 .temp-password { font-family: ui-monospace, Menlo, monospace; background: #f7f8fa; padding: 6px 10px; border-radius: 4px; }
-.user-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.user-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
+.user-actions button { padding: 4px 10px; white-space: nowrap; }
+.nowrap { white-space: nowrap; }
+.user-name { display: inline-block; max-width: 220px; overflow-wrap: anywhere; }
 
 /* ---------- 窄屏：侧栏收起为抽屉 ---------- */
 @media (max-width: 1180px) {
@@ -317,3 +320,31 @@ a.btn.primary { background: var(--brand); border-color: var(--brand); color: #ff
 .inbox-item .c-main { display: flex; flex-direction: column; }
 .inbox-item .c-main .title, .inbox-item .c-main .sub { display: block; }
 .inbox-item .cell.soon { color: var(--warn); }
+.card.alert { border-color: var(--bad); }
+.quarantine-list { list-style: none; margin: 0; padding: 0; }
+.quarantine-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+.quarantine-list .meta { flex: 1; min-width: 0; }
+.quarantine-list .meta > * { display: block; }
+.quarantine-list .meta span { font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.quarantine-list .meta .bad-text { color: var(--bad); font-size: 13px; }
+.purge-confirm { flex-basis: 100%; background: var(--bad-bg); border: 1px solid var(--bad); border-radius: var(--radius); padding: 12px 14px; }
+.purge-confirm p { margin: 0 0 8px; }
+.purge-confirm input { width: 100%; margin-bottom: 8px; }
+.purge-confirm .row { display: flex; gap: 8px; }
+.input-action { display: flex; gap: 8px; }
+.input-action input { flex: 1; min-width: 0; }
+.input-action button { white-space: nowrap; }
+.ok-text { color: var(--ok); }
+.bad-text { color: var(--bad); }
+/* 详情面板打开且宽度不足时收起「来源 Bot」列，给事项标题留出空间。 */
+@media (min-width: 1181px) and (max-width: 1400px) {
+  .inbox:not(.closed) .inbox-item, .inbox:not(.closed) .inbox-head { grid-template-columns: 88px minmax(0, 1fr) 76px 56px; }
+  .inbox:not(.closed) .c-bot, .inbox:not(.closed) .inbox-head > :nth-child(3) { display: none; }
+}
+@media (max-width: 860px) {
+  /* 收起的抽屉不可见、不可聚焦，打开时才进入可访问树。 */
+  .side { visibility: hidden; transition: transform .18s ease, visibility 0s linear .18s; }
+  .layout.nav-open .side { visibility: visible; transition: transform .18s ease; }
+  #menu, .top-status .jump-trigger { min-height: 44px; min-width: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { .side { transition: none !important; } }
