@@ -22,6 +22,8 @@ type ownershipRecord struct {
 	DeleteAudit                                                                 *audit.Entry
 	CreatedAt, UpdatedAt                                                        time.Time
 	ClaimedAt, DestroyedAt                                                      *time.Time
+	QuarantineReason                                                            string
+	QuarantinedAt                                                               *time.Time
 }
 
 type ownershipStore interface {
@@ -69,12 +71,12 @@ func (s *pgOwnershipStore) CompleteCreating(ctx context.Context, engine, uid, co
 	return nil
 }
 
-const ownershipColumns = `container_uid,engine_id,owner_daemon_id,docker_container_id,volume_name,image,state,COALESCE(sandbox_id,''),COALESCE(task_id::text,''),COALESCE(bot_id::text,''),limits,created_at,updated_at,claimed_at,destroyed_at,delete_retryable,delete_audit`
+const ownershipColumns = `container_uid,engine_id,owner_daemon_id,docker_container_id,volume_name,image,state,COALESCE(sandbox_id,''),COALESCE(task_id::text,''),COALESCE(bot_id::text,''),limits,created_at,updated_at,claimed_at,destroyed_at,delete_retryable,delete_audit,quarantine_reason,quarantined_at`
 
 func scanOwnership(row pgx.Row) (*ownershipRecord, error) {
 	var r ownershipRecord
 	var b, event []byte
-	if err := row.Scan(&r.ContainerUID, &r.EngineID, &r.OwnerDaemonID, &r.DockerContainerID, &r.VolumeName, &r.Image, &r.State, &r.SandboxID, &r.TaskID, &r.BotID, &b, &r.CreatedAt, &r.UpdatedAt, &r.ClaimedAt, &r.DestroyedAt, &r.DeleteRetryable, &event); err != nil {
+	if err := row.Scan(&r.ContainerUID, &r.EngineID, &r.OwnerDaemonID, &r.DockerContainerID, &r.VolumeName, &r.Image, &r.State, &r.SandboxID, &r.TaskID, &r.BotID, &b, &r.CreatedAt, &r.UpdatedAt, &r.ClaimedAt, &r.DestroyedAt, &r.DeleteRetryable, &event, &r.QuarantineReason, &r.QuarantinedAt); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(b, &r.Limits); err != nil {
@@ -150,6 +152,46 @@ func (s *pgOwnershipStore) FailCreating(ctx context.Context, engine, uid, daemon
 	}
 	if tag.RowsAffected() != 1 {
 		return fmt.Errorf("container %s not eligible for creation failure", uid)
+	}
+	return nil
+}
+
+// Quarantine moves a pooled or claimed resource whose volume identity could not
+// be proven into the quarantined state and appends the audit event in the same
+// transaction. The runtime resources are left in place for forensics. When
+// releaseSandbox is set the sandbox ID is unbound so a fresh sandbox can take it.
+func (s *pgOwnershipStore) Quarantine(ctx context.Context, engine, uid, daemon string, releaseSandbox bool, reason string, entry audit.Entry) error {
+	if engine == "" || uid == "" || daemon == "" || entry.Action == "" || entry.Actor == "" {
+		return errors.New("engine, container, daemon and audit identity are required")
+	}
+	return db.Tx(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE sandbox_containers SET state='quarantined',owner_daemon_id=$3,quarantine_reason=$4,quarantined_at=now(),sandbox_id=CASE WHEN $5 THEN NULL ELSE sandbox_id END,updated_at=now() WHERE engine_id=$1 AND container_uid=$2 AND state IN ('pooled','claimed')`, engine, uid, daemon, reason, releaseSandbox)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("container %s not eligible for quarantine", uid)
+		}
+		return audit.Append(ctx, tx, entry)
+	})
+}
+
+// BeginPurge turns an administrator-confirmed purge of a quarantined resource
+// into an owned deletion intent carrying the administrator's audit event.
+func (s *pgOwnershipStore) BeginPurge(ctx context.Context, engine, uid, daemon string, entry audit.Entry) error {
+	if engine == "" || uid == "" || daemon == "" || entry.Action == "" || entry.Actor == "" {
+		return errors.New("engine, container, daemon and audit identity are required")
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE sandbox_containers SET state='destroying',owner_daemon_id=$3,sandbox_id=NULL,delete_audit=$4::jsonb,delete_retryable=false,updated_at=now() WHERE engine_id=$1 AND container_uid=$2 AND state='quarantined'`, engine, uid, daemon, b)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("container %s is not quarantined", uid)
 	}
 	return nil
 }

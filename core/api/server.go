@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -254,6 +255,7 @@ func (s *Server) Handler() http.Handler {
 	}))
 	api.Handle("GET /api/tool-calls", h(s.listToolCalls))
 	api.Handle("GET /api/sandboxes", h(s.listSandboxes))
+	api.Handle("POST /api/sandboxes/{id}/purge", h(s.purgeSandbox))
 	api.Handle("GET /api/sandbox-sessions/{id}/cast", h(s.getCast))
 	api.Handle("GET /api/models", h(s.modelsUsage))
 	modelGovernanceRoutes(api, modelGovernanceDB{pool: s.pool, gateway: s.models})
@@ -623,6 +625,41 @@ func (s *Server) listSandboxes(w http.ResponseWriter, r *http.Request, u *bots.U
 	var live map[string]any
 	_ = s.gw.Do(r.Context(), "GET", "/v1/sandboxes", nil, &live)
 	return ok(w, map[string]any{"sandboxes": list, "live": live})
+}
+
+// purgeSandbox releases a quarantined sandbox (by sandbox ID or container UID
+// from the reconciliation report) after explicit administrator confirmation.
+func (s *Server) purgeSandbox(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+	if !u.Has("admin") && !u.Has("security") {
+		return httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员或安全角色")
+	}
+	var req struct {
+		Confirm bool   `json:"confirm"`
+		Reason  string `json:"reason"`
+	}
+	if err := httpx.Decode(r, 4096, &req); err != nil {
+		return err
+	}
+	if !req.Confirm {
+		return httpx.Errf(http.StatusBadRequest, "confirm_required", "删除隔离沙箱需要 confirm=true")
+	}
+	if s.gw == nil {
+		return httpx.Errf(http.StatusServiceUnavailable, "sandbox_unavailable", "沙箱服务未配置")
+	}
+	id := r.PathValue("id")
+	var out map[string]any
+	err := s.gw.Do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(id)+"/purge", map[string]any{"actor": "user:" + u.Username, "reason": req.Reason}, &out)
+	detail := map[string]any{"reason": req.Reason, "ok": err == nil, "result": out}
+	if err != nil {
+		detail["error"] = err.Error()
+	}
+	if aerr := audit.Record(r.Context(), s.pool, audit.Entry{Actor: "user:" + u.Username, Action: "sandbox.quarantine.purge_requested", Target: "sandbox:" + id, Detail: detail}); aerr != nil {
+		slog.Error("audit sandbox purge", "sandbox", id, "err", aerr)
+	}
+	if err != nil {
+		return err
+	}
+	return ok(w, out)
 }
 
 func (s *Server) getCast(w http.ResponseWriter, r *http.Request, u *bots.User) error {

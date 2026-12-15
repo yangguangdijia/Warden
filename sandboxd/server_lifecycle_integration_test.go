@@ -125,6 +125,15 @@ func (d *barrierDocker) removeVolume(context.Context, string) error {
 	d.volumes = false
 	return nil
 }
+func (d *barrierDocker) inspectContainer(ctx context.Context, id string) (dockerContainer, error) {
+	list, _ := d.listContainers(ctx)
+	for _, c := range list {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return dockerContainer{}, &dockerHTTPError{status: 404}
+}
 func (d *barrierDocker) listContainers(context.Context) ([]dockerContainer, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

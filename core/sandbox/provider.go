@@ -54,3 +54,20 @@ type SandboxProvider interface {
 	List(context.Context) (map[string]any, error)
 	Reconcile(context.Context) error
 }
+
+// PurgeRequest is an administrator-confirmed release of quarantined resources.
+type PurgeRequest struct {
+	Actor  string `json:"actor"`
+	Reason string `json:"reason"`
+}
+
+// PurgeResult reports what a purge removed.
+type PurgeResult struct {
+	ContainerUID  string `json:"containerUid"`
+	VolumeRemoved bool   `json:"volumeRemoved"`
+}
+
+// Purger is implemented by providers that can release quarantined sandboxes.
+type Purger interface {
+	Purge(context.Context, string, PurgeRequest) (PurgeResult, error)
+}

@@ -322,17 +322,24 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	warm := false
+	warm, rebuilt := false, false
 	if rec != nil {
+		if rec.EngineID == s.engineID && rec.State == "quarantined" {
+			return quarantinedHTTP(id, nil)
+		}
 		if rec.State != "claimed" || rec.EngineID != s.engineID || rec.Image != req.Image || rec.TaskID != req.TaskID || rec.BotID != req.BotID || rec.Limits != l {
 			return fmt.Errorf("sandbox %s cannot be claimed in state %s", id, rec.State)
 		}
 		if err := s.verifyClaimIdentity(r.Context(), *rec); err != nil {
-			if isVolumeIdentityError(err) {
-				s.reportVolumeMismatch(r.Context(), *rec, err)
-				return volumeMismatchHTTP(err)
+			if !isVolumeIdentityError(err) {
+				return err
 			}
-			return err
+			// The task's workspace lives in this volume, so a replacement
+			// would silently lose it: quarantine and let the caller decide.
+			if qerr := s.quarantine(r.Context(), *rec, err, false, quarantineStageReclaim); qerr != nil {
+				return errors.Join(volumeMismatchHTTP(err), qerr)
+			}
+			return quarantinedHTTP(id, err)
 		}
 	} else {
 		if l == DefaultLimits {
@@ -344,11 +351,17 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 		}
 		if rec != nil {
 			if err := s.verifyClaimIdentity(r.Context(), *rec); err != nil {
-				if isVolumeIdentityError(err) {
-					s.reportVolumeMismatch(r.Context(), *rec, err)
-					return volumeMismatchHTTP(err)
+				if !isVolumeIdentityError(err) {
+					return err
 				}
-				return err
+				// A warm instance holds no task state: quarantine it and
+				// transparently build one fresh sandbox (new nonce, new
+				// volume). newContainer verifies its own volume and cleans
+				// up on failure, so there is at most one rebuild per request.
+				if qerr := s.quarantine(r.Context(), *rec, err, true, quarantineStageWarm); qerr != nil {
+					return errors.Join(volumeMismatchHTTP(err), qerr)
+				}
+				rec, warm, rebuilt = nil, false, true
 			}
 		}
 		if rec == nil {
@@ -368,7 +381,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) error {
 		s.boxes[id] = b
 	}
 	s.mu.Unlock()
-	httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "warm": warm, "limits": l, "level": "S1"})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "warm": warm, "rebuilt": rebuilt, "limits": l, "level": "S1"})
 	return nil
 }
 
@@ -553,6 +566,14 @@ func (s *Server) finish(ctx context.Context, id string, collect bool) ([]string,
 		return nil, rec.CreatedAt, fmt.Errorf("sandbox belongs to another Docker engine")
 	}
 	if rec.State == "destroyed" {
+		return nil, rec.CreatedAt, nil
+	}
+	if rec.State == "quarantined" {
+		// Quarantined resources are kept for review; only an administrator
+		// purge removes them. The task side is done with the sandbox.
+		s.mu.Lock()
+		delete(s.boxes, id)
+		s.mu.Unlock()
 		return nil, rec.CreatedAt, nil
 	}
 	if rec.OwnerDaemonID != s.daemonID && (rec.State == "creating" || rec.State == "destroying") {
@@ -744,6 +765,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v1/sandboxes/{id}/pause", s.setPaused(true))
 	mux.Handle("POST /v1/sandboxes/{id}/resume", s.setPaused(false))
 	mux.Handle("DELETE /v1/sandboxes/{id}", httpx.Handler(s.delete))
+	mux.Handle("POST /v1/sandboxes/{id}/purge", httpx.Handler(s.purge))
 	return httpx.Trace(mux)
 }
 

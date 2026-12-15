@@ -1105,6 +1105,22 @@ func (g *Gateway) Handler() http.Handler {
 		httpx.JSON(w, http.StatusOK, map[string]any{"ok": true})
 		return nil
 	}))
+	mux.Handle("POST /v1/sandboxes/{id}/purge", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		purger, ok := g.sbx.(sandbox.Purger)
+		if !ok {
+			return errors.New("sandbox provider does not support purge")
+		}
+		var req sandbox.PurgeRequest
+		if err := httpx.Decode(r, 1<<14, &req); err != nil {
+			return err
+		}
+		out, err := purger.Purge(r.Context(), r.PathValue("id"), req)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, out)
+		return nil
+	}))
 	mux.Handle("GET /v1/sandboxes", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
 		if g.sbx == nil {
 			return errors.New("sandbox provider is not configured")

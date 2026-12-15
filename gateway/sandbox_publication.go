@@ -36,6 +36,13 @@ func claimPublishedSandbox(ctx context.Context, db sandboxPublicationDB, provide
 			err = fmt.Errorf("sandbox provider returned ID %q, expected %q", out.ID, id)
 		}
 		var rejection *httpx.Error
+		if errors.As(err, &rejection) && rejection.Code == "sandbox_quarantined" {
+			// The workspace volume failed identity verification and is held
+			// for review; the task must not silently continue on a new one.
+			if _, markErr := db.Exec(ctx, `UPDATE sandboxes SET status='failed', destroy_reason='quarantined', destroyed_at=now() WHERE id=$1 AND destroyed_at IS NULL`, id); markErr != nil {
+				slog.Error("mark sandbox quarantined", "sandbox", id, "err", markErr)
+			}
+		}
 		if !retry && errors.As(err, &rejection) && rejection.Status >= 400 && rejection.Status < 500 && (rejection.Code == "image_not_allowed" || rejection.Code == "bad_request" || rejection.Code == "unauthorized") {
 			if _, markErr := db.Exec(ctx, `UPDATE sandboxes SET status='failed', destroy_reason='claim_rejected', destroyed_at=now() WHERE id=$1 AND status='claiming' AND destroyed_at IS NULL`, id); markErr != nil {
 				slog.Error("mark sandbox claim rejected", "sandbox", id, "err", markErr)

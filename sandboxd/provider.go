@@ -17,7 +17,10 @@ type Provider struct{ client *httpx.Client }
 
 func NewProvider(client *httpx.Client) *Provider { return &Provider{client: client} }
 
-var _ sandboxapi.SandboxProvider = (*Provider)(nil)
+var (
+	_ sandboxapi.SandboxProvider = (*Provider)(nil)
+	_ sandboxapi.Purger          = (*Provider)(nil)
+)
 
 func (p *Provider) Claim(ctx context.Context, req sandboxapi.ClaimRequest) (out sandboxapi.ClaimResult, err error) {
 	err = p.client.Do(ctx, "POST", "/v1/sandboxes", req, &out)
@@ -65,5 +68,10 @@ func (p *Provider) Reconcile(ctx context.Context) error {
 }
 func (p *Provider) List(ctx context.Context) (out map[string]any, err error) {
 	err = p.client.Do(ctx, "GET", "/v1/sandboxes", nil, &out)
+	return
+}
+
+func (p *Provider) Purge(ctx context.Context, id string, req sandboxapi.PurgeRequest) (out sandboxapi.PurgeResult, err error) {
+	err = p.client.Do(ctx, "POST", path(id)+"/purge", req, &out)
 	return
 }
