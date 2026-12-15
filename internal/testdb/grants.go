@@ -15,6 +15,12 @@ import (
 // called after inserting the task, in the same transaction.
 func Grant(t testing.TB, tx pgx.Tx, bot, requester string, allow []string, scope charter.Scope) *grants.ExecutionGrant {
 	t.Helper()
+	return GrantMax(t, tx, bot, requester, allow, scope, grants.MaxGrantExecutions)
+}
+
+// GrantMax is Grant with an explicit maxExecutions; 0 lets issuance derive the default.
+func GrantMax(t testing.TB, tx pgx.Tx, bot, requester string, allow []string, scope charter.Scope, maxExec int) *grants.ExecutionGrant {
+	t.Helper()
 	ctx := context.Background()
 	key := ids.UUID()
 	var reviewer, plan string
@@ -31,7 +37,7 @@ func Grant(t testing.TB, tx pgx.Tx, bot, requester string, allow []string, scope
 		t.Fatal(err)
 	}
 	store := &grants.PGStore{Gate: grants.NewGate(true)}
-	g, err := store.IssueTx(ctx, tx, "sre", grants.IssueRequest{PlanID: plan, Revision: 1, Digest: "fixture", BotID: bot, BotVersion: 1, RequestedBy: requester, IssuedByUserID: reviewer, IssuedBy: "user:reviewer", IdempotencyKey: key, StepAllowlist: allow, TargetScope: &scope, MaxExecutions: grants.MaxGrantExecutions, TTL: time.Hour})
+	g, err := store.IssueTx(ctx, tx, "sre", grants.IssueRequest{PlanID: plan, Revision: 1, Digest: "fixture", BotID: bot, BotVersion: 1, RequestedBy: requester, IssuedByUserID: reviewer, IssuedBy: "user:reviewer", IdempotencyKey: key, StepAllowlist: allow, TargetScope: &scope, MaxExecutions: maxExec, TTL: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

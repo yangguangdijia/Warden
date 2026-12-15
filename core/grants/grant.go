@@ -289,6 +289,50 @@ func IsReadOnly(tool policy.Tool) bool {
 	return tool.Risk == policy.RiskRead
 }
 
+// readOnlyStepNames are the gateway tools registered with RiskRead. Grant issuance only sees
+// step names, so this list classifies allowlist entries when deriving the default
+// maxExecutions. Anything not listed (including patterns) counts as mutating, which only
+// widens the derived budget; per-step attempts stay capped by maxStepRetries regardless.
+var readOnlyStepNames = map[string]bool{
+	"bot.delegate":         true,
+	"k8s.read.pods":        true,
+	"k8s.read.deployments": true,
+	"k8s.read.events":      true,
+	"k8s.read.logs":        true,
+	"metrics.query":        true,
+	"git.checkout":         true,
+	"sandbox.run":          true,
+}
+
+// IsReadOnlyStepName reports whether an allowlist entry names a known read-only tool.
+func IsReadOnlyStepName(name string) bool {
+	return readOnlyStepNames[strings.TrimSpace(name)]
+}
+
+// DefaultMaxExecutions derives maxExecutions when the reviewer did not set one:
+// one per read-only step plus (1+maxStepRetries) per mutating step, so a default grant
+// can actually use its retry budget. The result is clamped to 1..MaxGrantExecutions.
+func DefaultMaxExecutions(allowlist []string, maxStepRetries int) int {
+	if maxStepRetries < 0 {
+		maxStepRetries = 0
+	}
+	n := 0
+	for _, step := range allowlist {
+		if IsReadOnlyStepName(step) {
+			n++
+		} else {
+			n += 1 + maxStepRetries
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > MaxGrantExecutions {
+		n = MaxGrantExecutions
+	}
+	return n
+}
+
 func GrantRequiredError() error {
 	return httpx.Errf(http.StatusConflict, "execution_grant_required", "任务缺少有效的 ExecutionGrant，拒绝入队或执行")
 }
@@ -414,19 +458,21 @@ func ValidateIssue(req IssueRequest) (*ExecutionGrant, error) {
 	if !expiresAt.After(now) {
 		return nil, httpx.Errf(http.StatusConflict, "plan_closed", "方案已过期，无法签发 ExecutionGrant")
 	}
-	maxExec := req.MaxExecutions
-	if maxExec == 0 {
-		maxExec = len(allowlist)
-	}
-	if maxExec < 1 || maxExec > MaxGrantExecutions {
-		return nil, httpx.Errf(http.StatusBadRequest, "invalid_grant_limit", "最大执行次数须在 1 至 %d 之间", MaxGrantExecutions)
-	}
 	retries := DefaultMaxStepRetries
 	if req.MaxStepRetries != nil {
 		retries = *req.MaxStepRetries
 	}
 	if retries < 0 || retries > MaxStepRetriesLimit {
 		return nil, httpx.Errf(http.StatusBadRequest, "invalid_grant_retries", "变更步骤最大重试次数须在 0 至 %d 之间", MaxStepRetriesLimit)
+	}
+	maxExec := req.MaxExecutions
+	if maxExec == 0 {
+		// Derived default: never part of the options digest (only the reviewer-supplied
+		// value is), so idempotent replays of earlier decisions stay consistent.
+		maxExec = DefaultMaxExecutions(allowlist, retries)
+	}
+	if maxExec < 1 || maxExec > MaxGrantExecutions {
+		return nil, httpx.Errf(http.StatusBadRequest, "invalid_grant_limit", "最大执行次数须在 1 至 %d 之间", MaxGrantExecutions)
 	}
 	var scope charter.Scope
 	if req.Charter != nil {

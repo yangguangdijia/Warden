@@ -27,6 +27,11 @@ type pgGrantFixture struct {
 
 func newPGGrantFixture(t *testing.T, allow []string) *pgGrantFixture {
 	t.Helper()
+	return newPGGrantFixtureMax(t, allow, grants.MaxGrantExecutions)
+}
+
+func newPGGrantFixtureMax(t *testing.T, allow []string, maxExec int) *pgGrantFixture {
+	t.Helper()
 	pool := testdb.Open(t)
 	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"demo"}}
 	owner := testdb.User(t, pool, "owner", "orders", nil, scope)
@@ -40,7 +45,7 @@ func newPGGrantFixture(t *testing.T, allow []string) *pgGrantFixture {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	f.grant = testdb.Grant(t, tx, bot, requester, allow, scope)
+	f.grant = testdb.GrantMax(t, tx, bot, requester, allow, scope, maxExec)
 	// tasks.Insert claims the grant in one UPDATE ... RETURNING before inserting the task.
 	f.taskID, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, BotVersion: 1, RequestedBy: requester, Source: "plan", Input: "check pods", GrantID: f.grant.ID, Actor: "user:owner"})
 	if err != nil {
@@ -256,5 +261,32 @@ func TestPGStepRetryExhaustedSucceededAndEStop(t *testing.T) {
 	}
 	if res, err := store.Authorize(ctx, f.req(change, "e2")); err != nil || res.Allowed || res.Code != "estop_active" {
 		t.Fatalf("estop must block retry: %+v %v", res, err)
+	}
+}
+
+// A grant issued without an explicit maxExecutions must leave room for the default retry budget.
+func TestPGDefaultGrantAllowsRetry(t *testing.T) {
+	f := newPGGrantFixtureMax(t, []string{"k8s.read.pods", "k8s.restart"}, 0)
+	ctx := context.Background()
+	if want := 1 + (1 + grants.DefaultMaxStepRetries); f.grant.MaxExecutions != want {
+		t.Fatalf("derived maxExecutions=%d want %d", f.grant.MaxExecutions, want)
+	}
+	store := &grants.PGStore{Pool: f.pool, Gate: grants.NewGate(true)}
+	change := policy.Tool{Name: "k8s.restart", Risk: policy.RiskChange}
+	for i, inv := range []string{"r1", "r2", "r3"} {
+		res, err := store.Authorize(ctx, f.req(change, inv))
+		if err != nil || !res.Allowed || res.Attempt != i+1 {
+			t.Fatalf("attempt %d under default grant: %+v %v", i+1, res, err)
+		}
+		result := grants.StepFailed
+		if i == 2 {
+			result = grants.StepSucceeded
+		}
+		if err := store.RecordStepResult(ctx, grants.StepResultRequest{GrantID: f.grant.ID, InvocationID: inv, Result: result, Actor: "bot:grant-bot"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res, err := store.Authorize(ctx, f.req(change, "r4")); err != nil || res.Allowed || res.Code != "grant_step_consumed" {
+		t.Fatalf("after success: %+v %v", res, err)
 	}
 }

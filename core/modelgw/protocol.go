@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -55,6 +56,68 @@ func KnownProtocol(s string) bool {
 // KeyRequired reports whether the protocol normally needs an API key.
 func KeyRequired(protocol string) bool {
 	return Provider{Protocol: protocol}.ProtocolName() != ProtocolOllama
+}
+
+// KeyRequiredFor reports whether a provider must carry an API key: ollama never does,
+// and an openai-compatible server on a loopback or private address (vLLM, LM Studio,
+// in-cluster services) may run without one. Every other provider needs a key.
+func KeyRequiredFor(p Provider) bool {
+	switch p.ProtocolName() {
+	case ProtocolOllama:
+		return false
+	case ProtocolOpenAI:
+		return !IsPrivateBaseURL(p.BaseURL)
+	}
+	return true
+}
+
+var privateNets = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, cidr := range []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128"} {
+		_, n, _ := net.ParseCIDR(cidr)
+		out = append(out, n)
+	}
+	return out
+}()
+
+// IsPrivateBaseURL reports whether rawURL points at localhost, a loopback or RFC 1918
+// address, or a Kubernetes service name (*.svc, *.cluster.local). Only the literal host
+// is inspected; no DNS lookup is made.
+func IsPrivateBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".cluster.local") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range privateNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// KeyReusable reports whether next may keep saved's API key when next carries none:
+// the saved provider must have a key, the protocol and base URL (ignoring a trailing
+// slash) must be unchanged, and ollama never inherits a key. The same rule governs
+// saving a configuration and borrowing a key for /api/models/test and /list.
+func KeyReusable(saved, next Provider) bool {
+	if saved.APIKey == "" || next.ProtocolName() == ProtocolOllama {
+		return false
+	}
+	return saved.ProtocolName() == next.ProtocolName() &&
+		strings.TrimRight(strings.TrimSpace(saved.BaseURL), "/") == strings.TrimRight(strings.TrimSpace(next.BaseURL), "/")
 }
 
 // reservedHeaders may never be set through Provider.Headers: they carry credentials

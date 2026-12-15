@@ -256,9 +256,13 @@ func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, actor 
 	}
 	for i := range providers {
 		if providers[i].APIKey == "" {
+			// Keep a saved key only for the same name, protocol and base URL, so a
+			// renamed endpoint never receives the old credential; ollama inherits none.
 			for _, p := range old {
 				if p.Name == providers[i].Name {
-					providers[i].APIKey = p.APIKey
+					if KeyReusable(p, providers[i]) {
+						providers[i].APIKey = p.APIKey
+					}
 					break
 				}
 			}

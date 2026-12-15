@@ -25,6 +25,9 @@ type modelGovernanceStore interface {
 	SetBudget(context.Context, string, modelBudget) error
 	// StoredProvider returns the saved provider (with credential) for server-side use only.
 	StoredProvider(context.Context, string) (modelgw.Provider, bool, error)
+	// AuditProbe records a /api/models/test or /list call. detail must never carry
+	// the API key or header values.
+	AuditProbe(ctx context.Context, actor, action, provider string, detail map[string]any) error
 }
 
 type modelBudget struct {
@@ -75,6 +78,11 @@ func (s modelGovernanceDB) StoredProvider(ctx context.Context, name string) (mod
 	}
 	p, found := s.gateway.StoredProvider(name)
 	return p, found, nil
+}
+func (s modelGovernanceDB) AuditProbe(ctx context.Context, actor, action, provider string, detail map[string]any) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor, Action: action, Target: "model:" + provider, Detail: detail})
+	})
 }
 func (s modelGovernanceDB) Budgets(ctx context.Context) ([]modelBudget, error) {
 	rows, err := s.pool.Query(ctx, `SELECT bot_id::text, month::text, limit_cny::float8, spent_cny::float8, reserved_cny::float8, (limit_cny-spent_cny-reserved_cny)::float8 FROM model_budgets WHERE month=date_trunc('month',now())::date ORDER BY bot_id`)
@@ -167,11 +175,22 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		}
 		providers := make([]modelgw.Provider, 0, len(in.Providers))
 		for _, p := range in.Providers {
-			if p.APIKey == "" && !p.KeepAPIKey && modelgw.KeyRequired(p.Protocol) {
-				return httpx.Errf(http.StatusBadRequest, "key_required", "请提供 apiKey 或明确保留现有密钥")
-			}
 			if p.APIKey != "" && p.KeepAPIKey {
 				return httpx.Errf(http.StatusBadRequest, "bad_request", "不能同时设置 apiKey 和 keepApiKey")
+			}
+			if p.APIKey == "" && modelgw.KeyRequiredFor(p.Provider) {
+				if !p.KeepAPIKey {
+					return httpx.Errf(http.StatusBadRequest, "key_required", "请提供 apiKey 或明确保留现有密钥")
+				}
+				// Keeping the saved key follows the /api/models/test borrowing rule: same
+				// name, protocol and base URL; otherwise the key must be entered again.
+				saved, found, err := store.StoredProvider(r.Context(), p.Name)
+				if err != nil {
+					return httpx.Errf(http.StatusInternalServerError, "internal", "读取已保存模型配置失败")
+				}
+				if !found || !modelgw.KeyReusable(saved, p.Provider) {
+					return httpx.Errf(http.StatusBadRequest, "key_required", "%s：协议或地址与已保存配置不同（或无已保存密钥），请重新填写 apiKey", p.Name)
+				}
 			}
 			parsed, err := url.Parse(p.BaseURL)
 			if err != nil || parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -214,7 +233,11 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		if err != nil {
 			return err
 		}
-		return ok(w, modelgw.TestProvider(r.Context(), p))
+		res := modelgw.TestProvider(r.Context(), p)
+		if err := auditProbe(r.Context(), store, u, "model.test", p, res.OK, map[string]any{"model": p.Model, "latencyMs": res.LatencyMS}); err != nil {
+			return err
+		}
+		return ok(w, res)
 	}))
 	m.Handle("POST /api/models/list", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		if err := requireOperator(u); err != nil {
@@ -225,6 +248,9 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 			return err
 		}
 		models, err := modelgw.ListModels(r.Context(), p)
+		if aerr := auditProbe(r.Context(), store, u, "model.list", p, err == nil, map[string]any{"models": len(models)}); aerr != nil {
+			return aerr
+		}
 		if err != nil {
 			return ok(w, map[string]any{"ok": false, "models": []string{}, "error": err.Error()})
 		}
@@ -306,12 +332,29 @@ func probeTarget(r *http.Request, store modelGovernanceStore, needModel bool) (m
 		if err != nil {
 			return p, httpx.Errf(http.StatusInternalServerError, "internal", "读取已保存模型配置失败")
 		}
-		if found && saved.APIKey != "" {
-			if saved.ProtocolName() != checked.ProtocolName() || strings.TrimRight(saved.BaseURL, "/") != strings.TrimRight(checked.BaseURL, "/") {
+		if found && saved.APIKey != "" && checked.ProtocolName() != modelgw.ProtocolOllama {
+			if !modelgw.KeyReusable(saved, checked) {
 				return p, httpx.Errf(http.StatusBadRequest, "key_required", "协议或地址与已保存配置不同，请重新填写 apiKey")
 			}
 			checked.APIKey = saved.APIKey
 		}
 	}
 	return checked, nil
+}
+
+// auditProbe records a provider probe with its name, protocol and outcome. It never
+// records the API key, header values, or the provider's error text.
+func auditProbe(ctx context.Context, store modelGovernanceStore, u *bots.User, action string, p modelgw.Provider, okResult bool, extra map[string]any) error {
+	result := "failed"
+	if okResult {
+		result = "ok"
+	}
+	detail := map[string]any{"provider": p.Name, "protocol": p.ProtocolName(), "result": result, "ok": okResult, "hasApiKey": p.APIKey != ""}
+	for k, v := range extra {
+		detail[k] = v
+	}
+	if err := store.AuditProbe(ctx, u.Username, action, p.Name, detail); err != nil {
+		return httpx.Errf(http.StatusInternalServerError, "internal", "写入审计失败")
+	}
+	return nil
 }

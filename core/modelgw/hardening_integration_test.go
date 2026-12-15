@@ -286,3 +286,44 @@ func TestIntegrationConfigPropagatesAcrossInstances(t *testing.T) {
 		t.Fatalf("a=%s", got)
 	}
 }
+
+// Saving a provider without apiKey keeps the stored key only when name, protocol and
+// base URL are unchanged; ollama never inherits one.
+func TestIntegrationConfigKeyReuseRule(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	t.Setenv(modelgw.ConfigKeyEnv, testKey(7))
+	g := modelgw.New(pool, nil)
+	if _, err := g.UpdateConfig(ctx, []modelgw.Provider{keyedProvider()}); err != nil {
+		t.Fatal(err)
+	}
+	keep := keyedProvider()
+	keep.APIKey = ""
+	keep.BaseURL += "/"
+	if _, err := g.UpdateConfig(ctx, []modelgw.Provider{keep}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := g.StoredProvider("keyed"); p.APIKey != "sk-very-secret" {
+		t.Fatal("same protocol and baseURL must keep the saved key")
+	}
+	moved := keep
+	moved.BaseURL = "https://elsewhere.example.com/v1"
+	if _, err := g.UpdateConfig(ctx, []modelgw.Provider{moved}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := g.StoredProvider("keyed"); p.APIKey != "" {
+		t.Fatal("a new baseURL must not inherit the saved key")
+	}
+	if _, err := g.UpdateConfig(ctx, []modelgw.Provider{keyedProvider()}); err != nil {
+		t.Fatal(err)
+	}
+	ollama := keyedProvider()
+	ollama.APIKey = ""
+	ollama.Protocol = modelgw.ProtocolOllama
+	if _, err := g.UpdateConfig(ctx, []modelgw.Provider{ollama}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := g.StoredProvider("keyed"); p.APIKey != "" {
+		t.Fatal("ollama must not inherit a saved key")
+	}
+}

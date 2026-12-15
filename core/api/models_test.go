@@ -17,6 +17,17 @@ type fakeModelGovernance struct {
 	providers []modelgw.Provider
 	budget    modelBudget
 	stored    []modelgw.Provider
+	audits    []fakeProbeAudit
+}
+
+type fakeProbeAudit struct {
+	Actor, Action, Provider string
+	Detail                  map[string]any
+}
+
+func (f *fakeModelGovernance) AuditProbe(_ context.Context, actor, action, provider string, detail map[string]any) error {
+	f.audits = append(f.audits, fakeProbeAudit{actor, action, provider, detail})
+	return nil
 }
 
 func (*fakeModelGovernance) Config(context.Context) (string, []map[string]any, []modelConfigHistory, error) {
@@ -87,7 +98,12 @@ func TestModelGovernanceAuthorizationAndRedaction(t *testing.T) {
 	if w.Code != 500 || strings.Contains(w.Body.String(), "secret-key") {
 		t.Fatalf("error leaked secret: %s", w.Body.String())
 	}
-	w = call("PUT", "/api/models/config", `{"providers":[{"name":"p","baseURL":"https://example.com","model":"m","tier":"small","keepApiKey":true}]}`, []string{"admin"})
+	keep := `{"providers":[{"name":"p","baseURL":"https://example.com","model":"m","tier":"small","keepApiKey":true}]}`
+	if w = call("PUT", "/api/models/config", keep, []string{"admin"}); w.Code != 400 || store.writes != 1 || !strings.Contains(w.Body.String(), "key_required") {
+		t.Fatalf("keepApiKey without a matching saved provider: %d %s", w.Code, w.Body.String())
+	}
+	store.stored = []modelgw.Provider{{Name: "p", BaseURL: "https://example.com", Model: "m", Tier: "small", APIKey: "secret-key"}}
+	w = call("PUT", "/api/models/config", keep, []string{"admin"})
 	if w.Code != 500 || len(store.providers) != 1 || store.providers[0].APIKey != "" {
 		t.Fatal("key retention not forwarded")
 	}

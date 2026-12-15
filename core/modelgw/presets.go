@@ -33,8 +33,8 @@ var presets = []Preset{
 	{ID: "xai", Name: "xAI Grok", Protocol: ProtocolOpenAI, BaseURL: "https://api.x.ai/v1", Models: []string{"grok-4", "grok-3-mini"}, RequiresKey: true, DocsURL: "https://docs.x.ai/"},
 	{ID: "mistral", Name: "Mistral AI", Protocol: ProtocolOpenAI, BaseURL: "https://api.mistral.ai/v1", Models: []string{"mistral-large-latest", "mistral-small-latest", "codestral-latest"}, RequiresKey: true, DocsURL: "https://docs.mistral.ai/api/"},
 	{ID: "groq", Name: "Groq", Protocol: ProtocolOpenAI, BaseURL: "https://api.groq.com/openai/v1", Models: []string{"llama-3.3-70b-versatile", "llama-3.1-8b-instant"}, RequiresKey: true, DocsURL: "https://console.groq.com/docs/openai"},
-	{ID: "vllm", Name: "vLLM（自部署）", Protocol: ProtocolOpenAI, BaseURL: "http://localhost:8000/v1", Models: []string{"Qwen/Qwen2.5-7B-Instruct"}, RequiresKey: false, DocsURL: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html", Note: "未启用 --api-key 时，apiKey 可填任意占位值"},
-	{ID: "lmstudio", Name: "LM Studio（本地）", Protocol: ProtocolOpenAI, BaseURL: "http://localhost:1234/v1", Models: []string{"qwen2.5-7b-instruct"}, RequiresKey: false, DocsURL: "https://lmstudio.ai/docs/app/api/endpoints/openai", Note: "apiKey 可填任意占位值"},
+	{ID: "vllm", Name: "vLLM（自部署）", Protocol: ProtocolOpenAI, BaseURL: "http://localhost:8000/v1", Models: []string{"Qwen/Qwen2.5-7B-Instruct"}, RequiresKey: false, DocsURL: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html", Note: "本机或内网地址（localhost、10/8、172.16/12、192.168/16、*.svc、*.cluster.local）可不填 apiKey；启用 --api-key 或部署在公网时须填写"},
+	{ID: "lmstudio", Name: "LM Studio（本地）", Protocol: ProtocolOpenAI, BaseURL: "http://localhost:1234/v1", Models: []string{"qwen2.5-7b-instruct"}, RequiresKey: false, DocsURL: "https://lmstudio.ai/docs/app/api/endpoints/openai", Note: "本机或内网地址可不填 apiKey；经公网地址访问时须填写"},
 	{ID: "ollama", Name: "Ollama（本地）", Protocol: ProtocolOllama, BaseURL: "http://localhost:11434", Models: []string{"qwen2.5", "llama3.1", "deepseek-r1"}, RequiresKey: false, DocsURL: "https://github.com/ollama/ollama/blob/main/docs/api.md"},
 }
 

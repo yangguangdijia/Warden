@@ -170,3 +170,70 @@ func TestMemoryStoreStepRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultMaxExecutions(t *testing.T) {
+	cases := []struct {
+		allow   []string
+		retries int
+		want    int
+	}{
+		{[]string{"k8s.read.pods"}, 2, 1},
+		{[]string{"k8s.read.pods", "k8s.restart"}, 2, 4},
+		{[]string{"k8s.read.pods", "k8s.restart", "k8s.scale"}, 0, 3},
+		{[]string{"k8s.restart", "git.pr.comment"}, 5, 12},
+		{[]string{"k8s.*"}, 1, 2}, // patterns count as mutating
+		{nil, 2, 1},
+	}
+	for _, c := range cases {
+		if got := DefaultMaxExecutions(c.allow, c.retries); got != c.want {
+			t.Errorf("%v retries=%d: got %d want %d", c.allow, c.retries, got, c.want)
+		}
+	}
+	many := make([]string, MaxAllowlistItems)
+	for i := range many {
+		many[i] = "k8s.restart"
+	}
+	if got := DefaultMaxExecutions(many, MaxStepRetriesLimit); got != MaxGrantExecutions {
+		t.Errorf("clamp: got %d", got)
+	}
+}
+
+func TestValidateIssueDefaultMaxExecutions(t *testing.T) {
+	now := time.Now().UTC()
+	req := baseIssueReq(t, now)
+	req.StepAllowlist = []string{"k8s.read.pods", "k8s.restart"}
+	req.MaxExecutions = 0
+	g, err := ValidateIssue(req)
+	if err != nil || g.MaxExecutions != 1+(1+DefaultMaxStepRetries) {
+		t.Fatalf("derived default: %+v %v", g, err)
+	}
+	zero := 0
+	req.MaxStepRetries = &zero
+	if g, err = ValidateIssue(req); err != nil || g.MaxExecutions != 2 {
+		t.Fatalf("derived default without retries: %+v %v", g, err)
+	}
+	req.MaxStepRetries = nil
+	req.MaxExecutions = 1
+	if g, err = ValidateIssue(req); err != nil || g.MaxExecutions != 1 {
+		t.Fatalf("explicit value must be honored: %+v %v", g, err)
+	}
+}
+
+func TestMemoryStoreDefaultGrantRetries(t *testing.T) {
+	store, base := newRetryStore(t, 0, nil)
+	for i, inv := range []string{"d1", "d2"} {
+		res := consumeAs(t, store, base, inv)
+		if !res.Allowed || res.Attempt != i+1 {
+			t.Fatalf("attempt %d under default grant: %+v", i+1, res)
+		}
+		settle(t, store, base.GrantID, inv, StepFailed)
+	}
+	res := consumeAs(t, store, base, "d3")
+	if !res.Allowed || res.Attempt != 3 {
+		t.Fatalf("last retry under default grant: %+v", res)
+	}
+	settle(t, store, base.GrantID, "d3", StepSucceeded)
+	if res := consumeAs(t, store, base, "d4"); res.Allowed || res.Code != "grant_step_consumed" {
+		t.Fatalf("after success: %+v", res)
+	}
+}

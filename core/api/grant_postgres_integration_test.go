@@ -209,3 +209,28 @@ func TestGrantPostgresReplayOptionsMismatch(t *testing.T) {
 		t.Fatalf("decision options digest %v grants=%d: %v", digest, grantsN, err)
 	}
 }
+
+// The derived maxExecutions default is not part of the options digest, so an idempotent
+// replay with default options (nil, empty, or a non-positive TTL) still matches the stored decision.
+func TestGrantPostgresDefaultMaxExecutionsReplay(t *testing.T) {
+	f, owner, requester := grantPGFixture(t)
+	p := grantPGSubmit(t, f, requester, "default-max")
+	path := "/api/v3/plans/" + p.PlanID + "/decisions"
+	first := grantPGDecision(p, "approve")
+	first.Grant = nil
+	approved := f.check(t, owner, "POST", path, first, 200, "")
+	if approved.Grant == nil || approved.Grant.MaxExecutions != 1 {
+		t.Fatalf("derived default for one read-only step: %+v", approved.Grant)
+	}
+	for _, opts := range []*plans.GrantOptions{nil, {}, {TTLSeconds: -1}} {
+		replay := grantPGDecision(p, "approve")
+		replay.Grant = opts
+		again := f.check(t, owner, "POST", path, replay, 200, "")
+		if again.Grant == nil || again.Grant.ID != approved.Grant.ID {
+			t.Fatalf("default replay %+v changed identity: %+v", opts, again.Grant)
+		}
+	}
+	explicit := grantPGDecision(p, "approve")
+	explicit.Grant = &plans.GrantOptions{MaxExecutions: 2}
+	f.check(t, owner, "POST", path, explicit, 409, "grant_replay_mismatch")
+}
