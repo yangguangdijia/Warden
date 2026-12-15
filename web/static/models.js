@@ -81,6 +81,7 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
         </div>
         <label for="pfKey">API Key</label><input id="pfKey" name="apiKey" type="password" autocomplete="off" placeholder="${editing.hasApiKey ? '已配置，留空不修改' : '请输入 API Key'}" aria-describedby="pfKeyHint">
         <p class="field-hint" id="pfKeyHint">${editing.hasApiKey ? '密钥不会回显；留空则保留现有密钥。' + (extended ? '留空测试连接时，若协议和接口地址与已保存配置一致，将使用已保存的密钥。' : '') : '密钥加密保存，保存后不再显示。'}</p>
+        ${editing.hasApiKey ? '<label class="check"><input type="checkbox" id="pfClearKey"> 清除已保存的密钥（仅本地 / 内网免密钥接口可用）</label>' : ''}
         <div class="form-grid">
           <div><label for="pfIn">输入单价（元 / 百万 tokens）</label><input id="pfIn" name="priceIn" type="number" min="0" step="any" value="${esc(editing.priceIn ?? 0)}"></div>
           <div><label for="pfOut">输出单价（元 / 百万 tokens）</label><input id="pfOut" name="priceOut" type="number" min="0" step="any" value="${esc(editing.priceOut ?? 0)}"></div>
@@ -146,7 +147,9 @@ export function registerModels({route, api, esc, fmt, toast, current, table, use
       event.preventDefault();
       try {
         const p = entry(), key = f.elements.apiKey.value;
-        if (key) p.apiKey = key; else if (!editing.isNew && editing.hasApiKey) p.keepApiKey = true; else throw new Error('请填写 API Key');
+        const clear = f.querySelector('#pfClearKey')?.checked;
+        // 不勾选清除且留空 = 明确保留；勾选清除 = 不带密钥保存（服务端只对本地免密钥接口放行）。
+        if (key) p.apiKey = key; else if (!editing.isNew && editing.hasApiKey && !clear) p.keepApiKey = true; else if (!clear) throw new Error('请填写 API Key');
         const index = editing.isNew ? -1 : providers.indexOf(editing);
         if (providers.some((x, i) => i !== index && x.name === p.name)) throw new Error('名称已存在');
         const list = providers.map((x, i) => i === index ? p : existing(x));

@@ -544,6 +544,21 @@ function replay(el, cast) {
   step();
 }
 
+// 执行授权下每个变更步骤的尝试记录：第 N 次 / 最多 M 次（1 次执行 + 授权允许的重试）。
+const GRANT_RESULT = { pending: ['待回报', 'warn'], succeeded: ['成功', 'ok'], failed: ['失败', 'bad'], unknown: ['结果未知', 'warn'] };
+const grantResult = (r) => { const [label, cls] = GRANT_RESULT[r] || [r, '']; return `<span class="tag ${cls}">${esc(label)}</span>`; };
+function grantStepsPanel(list) {
+  if (!list?.length) return '';
+  const order = [];
+  for (const u of list) if (!order.includes(u.tool)) order.push(u.tool);
+  return `<section class="panel" aria-labelledby="grantSteps"><div class="panel-head"><h2 id="grantSteps">授权步骤执行记录</h2><span class="hint">变更步骤每次执行都记入执行授权；失败后才可在额度内重试</span></div>
+    <ul class="grant-steps">${order.map((tool, i) => {
+      const uses = list.filter((u) => u.tool === tool), lastUse = uses[uses.length - 1];
+      return `<li><div class="grant-step-head"><b>步骤 ${i + 1}：<code>${esc(tool)}</code></b><span>第 ${esc(lastUse.attempt)} 次 / 最多 ${esc(lastUse.max_attempts)} 次</span>${grantResult(lastUse.result)}</div>
+        <ol class="grant-attempts">${uses.map((u) => `<li><span>第 ${esc(u.attempt)} 次</span>${grantResult(u.result)}<time datetime="${esc(u.used_at)}">${esc(fmt.time(u.used_at))}</time>${u.result_at ? `<span class="hint">回报于 ${esc(fmt.time(u.result_at))}</span>` : ''}</li>`).join('')}</ol></li>`;
+    }).join('')}</ul></section>`;
+}
+
 route('/admin/tasks/:id', '任务详情', async (v, id) => {
   await loadAuditNames();
   let sig = '', revision = 0, controlling = false;
@@ -600,6 +615,7 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
       <div class="panel"><h2>事件流</h2><div style="max-height:420px;overflow:auto">${table([['#', (e) => e.seq], ['时间', (e) => fmt.time(e.at).split(' ')[1]], ['事件', (e) => esc(e.kind)], ['详情', (e) => `<span class="hint">${esc(JSON.stringify(e.data)).slice(0, 160)}</span>`]], d.events)}</div></div></div>
       <div class="panel"><h2>工具调用（全部经工具网关）</h2>${table([['时间', (c) => fmt.time(c.created_at).split(' ')[1]], ['工具', (c) => `<b>${esc(c.tool)}</b> <span class="hint">#${c.id.slice(0, 8)}</span>`], ['风险', (c) => risk(c.risk)], ['策略', (c) => tag(c.decision)], ['结果', (c) => tag(c.status)],
         ['耗时', (c) => c.duration_ms + 'ms'], ['参数 / 预演 / 错误', (c) => `<details><summary class="hint">${esc(JSON.stringify(c.args)).slice(0, 90)}</summary><pre>${esc(JSON.stringify({ args: c.args, dryRun: c.dry_run, result: c.result, error: c.error || undefined }, null, 2))}</pre></details>`]], d.toolCalls)}</div>
+      ${grantStepsPanel(d.grantSteps)}
       ${d.sessions.length ? `<div class="panel"><h2>沙箱会话录像</h2>${table([['时间', (s) => fmt.time(s.created_at).split(' ')[1]], ['命令', (s) => `<code>${esc(s.command).slice(0, 120)}</code>`], ['退出码', (s) => s.exit_code], ['耗时', (s) => s.duration_ms + 'ms'], ['', (s) => `<a data-cast="${s.id}">回放</a>`]], d.sessions)}<div class="term" id="term">选择一条会话回放（输出已脱敏）</div></div>` : ''}
       ${d.sandboxes.length ? `<div class="panel"><h2>沙箱</h2>${table([['ID', (s) => `<span class="hint">${s.id.slice(0, 12)}</span>`], ['级别', (s) => 'S' + s.level], ['镜像', (s) => esc(s.image)], ['状态', (s) => esc(s.status)], ['限制', (s) => `<span class="hint">${esc(JSON.stringify(s.limits))}</span>`], ['销毁', (s) => fmt.time(s.destroyed_at)]], d.sandboxes)}</div>` : ''}
       <div class="panel"><h2>审计记录</h2>${table([['#', (e) => e.seq], ['时间', (e) => fmt.time(e.at)], ['操作者', (e) => `<span title="${esc(e.actor)}">${auditWho(e.actor)}</span>`], ['代表', (e) => e.onBehalfOf ? auditWho(e.onBehalfOf) : '—'], ['批准人', (e) => e.approvedBy ? auditWho(e.approvedBy) : '—'], ['动作', (e) => `<span title="${esc(e.action)}">${AUDIT_ACTION(e.action)}</span>`]], d.audit || [])}</div>`;
@@ -611,9 +627,11 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
 
 route('/admin/sandboxes', '沙箱', async (v) => {
   const canPurge = me && (me.roles || []).some((r) => r === 'admin' || r === 'security');
-  const { sandboxes, live } = await api('/api/sandboxes');
+  const { sandboxes, live, warmQuarantined } = await api('/api/sandboxes');
   if (!current(v)) return;
-  const quarantined = sandboxes.filter((s) => s.quarantined);
+  // 隔离列表：已绑定沙箱的按沙箱 ID 清除；预热池里尚未分配的容器没有沙箱 ID，按容器 UID 清除。
+  const quarantined = sandboxes.filter((s) => s.quarantined).map((s) => ({ key: s.id, label: s.id, kind: '沙箱', who: s.bot, image: s.image, at: s.quarantined_at || s.destroyed_at, reason: s.quarantine_reason, task: s.task_id }))
+    .concat((warmQuarantined || []).map((c) => ({ key: c.container_uid, label: c.container_uid, kind: '预热容器', who: c.bot || '预热池', image: c.image, at: c.quarantined_at || c.created_at, reason: c.quarantine_reason, task: c.task_id })));
   const state = (s) => s.quarantined ? '<span class="tag bad">已隔离</span>' : s.destroy_reason === 'quarantined' ? '<span class="tag">隔离已清除</span>' : s.destroyed_at ? '<span class="tag">已销毁</span>' : tag(s.status);
   const REASON = { task_finished: '任务结束', idle: '空闲回收', quarantined: '隔离', ttl: '超时回收' };
   v.innerHTML = `<div class="cards"><div class="card"><div class="k">活动沙箱</div><div class="v">${sandboxes.filter((s) => !s.destroyed_at).length}</div></div>
@@ -621,10 +639,10 @@ route('/admin/sandboxes', '沙箱', async (v) => {
     <div class="card${quarantined.length ? ' alert' : ''}"><div class="k">隔离中</div><div class="v">${quarantined.length}</div><div class="hint">${quarantined.length ? '保留容器与工作卷供取证，需人工清除' : '没有被隔离的沙箱'}</div></div>
     <div class="card"><div class="k">隔离级别</div><div class="v" style="font-size:16px">S1 加固容器</div><div class="hint">只读根、无网络、drop ALL、非 root、配额</div></div></div>
     ${quarantined.length ? `<section class="panel" aria-labelledby="quarantineTitle"><div class="panel-head"><h2 id="quarantineTitle">隔离的沙箱</h2><span class="tag bad">${quarantined.length} 个待处理</span></div>
-      <p class="hint">工作卷身份无法确认时，沙箱会被隔离：容器和工作卷保留供取证，不再分配给任何任务。确认无需取证后再清除。</p>
-      <ul class="quarantine-list">${quarantined.map((s) => `<li data-sandbox="${esc(s.id)}"><div class="meta"><b><code>${esc(s.id)}</code></b><span>${esc(s.bot)} · ${esc(s.image)} · 隔离于 ${esc(fmt.time(s.quarantined_at || s.destroyed_at))}</span>
-        <span class="bad-text">${esc(s.quarantine_reason || '原因未记录')}</span></div>
-        <a href="#/admin/tasks/${esc(s.task_id)}">任务</a>${canPurge ? `<button type="button" class="danger" data-purge="${esc(s.id)}">清除</button>` : ''}
+      <p class="hint">工作卷身份无法确认时，沙箱（或预热池中尚未分配的容器）会被隔离：容器和工作卷保留供取证，不再分配给任何任务。确认无需取证后再清除。</p>
+      <ul class="quarantine-list">${quarantined.map((s) => `<li data-sandbox="${esc(s.key)}"><div class="meta"><b><span class="tag">${esc(s.kind)}</span> <code>${esc(s.label)}</code></b><span>${esc(s.who)} · ${esc(s.image)} · 隔离于 ${esc(fmt.time(s.at))}</span>
+        <span class="bad-text">${esc(s.reason || '原因未记录')}</span></div>
+        ${s.task ? `<a href="#/admin/tasks/${esc(s.task)}">任务</a>` : '<span class="hint">未分配任务</span>'}${canPurge ? `<button type="button" class="danger" data-purge="${esc(s.key)}">清除</button>` : ''}
         <div class="purge-confirm" hidden><p><b>清除后容器与工作卷将被删除，取证数据无法恢复。</b></p><input aria-label="清除原因" placeholder="原因（写入审计）" maxlength="200">
           <div class="row"><button type="button" class="danger" data-purge-ok>确认清除</button><button type="button" data-purge-cancel>取消</button></div><p class="err" role="alert" hidden></p></div></li>`).join('')}</ul></section>` : ''}
     <section class="panel flush" aria-labelledby="sandboxAll"><div class="panel-head"><h2 id="sandboxAll">全部沙箱</h2></div><div style="padding-top:12px">${table([['ID', (s) => `<code class="hint">${esc(s.id.slice(0, 16))}</code>`], ['Bot', (s) => esc(s.bot)], ['级别', (s) => 'S' + esc(s.level)], ['镜像', (s) => esc(s.image)], ['会话', (s) => s.sessions], ['状态', state],
@@ -638,7 +656,7 @@ route('/admin/sandboxes', '沙箱', async (v) => {
       ok.disabled = true; err.hidden = true;
       try {
         await api(`/api/sandboxes/${encodeURIComponent(b.dataset.purge)}/purge`, { body: { confirm: true, reason: box.querySelector('input').value.trim() } });
-        toast('隔离沙箱已清除'); render();
+        toast('隔离资源已清除'); render();
       } catch (e) { err.textContent = '清除失败：' + e.message; err.hidden = false; ok.disabled = false; }
     };
   });
@@ -662,7 +680,7 @@ const AUDIT_ACTIONS = {
   'connection.put': '更新外部连接', 'signal.notified': '告警已通知', 'backup.drill': '备份演练',
 };
 const AUDIT_ACTION = (a) => esc(AUDIT_ACTIONS[a] || a);
-const AUDIT_TARGET = { task: '任务', bot: 'Bot', user: '用户', memory: '记忆', plan: '方案', team: '团队', approval: '审批', grant: '执行授权', sandbox: '沙箱', mission: '任务网络', watch: '值守规则', schedule: '周期任务', model: '模型', system: '系统' };
+const AUDIT_TARGET = { task: '任务', bot: 'Bot', user: '用户', memory: '记忆', plan: '方案', team: '团队', approval: '审批', grant: '执行授权', sandbox: '沙箱', container: '容器', mission: '任务网络', watch: '值守规则', schedule: '周期任务', model: '模型', system: '系统' };
 // 审计主体的显示名：优先用户名 / Bot 名，取不到就显示类型加截短的 ID。
 const auditNames = new Map();
 async function loadAuditNames() {
@@ -673,7 +691,7 @@ async function loadAuditNames() {
 const auditWho = (v) => {
   const raw = String(v || ''), m = /^(\w+):(.+)$/.exec(raw);
   if (!m) return esc(raw || '—');
-  if (auditNames.has(raw)) return esc((m[1] === 'bot' ? 'Bot ' : '') + auditNames.get(raw));
+  if (auditNames.has(raw)) return esc(({ bot: 'Bot ', memory: '记忆 ' }[m[1]] || '') + auditNames.get(raw));
   const id = /^[0-9a-f-]{32,36}$/i.test(m[2]) ? m[2].slice(0, 8) + '…' : m[2].length > 24 ? m[2].slice(0, 20) + '…' : m[2];
   return esc(m[1] === 'user' && !/^[0-9a-f-]{32,36}$/i.test(m[2]) ? id : (AUDIT_TARGET[m[1]] || m[1]) + ' ' + id);
 };
@@ -684,6 +702,8 @@ route('/admin', '总览', async (v) => {
     const [o, budgets, audit, estop] = await Promise.all([api('/api/overview'), api('/api/models/budgets').catch(() => null),
       isAdmin() || isSec() ? api('/api/audit?limit=8').catch(() => null) : null, api('/api/estop').catch(() => null), last ? null : loadAuditNames()]);
     if (!current(v)) return;
+    // 记忆目标显示键名（服务端按记忆 / 候选 ID 解析），取不到时 auditWho 回退为截短 ID。
+    for (const [k, n] of Object.entries(audit?.targetNames || {})) auditNames.set(k, n);
     const next = JSON.stringify([o, budgets, audit, estop]);
     if (next === last) return;
     last = next;
@@ -828,8 +848,9 @@ route('/memory', '记忆', async (v, _, params) => {
 
 route('/admin/audit', '审计', async (v, _, params) => {
   const target = params.target || '', actor = params.actor || '', action = params.action || '';
-  const [{ entries }, verify] = await Promise.all([api('/api/audit?limit=300&target=' + encodeURIComponent(target)), api('/api/audit/verify').catch(e => ({ error: e })), loadAuditNames()]);
+  const [{ entries, targetNames }, verify] = await Promise.all([api('/api/audit?limit=300&target=' + encodeURIComponent(target)), api('/api/audit/verify').catch(e => ({ error: e })), loadAuditNames()]);
   if (!current(v)) return;
+  for (const [k, n] of Object.entries(targetNames || {})) auditNames.set(k, n);
   const rows = entries.filter(e => (!actor || String(e.actor).includes(actor)) && (!action || (e.action + (AUDIT_ACTIONS[e.action] || '')).includes(action)));
   const status = verify.error ? `<div class="notice warn">审计链校验暂不可用：${esc(verify.error.message)}</div>` : verify.ok
     ? `<div class="notice" role="status"><b>审计链完整</b> · 共 ${fmt.num(verify.count)} 条记录，链头 <code>${esc(String(verify.head || '').slice(0, 16))}</code>。记录只追加、不可修改，每条包含上一条的哈希。</div>`

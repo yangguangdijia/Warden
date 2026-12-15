@@ -93,7 +93,12 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
       if (task.status !== 'fulfilled') { summary.textContent = '关联任务摘要不可用：' + task.reason.message; return; }
       const d = task.value;
       const count = (label, value) => '<li>' + label + '：' + (Array.isArray(value) ? value.length + ' 条' : '数据不可用') + '</li>';
-      summary.innerHTML = '<p>任务状态：' + esc(d.task?.status ?? '不可用') + '</p><ul>' + count('沙箱', d.sandboxes) + count('可回放会话', d.sessions) + count('审计记录', d.audit) + '</ul>';
+      const RESULT = {pending: '待回报', succeeded: '成功', failed: '失败', unknown: '结果未知'};
+      const last = new Map();
+      for (const use of d.grantSteps || []) last.set(use.tool, use);
+      const steps = [...last.values()].map((use, i) => '<li>步骤 ' + (i + 1) + '（<code>' + esc(use.tool) + '</code>）：第 ' + esc(use.attempt) + ' 次 / 最多 ' + esc(use.max_attempts) + ' 次，结果' + esc(RESULT[use.result] || use.result) + '</li>').join('');
+      summary.innerHTML = '<p>任务状态：' + esc(d.task?.status ?? '不可用') + '</p><ul>' + count('沙箱', d.sandboxes) + count('可回放会话', d.sessions) + count('审计记录', d.audit) + '</ul>' +
+        (steps ? '<h3>授权步骤执行</h3><ul class="grant-summary">' + steps + '</ul>' : '');
     }
   }
 
@@ -109,9 +114,13 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
     const pending = plans.status === 'fulfilled' ? (plans.value.plans || []) : [];
     const pendingList = plans.status !== 'fulfilled' ? '<p role="alert">方案队列加载失败：' + esc(plans.reason.message) + '</p>' :
       (pending.length ? '<ul class="activity-list plan-queue">' + pending.map(p => '<li><div class="what"><a href="' + esc(planLink(p.planId, p.revision)) + '">' + esc(p.draft?.input || p.draft?.target || '未命名方案') + '</a><span class="hint">修订 ' + esc(p.revision) + (p.draft?.target ? ' · 目标 ' + esc(p.draft.target) : '') + (p.draft?.environment ? ' · ' + esc(p.draft.environment) : '') + ' · 方案 <code title="' + esc(p.planId) + '">' + esc(String(p.planId).slice(0, 8)) + '</code></span></div><time datetime="' + esc(p.expiresAt) + '">到期 ' + esc(fmt.time(p.expiresAt)) + '</time></li>').join('') + '</ul>' : '<p>没有可见的待审方案。</p>') + (plans.value.truncated ? '<p>仅显示最近 100 条可见待审方案。</p>' : '');
-    v.innerHTML = panel('待审方案', '<p>显示当前账户可访问、尚未到期的待审方案；实际操作仍需服务端授权。</p>' + pendingList) + panel('方案入口', '<p>以下显示最近 200 条通知中的方案链接；链接可能指向历史版本。</p>' +
-      (notes.status === 'fulfilled' ? list : '<p role="alert">通知加载失败：' + esc(notes.reason.message) + '</p>') +
-      '<form id="openPlan"><label for="planId">方案 ID</label><input id="planId" required pattern="[A-Za-z0-9_-]+"><label for="planRevision">修订号（留空查看当前版本）</label><input id="planRevision" inputmode="numeric" pattern="[1-9][0-9]*"><button>打开方案</button></form>') +
+    const entry = `<section class="panel plan-entry" aria-labelledby="planEntryTitle"><div class="panel-head"><h2 id="planEntryTitle">方案入口</h2><span class="hint">按 ID 打开，或从通知进入</span></div>
+      <form id="openPlan" class="plan-open"><div><label for="planId">方案 ID</label><input id="planId" required pattern="[A-Za-z0-9_-]+" placeholder="例如 3f2a9c1e-…" autocomplete="off"></div>
+        <div><label for="planRevision">修订号</label><input id="planRevision" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="留空为当前版本"></div>
+        <div class="form-actions"><button class="primary">打开方案</button></div></form>
+      <h3>通知中的方案链接</h3><p class="hint">最近 200 条通知中的方案链接，可能指向历史版本。</p>` +
+      (notes.status === 'fulfilled' ? list.replace('<p>最近通知中没有方案链接。</p>', '<p class="muted">最近通知中没有方案链接。</p>') : '<p role="alert" class="err">通知加载失败：' + esc(notes.reason.message) + '</p>') + `</section>`;
+    v.innerHTML = panel('待审方案', '<p>显示当前账户可访问、尚未到期的待审方案；实际操作仍需服务端授权。</p>' + pendingList) + entry +
       panel('其他待处理审批', approvals.status === 'fulfilled' ? (queue.length ? '<ul>' + queue.map(a => `<li><a href="#/admin/approvals?id=` + encodeURIComponent(a.id) + `">` + esc(a.title) + `</a></li>`).join('') + '</ul>' : '<p>没有返回待处理审批。</p>') : '<p role="alert">审批加载失败：' + esc(approvals.reason.message) + '</p>');
     v.querySelector('#openPlan').onsubmit = event => { event.preventDefault(); const id = v.querySelector('#planId').value.trim(), revision = v.querySelector('#planRevision').value.trim(); if (id) location.hash = planLink(id, revision || null); };
   });
