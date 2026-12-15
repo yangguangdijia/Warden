@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -45,6 +46,10 @@ type Server struct {
 	secureCookie bool
 	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
 	bootstrap    *users.BootstrapConfig
+	// live task stream (live.go); zero durations use the defaults.
+	live          liveHub
+	livePoll      time.Duration
+	liveHeartbeat time.Duration
 }
 
 // SetBootstrap lets the API remove the generated first-run password file once
@@ -241,6 +246,8 @@ func (s *Server) Handler() http.Handler {
 	api.Handle("GET /api/tasks", h(s.listTasks))
 	api.Handle("GET /api/tasks/{id}", h(s.getTask))
 	api.Handle("POST /api/tasks/{id}/control", h(s.controlTask))
+	api.Handle("GET /api/tasks/{id}/stream", h(s.streamTask))
+	api.Handle("POST /api/tasks/{id}/intervene", h(s.interveneTask))
 	api.Handle("GET /api/approvals", h(s.listApprovals))
 	api.Handle("POST /api/approvals/{id}/decide", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		var req struct{ Decision, Comment string }
@@ -450,7 +457,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 	if err := s.canSeeTask(ctx, u, id); err != nil {
 		return err
 	}
-	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, u.username AS requester,
+	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, b.owner_id AS owner_id, b.team AS bot_team, u.username AS requester,
 		(t.requested_by=$2::uuid OR b.owner_id=$2::uuid OR $3) AS can_control
 		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by WHERE t.id::text=$1`, id, u.ID, u.Has("admin"))
 	if err != nil {
@@ -491,12 +498,22 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 		return err
 	}
 	actions := []string{}
+	status, _ := task["status"].(string)
 	if task["can_control"] == true {
-		status, _ := task["status"].(string)
 		control, _ := task["control"].(string)
 		actions = taskActions(status, control)
 	}
-	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog})
+	live, err := s.liveState(ctx, id)
+	if err != nil {
+		return err
+	}
+	maskTranscripts(steps)
+	interventions := interventionsFor(status, canIntervene(u, &taskForIntervention{Owner: str(task["owner_id"]), Requester: str(task["requested_by"]), Team: str(task["bot_team"])}))
+	trace := map[string]any{"available": canTrace(u)}
+	if canTrace(u) {
+		trace["traceId"] = s.taskTraceID(ctx, id)
+	}
+	return ok(w, map[string]any{"task": task, "actions": actions, "live": live, "interventions": interventions, "trace": trace, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog})
 }
 
 // grantStepsSQL lists every mutating step attempt consumed under the task's
@@ -524,7 +541,7 @@ func taskActions(status, control string) []string {
 			return []string{"stop"}
 		case "paused":
 			return []string{"resume", "stop"}
-		case "blocked", "waiting_approval":
+		case "blocked", "waiting_approval", "needs_human":
 			return []string{"stop"}
 		}
 	}
@@ -551,7 +568,7 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 	if !slices.Contains(taskActions(status, control), req.Action) {
 		return changed
 	}
-	immediateStop := req.Action == "stop" && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued")
+	immediateStop := req.Action == "stop" && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued" || status == "needs_human")
 	update := `UPDATE tasks SET control=$2`
 	nextControl := req.Action
 	if immediateStop {

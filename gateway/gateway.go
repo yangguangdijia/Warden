@@ -64,6 +64,7 @@ type Gateway struct {
 	leases        map[string]leaseRef
 	boxes         map[string]string // task -> sandbox id
 	taskLocks     sync.Map
+	inflight      inflightSet
 	// Optional seams for isolated unit/contract tests without a live PostgreSQL instance.
 	loadTaskFn func(ctx context.Context, id string) (*taskCtx, error)
 	estopFn    func(ctx context.Context, t *taskCtx) (string, error)
@@ -556,12 +557,23 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 			g.recordStepResult(ctx, t, grantRes.InvocationID, grantRes.Attempt, stepOutcome, res.Error)
 		}()
 	}
+	runCtx, done := g.track(ctx, t, req, tool, res.ToolCallID)
+	env.Ctx = runCtx
 	out, err := tool.Run(env, args, plan)
+	cancelled := errors.Is(context.Cause(runCtx), errCallCancelled)
+	done()
+	env.Ctx = ctx
+	if cancelled && err == nil {
+		err = errCallCancelled
+	}
 	if env.Sandbox != "" {
 		res.Reasons = append(res.Reasons, "sandbox:"+env.Sandbox)
 	}
 	if err != nil {
 		res.Error = err.Error()
+		if cancelled {
+			res.Error = errCallCancelled.Error()
+		}
 		stepOutcome = classifyStepError(ctx, err)
 		rec("error", res.ApprovalID)
 		g.auditCall(ctx, t, tool, args, res, approvedBy)
@@ -1022,7 +1034,9 @@ func (g *Gateway) Finish(ctx context.Context, taskID, reason string) error {
 		g.lifecycle.Audit(ctx, audit.Entry{Actor: "system:gateway", Action: "sandbox.destroy", Target: "sandbox:" + b.id,
 			Detail: map[string]any{"task": taskID, "reason": reason, "files": orEmptyList(out.Files), "seconds": int(secs)}})
 	}
-	if g.grantAuth != nil {
+	// needs_human only pauses for a person (补充信息后继续 / 单步重试): resources are released but
+	// the grant stays open until its TTL, a stop, or the task's real terminal state.
+	if g.grantAuth != nil && reason != "needs_human" {
 		if err := g.grantAuth.CompleteTaskGrant(ctx, taskID, "system:gateway", reason); err != nil {
 			slog.Warn("complete task grant", "task", taskID, "err", err)
 		}
@@ -1092,6 +1106,7 @@ func (g *Gateway) Handler() http.Handler {
 		httpx.JSON(w, http.StatusOK, res)
 		return nil
 	}))
+	g.inflightRoutes(mux)
 	mux.Handle("POST /v1/tasks/{id}/freeze", g.freeze(true))
 	mux.Handle("POST /v1/tasks/{id}/thaw", g.freeze(false))
 	mux.Handle("POST /v1/tasks/{id}/finish", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
