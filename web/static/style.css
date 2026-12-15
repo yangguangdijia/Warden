@@ -360,6 +360,6 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--text-2)
 .plan-open { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; margin-top: 4px; }
 .plan-open label { margin-top: 0; }
 .plan-open .form-actions { margin: 0; padding: 0; border: 0; }
-.plan-entry h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 16px 0 6px; }
-.plan-entry h3:first-of-type { margin-top: 4px; }
+.plan-entry h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 18px 0 2px; padding-top: 14px; border-top: 1px solid var(--line); }
+.plan-entry h3 + .hint { margin: 0 0 4px; }
 @media (max-width: 720px) { .plan-open { grid-template-columns: 1fr; } }
