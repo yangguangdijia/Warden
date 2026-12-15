@@ -33,8 +33,9 @@ const (
 	bcryptCost  = 12
 )
 
-// PlatformRoles are the only roles an account can hold. "lead" (团队负责人) only
-// applies to the account's own team and therefore requires a team.
+// PlatformRoles are the only roles an account can hold. "lead" (团队负责人) is
+// derived from team memberships: it only applies to the teams whose membership
+// carries it, and an account holds it exactly when at least one membership does.
 var PlatformRoles = []string{"admin", "security", "auditor", "lead"}
 
 // ValidateRoleTeam enforces role/team invariants: a team lead must belong to a team.
@@ -53,9 +54,12 @@ type Account struct {
 	Username           string        `json:"username"`
 	DisplayName        string        `json:"displayName"`
 	Team               string        `json:"team"`
+	Teams              []Membership  `json:"teams"`
 	Roles              []string      `json:"roles"`
 	Scopes             charter.Scope `json:"scopes"`
 	Disabled           bool          `json:"disabled"`
+	AuthSource         string        `json:"authSource"`
+	DepartedAt         *time.Time    `json:"departedAt,omitempty"`
 	MustChangePassword bool          `json:"mustChangePassword"`
 	CreatedAt          time.Time     `json:"createdAt"`
 	LastLoginAt        *time.Time    `json:"lastLoginAt,omitempty"`
@@ -66,6 +70,9 @@ type Spec struct {
 	Username    string         `json:"username,omitempty"`
 	DisplayName *string        `json:"displayName,omitempty"`
 	Team        *string        `json:"team,omitempty"`
+	// Teams replaces every membership. Team (when also given and listed) picks
+	// the primary team; otherwise the first listed team is primary.
+	Teams *[]Membership `json:"teams,omitempty"`
 	Roles       *[]string      `json:"roles,omitempty"`
 	Scopes      *charter.Scope `json:"scopes,omitempty"`
 }
@@ -125,11 +132,165 @@ func normScope(s charter.Scope) charter.Scope {
 	return s
 }
 
-const accountCols = `id, username, display_name, team, roles, scopes, disabled, must_change_password, created_at, last_login_at`
+// Membership is one team of an account.
+type Membership struct {
+	Team   string `json:"team"`
+	Lead   bool   `json:"lead"`
+	Source string `json:"source,omitempty"` // manual | sso
+}
+
+var teamRE = regexp.MustCompile(`^[^\s,;'"<>]{1,64}$`)
+
+// NormMemberships trims, validates and de-duplicates memberships (a duplicate
+// team keeps lead if any copy has it). The result is sorted by team.
+func NormMemberships(in []Membership) ([]Membership, error) {
+	out := []Membership{}
+	for _, m := range in {
+		m.Team = strings.TrimSpace(m.Team)
+		if m.Team == "" {
+			continue
+		}
+		if !teamRE.MatchString(m.Team) {
+			return nil, httpx.Errf(http.StatusBadRequest, "bad_team", "团队名称无效：%s", m.Team)
+		}
+		if i := slices.IndexFunc(out, func(o Membership) bool { return o.Team == m.Team }); i >= 0 {
+			out[i].Lead = out[i].Lead || m.Lead
+			continue
+		}
+		if m.Source != "sso" {
+			m.Source = "manual"
+		}
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b Membership) int { return strings.Compare(a.Team, b.Team) })
+	return out, nil
+}
+
+// withLeadRole makes the "lead" role mirror memberships.
+func withLeadRole(roles []string, ms []Membership) []string {
+	out := slices.DeleteFunc(slices.Clone(roles), func(r string) bool { return r == "lead" })
+	if slices.ContainsFunc(ms, func(m Membership) bool { return m.Lead }) {
+		out = append(out, "lead")
+	}
+	slices.Sort(out)
+	return out
+}
+
+func primaryOf(ms []Membership, want string) string {
+	if want != "" && slices.ContainsFunc(ms, func(m Membership) bool { return m.Team == want }) {
+		return want
+	}
+	if len(ms) > 0 {
+		return ms[0].Team
+	}
+	return ""
+}
+
+// SetMemberships replaces an account's memberships inside tx. Rows kept from
+// SSO keep their source; new rows take the source given on the membership.
+func SetMemberships(ctx context.Context, tx pgx.Tx, userID string, ms []Membership) error {
+	if err := ManageMemberships(ctx, tx); err != nil {
+		return err
+	}
+	teams := make([]string, 0, len(ms))
+	for _, m := range ms {
+		teams = append(teams, m.Team)
+		if _, err := tx.Exec(ctx, `INSERT INTO user_teams(user_id, team, is_lead, source) VALUES ($1,$2,$3,$4)
+			ON CONFLICT (user_id, team) DO UPDATE SET is_lead=EXCLUDED.is_lead`, userID, m.Team, m.Lead, m.Source); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM user_teams WHERE user_id=$1 AND NOT (team = ANY($2::text[]))`, userID, teams)
+	return err
+}
+
+// ManageMemberships tells the users.team compatibility trigger that this
+// transaction maintains user_teams itself.
+func ManageMemberships(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('warden.memberships_managed', 'on', true)`)
+	return err
+}
+
+func memberships(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, id string) ([]Membership, error) {
+	rows, err := q.Query(ctx, `SELECT team, is_lead, source FROM user_teams WHERE user_id::text=$1 ORDER BY team`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Membership{}
+	for rows.Next() {
+		var m Membership
+		if err := rows.Scan(&m.Team, &m.Lead, &m.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func teamNames(ms []Membership) []string {
+	out := []string{}
+	for _, m := range ms {
+		out = append(out, m.Team)
+	}
+	return out
+}
+
+// resolveTeams works out the memberships, primary team and roles a spec asks
+// for, given the account's current state. Legacy clients send only team and
+// roles (with "lead" meaning lead of that team).
+func resolveTeams(spec Spec, curTeam string, cur []Membership, roles []string, rolesGiven bool) ([]Membership, string, []string, error) {
+	ms := cur
+	team := curTeam
+	switch {
+	case spec.Teams != nil:
+		var err error
+		if ms, err = NormMemberships(*spec.Teams); err != nil {
+			return nil, "", nil, err
+		}
+		want := team
+		if spec.Team != nil {
+			want = strings.TrimSpace(*spec.Team)
+		}
+		team = primaryOf(ms, want)
+		return ms, team, withLeadRole(roles, ms), nil
+	case spec.Team != nil:
+		team = strings.TrimSpace(*spec.Team)
+		if err := ValidateRoleTeam(roles, team); err != nil {
+			return nil, "", nil, err
+		}
+		if team == "" {
+			return []Membership{}, "", withLeadRole(roles, nil), nil
+		}
+		var err error
+		ms, err = NormMemberships([]Membership{{Team: team, Lead: slices.Contains(roles, "lead")}})
+		return ms, team, roles, err
+	case rolesGiven:
+		// Roles-only patch: adding "lead" makes the primary team led; removing
+		// it clears every lead flag.
+		if err := ValidateRoleTeam(roles, team); err != nil {
+			return nil, "", nil, err
+		}
+		hadLead := slices.ContainsFunc(cur, func(m Membership) bool { return m.Lead })
+		wantLead := slices.Contains(roles, "lead")
+		if hadLead != wantLead {
+			ms = slices.Clone(cur)
+			for i := range ms {
+				ms[i].Lead = wantLead && ms[i].Team == team
+			}
+		}
+		return ms, team, withLeadRole(roles, ms), nil
+	}
+	return ms, team, withLeadRole(roles, ms), nil
+}
+
+const accountCols = `id, username, display_name, team, roles, scopes, disabled, must_change_password, created_at, last_login_at, auth_source, departed_at`
 
 func scanAccount(row pgx.Row) (*Account, error) {
-	a := &Account{}
-	err := row.Scan(&a.ID, &a.Username, &a.DisplayName, &a.Team, &a.Roles, &a.Scopes, &a.Disabled, &a.MustChangePassword, &a.CreatedAt, &a.LastLoginAt)
+	a := &Account{Teams: []Membership{}}
+	err := row.Scan(&a.ID, &a.Username, &a.DisplayName, &a.Team, &a.Roles, &a.Scopes, &a.Disabled, &a.MustChangePassword, &a.CreatedAt, &a.LastLoginAt, &a.AuthSource, &a.DepartedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "user_not_found", "用户不存在")
 	}
@@ -154,7 +315,30 @@ func (s Service) List(ctx context.Context) ([]*Account, error) {
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	all, err := s.Pool.Query(ctx, `SELECT user_id::text, team, is_lead, source FROM user_teams ORDER BY team`)
+	if err != nil {
+		return nil, err
+	}
+	defer all.Close()
+	byID := map[string]*Account{}
+	for _, a := range out {
+		byID[a.ID] = a
+	}
+	for all.Next() {
+		var id string
+		var m Membership
+		if err := all.Scan(&id, &m.Team, &m.Lead, &m.Source); err != nil {
+			return nil, err
+		}
+		if a := byID[id]; a != nil {
+			a.Teams = append(a.Teams, m)
+		}
+	}
+	return out, all.Err()
 }
 
 // Get returns one account by id.
@@ -162,7 +346,12 @@ func (s Service) Get(ctx context.Context, id string) (*Account, error) {
 	if !grants.IsUUID(id) {
 		return nil, httpx.Errf(http.StatusNotFound, "user_not_found", "用户不存在")
 	}
-	return scanAccount(s.Pool.QueryRow(ctx, `SELECT `+accountCols+` FROM users WHERE id=$1`, id))
+	a, err := scanAccount(s.Pool.QueryRow(ctx, `SELECT `+accountCols+` FROM users WHERE id=$1`, id))
+	if err != nil {
+		return nil, err
+	}
+	a.Teams, err = memberships(ctx, s.Pool, a.ID)
+	return a, err
 }
 
 // Create adds an account with a temporary password the user must change.
@@ -172,12 +361,9 @@ func (s Service) Create(ctx context.Context, actor string, spec Spec) (*Account,
 	if !usernameRE.MatchString(username) {
 		return nil, "", httpx.Errf(http.StatusBadRequest, "bad_username", "用户名需为 2–64 位小写字母、数字或 . _ -，以字母或数字开头")
 	}
-	display, team, roles, scope := username, "", []string{}, charter.Scope{}
+	display, roles, scope := username, []string{}, charter.Scope{}
 	if spec.DisplayName != nil && strings.TrimSpace(*spec.DisplayName) != "" {
 		display = strings.TrimSpace(*spec.DisplayName)
-	}
-	if spec.Team != nil {
-		team = strings.TrimSpace(*spec.Team)
 	}
 	if spec.Roles != nil {
 		var err error
@@ -188,7 +374,12 @@ func (s Service) Create(ctx context.Context, actor string, spec Spec) (*Account,
 	if spec.Scopes != nil {
 		scope = normScope(*spec.Scopes)
 	}
-	if err := ValidateRoleTeam(roles, team); err != nil {
+	if spec.Teams == nil && spec.Team == nil {
+		empty := ""
+		spec.Team = &empty
+	}
+	ms, team, roles, err := resolveTeams(spec, "", []Membership{}, roles, spec.Roles != nil)
+	if err != nil {
 		return nil, "", err
 	}
 	temp := TemporaryPassword()
@@ -210,8 +401,12 @@ func (s Service) Create(ctx context.Context, actor string, spec Spec) (*Account,
 		if err != nil {
 			return err
 		}
+		if err := SetMemberships(ctx, tx, a.ID, ms); err != nil {
+			return err
+		}
+		a.Teams = ms
 		return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "user.create", Target: "user:" + a.ID,
-			Detail: map[string]any{"username": username, "team": team, "roles": roles, "scopes": scope}})
+			Detail: map[string]any{"username": username, "team": team, "teams": ms, "roles": roles, "scopes": scope}})
 	})
 	if err != nil {
 		return nil, "", err
@@ -252,12 +447,9 @@ func (s Service) Update(ctx context.Context, actorID, actor, id string, spec Spe
 		if err != nil {
 			return err
 		}
-		display, team, roles, scope := cur.DisplayName, cur.Team, cur.Roles, cur.Scopes
+		display, roles, scope := cur.DisplayName, cur.Roles, cur.Scopes
 		if spec.DisplayName != nil && strings.TrimSpace(*spec.DisplayName) != "" {
 			display = strings.TrimSpace(*spec.DisplayName)
-		}
-		if spec.Team != nil {
-			team = strings.TrimSpace(*spec.Team)
 		}
 		if spec.Roles != nil {
 			if roles, err = normRoles(*spec.Roles); err != nil {
@@ -267,7 +459,15 @@ func (s Service) Update(ctx context.Context, actorID, actor, id string, spec Spe
 		if spec.Scopes != nil {
 			scope = normScope(*spec.Scopes)
 		}
-		if err := ValidateRoleTeam(roles, team); err != nil {
+		curMs, err := memberships(ctx, tx, cur.ID)
+		if err != nil {
+			return err
+		}
+		ms, team, roles, err := resolveTeams(spec, cur.Team, curMs, roles, spec.Roles != nil)
+		if err != nil {
+			return err
+		}
+		if err := SetMemberships(ctx, tx, cur.ID, ms); err != nil {
 			return err
 		}
 		losesAdmin := slices.Contains(cur.Roles, "admin") && !slices.Contains(roles, "admin")
@@ -286,18 +486,23 @@ func (s Service) Update(ctx context.Context, actorID, actor, id string, spec Spe
 		if err != nil {
 			return err
 		}
-		rightsChanged := !slices.Equal(cur.Roles, roles) || team != cur.Team || !scopeEqual(cur.Scopes, scope)
+		a.Teams = ms
+		rightsChanged := !slices.Equal(cur.Roles, roles) || team != cur.Team || !membershipsEqual(curMs, ms) || !scopeEqual(cur.Scopes, scope)
 		if rightsChanged {
 			if err := revokeCredentials(ctx, tx, cur.ID, ""); err != nil {
 				return err
 			}
 		}
 		return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "user.update", Target: "user:" + cur.ID, Detail: map[string]any{
-			"before":             map[string]any{"displayName": cur.DisplayName, "team": cur.Team, "roles": cur.Roles, "scopes": cur.Scopes},
-			"after":              map[string]any{"displayName": display, "team": team, "roles": roles, "scopes": scope},
+			"before":             map[string]any{"displayName": cur.DisplayName, "team": cur.Team, "teams": curMs, "roles": cur.Roles, "scopes": cur.Scopes},
+			"after":              map[string]any{"displayName": display, "team": team, "teams": ms, "roles": roles, "scopes": scope},
 			"credentialsRevoked": rightsChanged}})
 	})
 	return a, err
+}
+
+func membershipsEqual(a, b []Membership) bool {
+	return slices.EqualFunc(a, b, func(x, y Membership) bool { return x.Team == y.Team && x.Lead == y.Lead })
 }
 
 func scopeEqual(a, b charter.Scope) bool {
@@ -453,6 +658,13 @@ func (s Service) UpsertCLI(ctx context.Context, username, display, password, tea
 			if err := revokeCredentials(ctx, tx, id, ""); err != nil {
 				return err
 			}
+		}
+		ms := []Membership{}
+		if team != "" {
+			ms = []Membership{{Team: team, Lead: slices.Contains(roles, "lead"), Source: "manual"}}
+		}
+		if err := SetMemberships(ctx, tx, id, ms); err != nil {
+			return err
 		}
 		return audit.Append(ctx, tx, audit.Entry{Actor: "system:cli", Action: map[bool]string{true: "user.replace", false: "user.create"}[replaced],
 			Target: "user:" + id, Detail: map[string]any{"username": username, "team": team, "roles": roles, "scopes": scope}})

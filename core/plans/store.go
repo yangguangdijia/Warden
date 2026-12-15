@@ -38,12 +38,12 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	var team string
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT b.id, b.name, ver.version, c.digest,
-		CASE WHEN owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND owner.team=b.team THEN owner.id::text ELSE '' END, b.team,
+		CASE WHEN owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=owner.id AND ut.team=b.team) THEN owner.id::text ELSE '' END, b.team,
 		b.status='running' AND (b.expires_at IS NULL OR b.expires_at>clock_timestamp()) AND ver.status='active'
 		FROM bots b JOIN users owner ON owner.id=b.owner_id
 		JOIN bot_versions ver ON ver.bot_id=b.id AND ver.version=b.current_version JOIN charters c ON c.id=ver.charter_id
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
-		WHERE (b.id::text=$2 OR b.name=$2) AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team))
+		WHERE (b.id::text=$2 OR b.name=$2) AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team)))
 		FOR SHARE OF b,ver,owner,viewer`, userID, botRef).
 		Scan(&draft.BotID, &draft.Bot, &draft.BotVersion, &draft.CharterDigest, &draft.ReviewerID, &team, &active)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -55,8 +55,8 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	return draft, team, err
 }
 
-const planVisibility = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
-		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team))`
+const planVisibility = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team))))
+		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team)))`
 
 func readPlan(ctx context.Context, query db.Querier, actorID, planID string, revision int) (*Plan, error) {
 	if !planIDFormat.MatchString(planID) {
@@ -131,7 +131,7 @@ func lockedPlan(ctx context.Context, tx pgx.Tx, actor *bots.User, planID string)
 	var id string
 	err := tx.QueryRow(ctx, `SELECT req.id FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
-		WHERE req.plan_id=$2 AND ((b.team<>'' AND b.team=viewer.team AND (b.owner_id=viewer.id OR req.requested_by=viewer.id))
+		WHERE req.plan_id=$2 AND ((b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team) AND (b.owner_id=viewer.id OR req.requested_by=viewer.id))
 		OR (b.team='' AND b.owner_id=viewer.id AND req.requested_by=viewer.id))
 		FOR UPDATE OF req FOR SHARE OF b,viewer`, actor.ID, planID).Scan(&id)
 	if err != nil {

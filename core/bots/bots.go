@@ -27,7 +27,11 @@ type User struct {
 	ID          string        `json:"id"`
 	Username    string        `json:"username"`
 	DisplayName string        `json:"displayName"`
-	Team        string        `json:"team"`
+	Team        string        `json:"team"` // 主团队：申请 Bot 时的默认团队
+	// Teams 是全部所属团队；LeadTeams 是其中担任负责人的团队。登录态总是由
+	// LoadTeams 填充；两者都为 nil 时（旧调用方手工构造）退回到只看 Team。
+	Teams     []string `json:"teams"`
+	LeadTeams []string `json:"leadTeams"`
 	Roles       []string      `json:"roles"`
 	Scopes      charter.Scope `json:"scopes"`
 	// MustChangePassword limits the session to changing its password.
@@ -37,10 +41,76 @@ type User struct {
 // Has reports whether the user holds a platform role (admin, security, ...).
 func (u *User) Has(role string) bool { return slices.Contains(u.Roles, role) }
 
-// LeadOf reports whether u is the team lead ("lead" role) of team. The role only
-// applies to the user's own team; a lead without a team leads nothing.
+// MemberTeams returns every team the user belongs to (never nil).
+func (u *User) MemberTeams() []string {
+	if u == nil {
+		return []string{}
+	}
+	if u.Teams != nil {
+		return u.Teams
+	}
+	if u.Team != "" {
+		return []string{u.Team}
+	}
+	return []string{}
+}
+
+// InTeam reports whether the user belongs to team (empty team never matches).
+func (u *User) InTeam(team string) bool {
+	return team != "" && slices.Contains(u.MemberTeams(), team)
+}
+
+// LeadOf reports whether u is the team lead of team. Lead only applies to the
+// teams whose membership carries it, never to the user's other teams.
 func (u *User) LeadOf(team string) bool {
-	return u != nil && team != "" && u.Team == team && u.Has("lead")
+	if u == nil || team == "" {
+		return false
+	}
+	if u.Teams == nil && u.LeadTeams == nil {
+		return u.Team == team && u.Has("lead")
+	}
+	return slices.Contains(u.LeadTeams, team)
+}
+
+// LeadTeamList returns the teams u leads (never nil).
+func (u *User) LeadTeamList() []string {
+	if u == nil {
+		return []string{}
+	}
+	if u.Teams == nil && u.LeadTeams == nil {
+		if u.Team != "" && u.Has("lead") {
+			return []string{u.Team}
+		}
+		return []string{}
+	}
+	if u.LeadTeams == nil {
+		return []string{}
+	}
+	return u.LeadTeams
+}
+
+// LoadTeams fills Teams and LeadTeams from user_teams.
+func LoadTeams(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, u *User) error {
+	rows, err := q.Query(ctx, `SELECT team, is_lead FROM user_teams WHERE user_id::text=$1 ORDER BY team`, u.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	u.Teams, u.LeadTeams = []string{}, []string{}
+	for rows.Next() {
+		var t string
+		var lead bool
+		if err := rows.Scan(&t, &lead); err != nil {
+			return err
+		}
+		u.Teams = append(u.Teams, t)
+		if lead {
+			u.LeadTeams = append(u.LeadTeams, t)
+		}
+	}
+	return rows.Err()
 }
 
 // Form is the Bot application form.
@@ -269,7 +339,7 @@ func (s *Service) checkCollaborators(ctx context.Context, u *User, names []strin
 		if status == "retired" || status == "archived" {
 			return bad(field, "协作 Bot %s 已退役", n)
 		}
-		if owner != u.ID && (team == "" || team != u.Team) && !u.Has("admin") && !u.Has("security") {
+		if owner != u.ID && !u.InTeam(team) && !u.Has("admin") && !u.Has("security") {
 			return bad(field, "你无权使用协作 Bot %s", n)
 		}
 	}
@@ -414,6 +484,9 @@ func (s *Service) ProposeCharter(ctx context.Context, u *User, botID, yaml, note
 		owner := &User{ID: b.OwnerID}
 		if err := s.Pool.QueryRow(ctx, `SELECT username, team, roles FROM users WHERE id=$1`, b.OwnerID).
 			Scan(&owner.Username, &owner.Team, &owner.Roles); err != nil {
+			return 0, "", err
+		}
+		if err := LoadTeams(ctx, s.Pool, owner); err != nil {
 			return 0, "", err
 		}
 		if err := s.checkCollaborators(ctx, owner, col.DelegateTo, "yaml"); err != nil {

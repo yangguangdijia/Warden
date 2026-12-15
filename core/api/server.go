@@ -116,9 +116,9 @@ func limit(r *http.Request, def int) int {
 }
 
 // visibleBot: admins/security see everything; others see Bots they own or their team's Bots.
-const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=$2) OR $3)`
+const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
-func vis(u *bots.User) []any { return []any{u.ID, u.Team, u.Has("admin") || u.Has("security")} }
+func vis(u *bots.User) []any { return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")} }
 
 func (s *Server) canSeeBot(ctx context.Context, u *bots.User, botID string) error {
 	var okv bool
@@ -438,7 +438,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request, u *bots.User)
 	list, err := s.rows(r.Context(), `SELECT t.id, t.title, t.status, t.source, t.confidence, t.created_at, t.finished_at, b.name AS bot, b.id AS bot_id, u.username AS requester
 		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by
 		WHERE (t.requested_by=$1::uuid OR `+visibleBot+`) AND ($4='' OR t.status=$4) AND ($5='' OR b.id::text=$5 OR b.name=$5) AND (NOT $7 OR t.requested_by=$1::uuid)
-		ORDER BY t.created_at DESC LIMIT $6`, u.ID, u.Team, u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1")
+		ORDER BY t.created_at DESC LIMIT $6`, u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1")
 	if err != nil {
 		return err
 	}
@@ -815,7 +815,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 		if req.Target == "" {
 			return httpx.Errf(http.StatusBadRequest, "bad_target", "请指定团队")
 		}
-		if !u.Has("admin") && !u.Has("security") && u.Team != req.Target {
+		if !u.Has("admin") && !u.Has("security") && !u.InTeam(req.Target) {
 			return httpx.Errf(http.StatusForbidden, "forbidden", "只能急停自己团队")
 		}
 	case "bot":

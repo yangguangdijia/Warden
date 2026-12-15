@@ -50,6 +50,9 @@ func (s *Server) loadUser(ctx context.Context, where, arg string) (*bots.User, e
 		return nil, err
 	}
 	_ = json.Unmarshal(scopes, &u.Scopes)
+	if err := bots.LoadTeams(ctx, s.pool, u); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 

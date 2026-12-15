@@ -146,6 +146,6 @@ func (s *Service) recipients(ctx context.Context, tx pgx.Tx, rc ruleCtx) []strin
 func (s *Service) canUseBot(ctx context.Context, tx pgx.Tx, ownerID, botID string) bool {
 	var ok bool
 	_ = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bots b JOIN users u ON u.id=$2
-		WHERE b.id=$1 AND (b.owner_id=u.id OR (b.team<>'' AND b.team=u.team) OR u.roles && ARRAY['admin','security']))`, botID, ownerID).Scan(&ok)
+		WHERE b.id=$1 AND (b.owner_id=u.id OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team)) OR u.roles && ARRAY['admin','security']))`, botID, ownerID).Scan(&ok)
 	return ok
 }
