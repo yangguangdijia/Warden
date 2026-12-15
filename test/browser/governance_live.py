@@ -1,5 +1,6 @@
 """Playwright acceptance for the isolated server created by TestLocalGovernanceConsole."""
 import json
+import re
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -118,6 +119,10 @@ def verify(browser):
     task_url = owner.url
     task_endpoint = base + '/api/tasks/' + urlsplit(task_url).fragment.rsplit('/', 1)[1]
     assert owner.request.post(task_endpoint + '/control', data={'action': 'pause'}).status == 409
+    attempts = owner.get_by_role('region', name='授权步骤执行记录')
+    expect(attempts).to_contain_text(re.compile(r'步骤 1：preview\.change\s*第 2 次 / 最多 \d+ 次'))
+    expect(attempts.locator('.grant-attempts li')).to_have_count(2)
+    expect(attempts.locator('.grant-attempts li').first).to_contain_text('失败')
     related = owner.get_by_role('region', name='关联审批').get_by_role('link')
     expect(related).to_have_count(1)
     approval_url = base + '/' + related.get_attribute('href')
@@ -176,8 +181,24 @@ def verify(browser):
     print('Owner can view; security can observe only independent proposals and cannot promote.')
 
     admin = login('qa-admin')
+    memory = admin.request.post(base + '/api/memory/candidates', data={
+        'scope': {'type': 'bot', 'id': bot_id}, 'key': 'qa.order-runbook', 'content': 'QA 记忆候选', 'sourceBotId': bot_id})
+    assert memory.status in (200, 201), memory.text()
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
     expect(admin.get_by_role('heading', name='总览', exact=True)).to_be_visible()
+    expect(admin.get_by_role('heading', name='最近活动')).to_be_visible()
+    expect(admin.get_by_role('region', name='最近活动')).to_contain_text('记忆 qa.order-runbook')
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='沙箱').click()
+    warm = admin.locator('.quarantine-list li[data-sandbox="c-warm-qa"]')
+    expect(warm).to_contain_text('预热容器')
+    expect(warm).to_contain_text('预热容器卷标签不匹配')
+    expect(warm.get_by_role('button', name='清除')).to_be_visible()
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='方案审阅').click()
+    entry = admin.get_by_role('region', name='方案入口')
+    expect(entry.get_by_label('方案 ID')).to_be_visible()
+    expect(entry.get_by_label('修订号')).to_be_visible()
+    expect(entry.get_by_role('button', name='打开方案')).to_be_visible()
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
     expect(admin.get_by_role('heading', name='最近活动')).to_be_visible()
     capture(admin, 'warden-overview')
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='治理中心').click()

@@ -137,6 +137,17 @@ func TestLocalGovernanceConsole(t *testing.T) {
 	invoke(shadow, "qa-security", "security-task", "proposed")
 	invoke(legacy, "qa-owner", "critic-blocked", "denied")
 	invoke(legacy, "qa-owner", "critic-annotated", "approval_required")
+	// Console fixtures: two recorded attempts of one mutating step under the
+	// task's grant, and a warm-pool container quarantined before any claim.
+	if _, err := pool.Exec(ctx, `INSERT INTO execution_grant_uses(grant_id,invocation_id,task_id,tool,step_kind,attempt,result)
+		SELECT t.grant_id, x.inv, t.id, 'preview.change', 'mutate', x.attempt, x.result FROM tasks t,
+		(VALUES ('qa-inv-1', 1, 'failed'), ('qa-inv-2', 2, 'succeeded')) AS x(inv, attempt, result) WHERE t.title='critic-annotated'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO sandbox_containers(container_uid,engine_id,owner_daemon_id,volume_name,image,state,quarantine_reason,quarantined_at)
+		VALUES ('c-warm-qa','engine-qa','sandboxd-qa','wv-warm-qa','warden/sbx:qa','quarantined','预热容器卷标签不匹配',now())`); err != nil {
+		t.Fatal(err)
+	}
 
 	script := filepath.Join("..", "browser", "governance_live.py")
 	browser := exec.CommandContext(ctx, python, script)
