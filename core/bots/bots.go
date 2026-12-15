@@ -24,16 +24,16 @@ import (
 
 // User is an authenticated person.
 type User struct {
-	ID          string        `json:"id"`
-	Username    string        `json:"username"`
-	DisplayName string        `json:"displayName"`
-	Team        string        `json:"team"` // 主团队：申请 Bot 时的默认团队
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+	Team        string `json:"team"` // 主团队：申请 Bot 时的默认团队
 	// Teams 是全部所属团队；LeadTeams 是其中担任负责人的团队。登录态总是由
 	// LoadTeams 填充；两者都为 nil 时（旧调用方手工构造）退回到只看 Team。
-	Teams     []string `json:"teams"`
-	LeadTeams []string `json:"leadTeams"`
-	Roles       []string      `json:"roles"`
-	Scopes      charter.Scope `json:"scopes"`
+	Teams     []string      `json:"teams"`
+	LeadTeams []string      `json:"leadTeams"`
+	Roles     []string      `json:"roles"`
+	Scopes    charter.Scope `json:"scopes"`
 	// MustChangePassword limits the session to changing its password.
 	MustChangePassword bool `json:"mustChangePassword"`
 }

@@ -67,14 +67,14 @@ type Account struct {
 
 // Spec describes a new account or a patch to one. Nil fields are unchanged.
 type Spec struct {
-	Username    string         `json:"username,omitempty"`
-	DisplayName *string        `json:"displayName,omitempty"`
-	Team        *string        `json:"team,omitempty"`
+	Username    string  `json:"username,omitempty"`
+	DisplayName *string `json:"displayName,omitempty"`
+	Team        *string `json:"team,omitempty"`
 	// Teams replaces every membership. Team (when also given and listed) picks
 	// the primary team; otherwise the first listed team is primary.
-	Teams *[]Membership `json:"teams,omitempty"`
-	Roles       *[]string      `json:"roles,omitempty"`
-	Scopes      *charter.Scope `json:"scopes,omitempty"`
+	Teams  *[]Membership  `json:"teams,omitempty"`
+	Roles  *[]string      `json:"roles,omitempty"`
+	Scopes *charter.Scope `json:"scopes,omitempty"`
 }
 
 // Service manages accounts.

@@ -118,7 +118,9 @@ func limit(r *http.Request, def int) int {
 // visibleBot: admins/security see everything; others see Bots they own or their team's Bots.
 const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
-func vis(u *bots.User) []any { return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")} }
+func vis(u *bots.User) []any {
+	return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")}
+}
 
 func (s *Server) canSeeBot(ctx context.Context, u *bots.User, botID string) error {
 	var okv bool
