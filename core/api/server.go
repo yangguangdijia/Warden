@@ -617,8 +617,9 @@ func (s *Server) listToolCalls(w http.ResponseWriter, r *http.Request, u *bots.U
 
 func (s *Server) listSandboxes(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 	list, err := s.rows(r.Context(), `SELECT s.id, s.task_id, s.level, s.image, s.status, s.limits, s.files, s.created_at, s.destroyed_at, s.destroy_reason, b.name AS bot,
-		(SELECT count(*) FROM sandbox_sessions x WHERE x.sandbox_id=s.id) AS sessions
-		FROM sandboxes s JOIN bots b ON b.id=s.bot_id WHERE `+visibleBot+` ORDER BY s.created_at DESC LIMIT 100`, vis(u)...)
+		(SELECT count(*) FROM sandbox_sessions x WHERE x.sandbox_id=s.id) AS sessions,
+		coalesce(q.state = 'quarantined', false) AS quarantined, coalesce(q.quarantine_reason, '') AS quarantine_reason, q.quarantined_at
+		FROM sandboxes s JOIN bots b ON b.id=s.bot_id LEFT JOIN sandbox_containers q ON q.sandbox_id=s.id AND q.state='quarantined' WHERE `+visibleBot+` ORDER BY s.created_at DESC LIMIT 100`, vis(u)...)
 	if err != nil {
 		return err
 	}

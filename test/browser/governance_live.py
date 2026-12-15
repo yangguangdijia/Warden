@@ -20,7 +20,8 @@ def verify(browser):
             page.screenshot(path=Path(screenshots) / (name + '.png'), full_page=True)
 
     def login(user, viewport=None):
-        page = browser.new_context(viewport=viewport).new_page()
+        # API 写请求需同源 Origin（CSRF 防护），page.request 默认不带。
+        page = browser.new_context(viewport=viewport, extra_http_headers={'Origin': base}).new_page()
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.goto(base)
         if user == 'qa-admin':
@@ -29,7 +30,7 @@ def verify(browser):
         page.locator('input[name=u]').fill(user)
         page.locator('input[name=p]').fill(os.environ['WARDEN_CONSOLE_PASSWORD'])
         page.get_by_role('button', name='登录').click()
-        expect(page.get_by_role('heading', name='整案指挥台')).to_be_visible()
+        expect(page.get_by_role('heading', name='我的待办')).to_be_visible()
         page.wait_for_load_state('networkidle')
         return page
 
@@ -47,11 +48,11 @@ def verify(browser):
         expect(proposal.get_by_text('匹配', exact=True)).to_be_visible()
 
     owner = login('qa-owner', viewport={'width': 390, 'height': 844})
-    expect(owner.get_by_role('heading', name='整案指挥台')).to_be_visible()
+    expect(owner.get_by_role('heading', name='我的待办')).to_be_visible()
     for old in ('/bots', '/chat/c1', '/digest', '/skills?bot=shadow-qa'):
         owner.goto(base + '/#' + old)
         expect(owner).to_have_url(base + '/#/console')
-        expect(owner.get_by_text('旧入口已迁移至治理指挥台。')).to_be_visible()
+        expect(owner.get_by_text('旧入口已迁移至方案审阅。')).to_be_visible()
     capture(owner, 'warden-workbench-mobile')
     if screenshots:
         owner.set_viewport_size({'width': 1366, 'height': 900})
@@ -129,7 +130,8 @@ def verify(browser):
     assert owner.url == task_url
     capture(owner, 'warden-task-review')
     owner.get_by_role('button', name='菜单', exact=True).click()
-    owner.get_by_role('navigation', name='主导航').get_by_role('link', name='整案指挥台').click()
+    owner.get_by_role('navigation', name='主导航').get_by_role('link', name='方案审阅').click()
+    expect(owner.get_by_role('heading', name='方案审阅')).to_be_visible()
 
     viewer = login('qa-viewer')
     viewer.goto(task_url)
@@ -144,7 +146,7 @@ def verify(browser):
 
     menu = owner.get_by_role('button', name='菜单', exact=True)
     menu.click()
-    expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='整案指挥台')).to_be_visible()
+    expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='方案审阅')).to_be_visible()
     capture(owner, 'warden-mobile-menu')
     owner.keyboard.press('Escape')
     expect(menu).to_be_focused()
@@ -175,7 +177,8 @@ def verify(browser):
 
     admin = login('qa-admin')
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
-    expect(admin.get_by_role('heading', name='需要关注')).to_be_visible()
+    expect(admin.get_by_role('heading', name='总览', exact=True)).to_be_visible()
+    expect(admin.get_by_role('heading', name='最近活动')).to_be_visible()
     capture(admin, 'warden-overview')
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='治理中心').click()
     admin.get_by_label('选择 Bot').select_option(bot_id)
@@ -204,7 +207,7 @@ def verify(browser):
     assert bot['trust_level'] == 2 and bot['current_version'] == 1
     print('Admin promoted after 2/2 matches; stale confirmation was rejected; Bot version and trust did not change.')
 
-    admin.get_by_role('link', name='审批中心').click()
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='审批记录').click()
     expect(admin.locator('.panel').filter(has_text='critic-annotated')).to_contain_text('仍需人工审批')
     admin.get_by_role('link', name='已驳回').click()
     rejected = admin.locator('.panel').filter(has_text='critic-blocked')

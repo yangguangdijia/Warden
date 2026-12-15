@@ -216,12 +216,12 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
       const isSelf = (u) => (myId != null && u.id === myId) || u.username === user()?.username;
       view.innerHTML = `<div class="panel"><p class="hint user-table-note">新建用户或重置密码后会生成临时密码，用户首次登录时需要设置自己的新密码。</p>
         ${table([
-          ['用户名', u => `<b>${esc(u.username)}</b>${isSelf(u) ? ' <span class="tag info">我</span>' : ''}`],
+          ['用户名', u => `<b class="user-name">${esc(u.username)}</b>${isSelf(u) ? ' <span class="tag info">我</span>' : ''}`],
           ['显示名', u => esc(u.displayName || '—')],
           ['团队', u => esc(u.team || '—') + scopeHint(u.scopes)],
           ['角色', u => roleTags(u.roles)],
           ['状态', statusTag],
-          ['创建时间', u => fmt.time(u.createdAt)],
+          ['创建时间', u => `<span class="nowrap">${esc(fmt.time(u.createdAt))}</span>`],
           ['操作', u => `<div class="row user-actions">
             <button type="button" data-edit="${esc(u.id)}">编辑</button>
             <button type="button" data-reset="${esc(u.id)}">重置密码</button>
