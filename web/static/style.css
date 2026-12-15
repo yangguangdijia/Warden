@@ -272,7 +272,7 @@ dialog::backdrop { background: rgba(20, 28, 40, .35); }
 .user-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
 .user-actions button { padding: 4px 10px; white-space: nowrap; }
 .nowrap { white-space: nowrap; }
-.user-name { display: inline-block; max-width: 220px; overflow-wrap: anywhere; }
+.user-name { display: inline-block; max-width: 220px; white-space: normal; word-break: break-all; }
 
 /* ---------- 窄屏：侧栏收起为抽屉 ---------- */
 @media (max-width: 1180px) {
