@@ -33,15 +33,15 @@ const (
 var terminalTaskStatus = map[string]bool{"completed": true, "failed": true, "stopped": true, "cancelled": true}
 
 // liveHub fans PostgreSQL notifications on warden_task_events out to the streams of this
-// instance. It is started lazily on the first stream.
+// instance. One listening connection runs while at least one stream is open.
 type liveHub struct {
-	once sync.Once
-	mu   sync.Mutex
-	subs map[string]map[chan struct{}]struct{}
+	mu     sync.Mutex
+	subs   map[string]map[chan struct{}]struct{}
+	n      int
+	cancel context.CancelFunc
 }
 
 func (h *liveHub) subscribe(pool *pgxpool.Pool, taskID string) (<-chan struct{}, func()) {
-	h.once.Do(func() { go h.listen(pool) })
 	ch := make(chan struct{}, 1)
 	h.mu.Lock()
 	if h.subs == nil {
@@ -51,14 +51,25 @@ func (h *liveHub) subscribe(pool *pgxpool.Pool, taskID string) (<-chan struct{},
 		h.subs[taskID] = map[chan struct{}]struct{}{}
 	}
 	h.subs[taskID][ch] = struct{}{}
+	h.n++
+	if h.cancel == nil && pool != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		h.cancel = cancel
+		go h.listen(ctx, pool)
+	}
 	h.mu.Unlock()
 	return ch, func() {
 		h.mu.Lock()
+		defer h.mu.Unlock()
 		delete(h.subs[taskID], ch)
 		if len(h.subs[taskID]) == 0 {
 			delete(h.subs, taskID)
 		}
-		h.mu.Unlock()
+		h.n--
+		if h.n == 0 && h.cancel != nil {
+			h.cancel()
+			h.cancel = nil
+		}
 	}
 }
 
@@ -73,32 +84,40 @@ func (h *liveHub) wake(taskID string) {
 	}
 }
 
-// listen holds one connection in LISTEN; on any error it reconnects. Streams keep polling the
-// table meanwhile, so a broken listener only costs latency.
-func (h *liveHub) listen(pool *pgxpool.Pool) {
-	if pool == nil {
-		return
-	}
-	for {
-		conn, err := pool.Acquire(context.Background())
+// listen holds one connection in LISTEN until ctx ends; on any error it reconnects. Streams keep
+// polling the table meanwhile, so a broken listener only costs latency.
+func (h *liveHub) listen(ctx context.Context, pool *pgxpool.Pool) {
+	for ctx.Err() == nil {
+		conn, err := pool.Acquire(ctx)
 		if err != nil {
 			if strings.Contains(err.Error(), "closed pool") {
 				return
 			}
-			time.Sleep(2 * time.Second)
+			sleepCtx(ctx, 2*time.Second)
 			continue
 		}
-		if _, err := conn.Exec(context.Background(), `LISTEN warden_task_events`); err == nil {
+		if _, err := conn.Exec(ctx, `LISTEN warden_task_events`); err == nil {
 			for {
-				n, err := conn.Conn().WaitForNotification(context.Background())
+				n, err := conn.Conn().WaitForNotification(ctx)
 				if err != nil {
 					break
 				}
 				h.wake(n.Payload)
 			}
 		}
+		// A connection interrupted mid-wait is not safe to reuse: close it instead of returning it.
+		_ = conn.Conn().Close(context.Background())
 		conn.Release()
-		time.Sleep(time.Second)
+		sleepCtx(ctx, time.Second)
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
 	}
 }
 

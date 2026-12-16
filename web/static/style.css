@@ -363,3 +363,16 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--text-2)
 .plan-entry h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 18px 0 2px; padding-top: 14px; border-top: 1px solid var(--line); }
 .plan-entry h3 + .hint { margin: 0 0 4px; }
 @media (max-width: 720px) { .plan-open { grid-template-columns: 1fr; } }
+
+/* ---------- 任务实时进展（live.js） ---------- */
+.live-panel h3 { font-size: 14px; margin: 14px 0 6px; }
+.live-facts { margin-bottom: 4px; }
+.live-calls, .live-model-list, .live-trace-list { margin: 6px 0; padding-left: 18px; display: grid; gap: 6px; }
+.live-calls li { overflow-wrap: anywhere; }
+.live-calls button { margin-left: 8px; }
+.live-supplement textarea { width: 100%; }
+.live-supplement button { margin-top: 8px; }
+.live-models, .live-trace details { margin-top: 12px; }
+.live-models summary, .live-trace summary { cursor: pointer; }
+.live-model-list p { margin: 2px 0; overflow-wrap: anywhere; }
+.live-trace-body { max-height: 360px; overflow: auto; }
