@@ -190,11 +190,12 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 	}
 	plan.Digest = digest
 	if _, err = tx.Exec(ctx, `INSERT INTO plan_revisions(plan_id,revision,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,digest,expires_at,planning_required)
-		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,'')::uuid,$7,$8,$9,$10,$7='pending_review')`, plan.PlanID, plan.Revision, draft.BotID, draft.BotVersion, plan.RequestedBy,
-		draft.ReviewerID, plan.Status, draft, digest, plan.ExpiresAt); err != nil {
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,'')::uuid,$7,$8,$9,$10,$7='pending_review' AND $11)`, plan.PlanID, plan.Revision, draft.BotID, draft.BotVersion, plan.RequestedBy,
+		draft.ReviewerID, plan.Status, draft, digest, plan.ExpiresAt, len(draft.Steps) > 0); err != nil {
 		return err
 	}
-	if plan.Status == "pending_review" {
+	// 没有已审查工具步骤的方案无从规划（也不能被批准，只能退回或澄清），不进入规划阶段。
+	if plan.Status == "pending_review" && len(draft.Steps) > 0 {
 		// 先规划后审批：评审前先跑一次只读规划。
 		if _, err := insertPlanningAttempt(ctx, tx, plan, "user:"+actor.Username); err != nil {
 			return err

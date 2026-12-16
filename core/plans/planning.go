@@ -199,7 +199,7 @@ func ClaimPlanning(ctx context.Context, pool *pgxpool.Pool, worker string, catal
 		_ = json.Unmarshal(ownerScopes, &oScope)
 		_ = json.Unmarshal(reqScopes, &rScope)
 		j.Scope = grants.EffectiveScope(j.Charter.Spec.Scope, oScope, rScope, j.Draft.TargetScope)
-		j.Tools = map[string]string{}
+		j.Tools, j.ReadTools, j.PreviewTools = map[string]string{}, []string{}, []string{}
 		for _, name := range j.Draft.Steps {
 			risk, known := catalog[name]
 			if !known || !j.Charter.ToolAllowed(name) || slices.Contains(j.ReadTools, name) || slices.Contains(j.PreviewTools, name) {

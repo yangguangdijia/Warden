@@ -20,6 +20,8 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/plans"
+	"github.com/yangguangdijia/warden/core/plans/execplan"
+	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
@@ -98,7 +100,54 @@ func (fixture *planFixture) check(test *testing.T, client *http.Client, method, 
 	if err != nil || actual != status || (code != "" && (result.Error == nil || result.Error.Code != code)) {
 		test.Fatalf("%s %s: HTTP %d, error %+v (%v); want %d %s", method, path, actual, result.Error, err, status, code)
 	}
+	if method == "POST" && actual < 300 && result.Plan.Status == plans.StatusPlanning && result.Plan.PlanID != "" {
+		// 先规划后审批：提交/修订后同步跑完只读规划，再按评审视角重新读取。
+		fixture.finishPlanning(test)
+		return fixture.check(test, client, "GET", "/api/v3/plans/"+result.Plan.PlanID, nil, 200, "")
+	}
 	return result.Plan
+}
+
+// testCatalog is the gateway tool catalog the synchronous test planner sees.
+var testCatalog = map[string]string{"k8s.read.pods": policy.RiskRead, "k8s.read.deployments": policy.RiskRead,
+	"k8s.restart.deployment": policy.RiskChange, "k8s.scale.deployment": policy.RiskChange}
+
+// finishPlanning claims every pending planning attempt and finishes it with a simple plan:
+// one step per planned tool, no fixed parameters, any argument variable.
+func (fixture *planFixture) finishPlanning(test *testing.T) {
+	test.Helper()
+	for {
+		job, err := plans.ClaimPlanning(test.Context(), fixture.pool, "test-planner", testCatalog)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if job == nil {
+			var pending int
+			if err := fixture.pool.QueryRow(test.Context(), `SELECT count(*) FROM plan_planning_runs WHERE status='pending'`).Scan(&pending); err != nil {
+				test.Fatal(err)
+			}
+			if pending == 0 {
+				return
+			}
+			continue
+		}
+		ep := simplePlan(job)
+		if err := ep.Validate(job.Constraints()); err != nil {
+			test.Fatal(err)
+		}
+		if err := plans.FinishPlanning(test.Context(), fixture.pool, job.RunID, "test-planner", ep, ""); err != nil {
+			test.Fatal(err)
+		}
+	}
+}
+
+func simplePlan(job *plans.PlanningJob) *execplan.Plan {
+	ep := &execplan.Plan{Version: execplan.Version, Source: "playbook"}
+	for _, name := range append(append([]string{}, job.ReadTools...), job.PreviewTools...) {
+		ep.Steps = append(ep.Steps, execplan.Step{Title: "执行 " + name, Tool: name, Fixed: map[string]any{},
+			Variable: []string{"namespace", "name", "cluster", "selector", "replicas"}, Effect: "按需求执行", Rollback: "无需回滚", Verification: "检查结果"})
+	}
+	return ep
 }
 
 func (fixture *planFixture) login(test *testing.T, username string) *http.Client {
@@ -292,7 +341,8 @@ func TestV3PlanReviewFlow(test *testing.T) {
 		(SELECT count(*) FROM plan_decisions),(SELECT count(*) FROM notifications WHERE kind='plan'),
 		(SELECT count(*) FROM audit_log WHERE target=$1),(SELECT count(*) FROM audit_log WHERE detail::text LIKE '%订单汇总%')`, "plan:"+first.PlanID).
 		Scan(&requests, &revisions, &decisions, &notes, &entries, &leaks); err != nil ||
-		requests != 1 || revisions != 2 || decisions != 2 || notes != 4 || entries != 4 || leaks != 0 {
+		// 每个修订另有「规划开始/规划就绪」两条审计和一条「执行计划已生成」站内通知。
+		requests != 1 || revisions != 2 || decisions != 2 || notes != 6 || entries != 8 || leaks != 0 {
 		test.Fatalf("persisted request/revisions/decisions/notifications/audits/leaks: %d/%d/%d/%d/%d/%d, %v", requests, revisions, decisions, notes, entries, leaks, err)
 	}
 	verified, err := audit.Verify(test.Context(), fixture.pool)
