@@ -181,6 +181,8 @@ func runCore(ctx context.Context) error {
 	for i := 0; i < workers; i++ {
 		go harness.New(pool, models, gw).WithGate(execGate).Run(ctx)
 	}
+	// 先规划后审批：评审前的只读规划（工具调用经网关 /v1/plan-invoke，受规划授权约束）。
+	go harness.NewPlanner(pool, models, gw).Run(ctx)
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
 	go (schedules.Service{Pool: pool}).Run(ctx)
 	boot := users.BootstrapConfigFromEnv(os.Getenv)

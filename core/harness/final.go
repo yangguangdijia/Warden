@@ -220,7 +220,7 @@ func (h *Harness) modelPlan(ctx context.Context, t *task) ([]Step, error) {
 	allowed := []string{}
 	h.risk("")
 	for name := range h.catalog {
-		if name != "bot.delegate" && t.Charter.ToolAllowed(name) {
+		if name != "bot.delegate" && toolAllowed(t, name) {
 			allowed = append(allowed, name)
 		}
 	}
@@ -271,7 +271,7 @@ func validatePlan(steps []Step, t *task) error {
 			if tool == "bot.delegate" && (i != len(steps)-1 || !canDelegate(t)) {
 				return fmt.Errorf("第 %d 步不能委派：协作仅限符合条件任务的最后一步", i+1)
 			}
-			if !t.Charter.ToolAllowed(tool) {
+			if !toolAllowed(t, tool) {
 				return fmt.Errorf("第 %d 步使用了未授权工具 %s", i+1, tool)
 			}
 		}
@@ -293,6 +293,7 @@ func (h *Harness) modelStep(ctx context.Context, t *task, s *Step, feedback, tie
 输出 JSON：{"calls":[{"tool":string,"args":object}]}，无需调用工具时 calls 为空数组。
 %s`, s.Title, s.Objective, h.toolDocs(s.Tools), notes, feedback)
 	prompt += "\n可信任务：" + trustedInput(t)
+	prompt += approvedPlanPrompt(t)
 	prompt += referencePrompt(t)
 	if canDelegate(t) {
 		prompt += fmt.Sprintf("\n协作对象：%v；仅最后一步允许移交，原任务不等待结果；权限不能放大，协作任务不能再委派。", t.Charter.Spec.Collaboration.DelegateTo)

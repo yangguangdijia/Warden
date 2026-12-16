@@ -8,6 +8,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
+	"github.com/yangguangdijia/warden/core/plans/execplan"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
@@ -87,6 +88,9 @@ type Plan struct {
 	Review      *Review                `json:"review,omitempty"`
 	Grant       *grants.ExecutionGrant `json:"grant,omitempty"`
 	TaskID      string                 `json:"taskId,omitempty"`
+	// Planning and ExecutionPlan come from the read-only planning phase (migration 021).
+	Planning      *PlanningInfo  `json:"planning,omitempty"`
+	ExecutionPlan *execplan.Plan `json:"executionPlan,omitempty"`
 }
 
 var keyFormat = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)

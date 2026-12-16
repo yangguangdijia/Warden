@@ -496,7 +496,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 		control, _ := task["control"].(string)
 		actions = taskActions(status, control)
 	}
-	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog})
+	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog,
+		"planVsActual": planVsActual(ctx, s.pool, task["grant_id"], calls)})
 }
 
 // grantStepsSQL lists every mutating step attempt consumed under the task's

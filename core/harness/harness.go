@@ -21,6 +21,7 @@ import (
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
 	"github.com/yangguangdijia/warden/core/modelgw"
+	"github.com/yangguangdijia/warden/core/plans/execplan"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/roles"
 	"github.com/yangguangdijia/warden/core/tasks"
@@ -114,6 +115,11 @@ type task struct {
 	IntentInput                                                               *string
 	Offline                                                                   bool
 	HasPlan                                                                   bool
+	// Allowlist is the ExecutionGrant step allowlist (nil = no grant restriction loaded);
+	// ExecPlan is the reviewed execution plan the grant is bound to (nil for legacy grants).
+	Allowlist []string
+	ExecPlan  *execplan.Plan
+	riskOf    func(string) string
 }
 
 // Event appends to the task timeline.
@@ -344,6 +350,11 @@ func (h *Harness) process(ctx context.Context, id string) {
 		h.setStatus(ctx, t, "stopped", "执行授权校验未通过: "+reason)
 		return
 	}
+	t.riskOf = h.risk
+	if err := h.loadBinding(ctx, t); err != nil {
+		h.setStatus(ctx, t, "failed", "读取执行授权失败: "+err.Error())
+		return
+	}
 	if !t.HasPlan {
 		if err := h.plan(ctx, t); err != nil {
 			h.setStatus(ctx, t, "failed", "规划失败: "+err.Error())
@@ -387,6 +398,10 @@ func (h *Harness) process(ctx context.Context, id string) {
 			return
 		case "failed":
 			h.finalize(ctx, t, steps, fmt.Sprintf("步骤「%s」未通过判据", s.Title))
+			return
+		case "deviation":
+			h.say(ctx, t, "执行中出现与已批准计划不一致的变更调用，已被拦截。需要负责人追加修订并重新审批后才能继续。", nil)
+			h.setStatus(ctx, t, "needs_human", fmt.Sprintf("步骤「%s」的变更调用偏离已批准的执行计划，已拦截；请追加修订后重新审批", s.Title))
 			return
 		}
 	}
@@ -543,7 +558,7 @@ func (h *Harness) plan(ctx context.Context, t *task) error {
 			s.Idx = i
 			allowed := []string{}
 			for _, tool := range s.Tools {
-				if t.Charter.ToolAllowed(tool) {
+				if toolAllowed(t, tool) {
 					allowed = append(allowed, tool)
 				}
 			}

@@ -76,6 +76,9 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 	if err != nil {
 		return nil, notFound(err)
 	}
+	if err := attachPlanning(ctx, query, &plan); err != nil {
+		return nil, err
+	}
 	if plan.Status == "approved" {
 		if grant, gerr := (&grants.PGStore{}).GetByPlanRevision(ctx, query, plan.PlanID, plan.Revision); gerr == nil && grant != nil {
 			plan.Grant = grant
@@ -116,6 +119,12 @@ func (service Service) ListPending(ctx context.Context, actor *bots.User, limit 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
+	}
+	rows.Close()
+	for i := range result {
+		if err := attachPlanning(ctx, service.Pool, &result[i]); err != nil {
+			return nil, false, err
+		}
 	}
 	more := len(result) > limit
 	if more {
@@ -180,10 +189,18 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 		return err
 	}
 	plan.Digest = digest
-	if _, err = tx.Exec(ctx, `INSERT INTO plan_revisions(plan_id,revision,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,digest,expires_at)
-		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,'')::uuid,$7,$8,$9,$10)`, plan.PlanID, plan.Revision, draft.BotID, draft.BotVersion, plan.RequestedBy,
+	if _, err = tx.Exec(ctx, `INSERT INTO plan_revisions(plan_id,revision,bot_id,bot_version,requested_by,reviewer_id,intake_status,draft,digest,expires_at,planning_required)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,'')::uuid,$7,$8,$9,$10,$7='pending_review')`, plan.PlanID, plan.Revision, draft.BotID, draft.BotVersion, plan.RequestedBy,
 		draft.ReviewerID, plan.Status, draft, digest, plan.ExpiresAt); err != nil {
 		return err
+	}
+	if plan.Status == "pending_review" {
+		// 先规划后审批：评审前先跑一次只读规划。
+		if _, err := insertPlanningAttempt(ctx, tx, plan, "user:"+actor.Username); err != nil {
+			return err
+		}
+		message = "有新的需求方案，执行计划生成后可审阅"
+		plan.Status, plan.Planning = StatusPlanning, &PlanningInfo{Attempt: 1, Status: "pending"}
 	}
 	return record(ctx, tx, actor, "plan.revision.create", draft.ReviewerID, message, plan)
 }
@@ -257,7 +274,13 @@ func (service Service) Revise(ctx context.Context, actor *bots.User, planID stri
 		if err := input.Expected.check(current); err != nil {
 			return err
 		}
-		if current.Status == "rejected" || current.Status == "approved" {
+		deviation := false
+		if current.Status == "approved" {
+			if deviation, err = deviationOpen(ctx, tx, current.TaskID); err != nil {
+				return err
+			}
+		}
+		if current.Status == "rejected" || (current.Status == "approved" && !deviation) {
 			return httpx.Errf(409, "plan_closed", "已终结的需求不能重新开启")
 		}
 		draft, _, err := botDraft(ctx, tx, actor.ID, current.Draft.BotID)

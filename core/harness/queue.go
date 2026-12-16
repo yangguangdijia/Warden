@@ -81,6 +81,13 @@ func (h *Harness) runQueued(ctx context.Context, t *task, s *Step) string {
 			h.say(ctx, t, fmt.Sprintf("需要审批才能继续：%s。风险 %s，回滚方式：%s。请在审批中心处理。", planSummary(res), res.Risk, rollback),
 				[]map[string]any{{"approvalId": res.ApprovalID, "toolCall": res.ToolCallID}})
 			return "waiting"
+		case "denied":
+			s.Entries[i].Kind = "resolved"
+			h.apply(t, s, c, res)
+			if len(res.Reasons) > 0 && res.Reasons[0] == "plan_deviation" {
+				s.Status = "failed"
+				return "deviation"
+			}
 		default:
 			s.Entries[i].Kind = "resolved"
 			h.apply(t, s, c, res)

@@ -109,7 +109,9 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 		}
 		record := DecisionRecord{PlanID: planID, Revision: plan.Revision, ReviewerID: actor.ID, Key: input.IdempotencyKey,
 			Decision: input.Decision, Reason: input.Reason, OptionsDigest: &optionsDigest}
-		if plan.Review != nil || plan.Status != "pending_review" {
+		// A revision whose read-only planning failed can still be returned or rejected.
+		planningFailedClose := plan.Status == StatusPlanningFailed && input.Decision != "approve"
+		if plan.Review != nil || (plan.Status != "pending_review" && !planningFailedClose) {
 			return httpx.Errf(http.StatusConflict, "plan_closed", "本版本已处理、未待审或已过期")
 		}
 		if input.Decision == "approve" {

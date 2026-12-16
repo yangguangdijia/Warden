@@ -24,6 +24,7 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/critic"
 	"github.com/yangguangdijia/warden/core/grants"
+	"github.com/yangguangdijia/warden/core/plans/execplan"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/core/sandbox"
 	"github.com/yangguangdijia/warden/core/tasks"
@@ -69,6 +70,11 @@ type Gateway struct {
 	estopFn    func(ctx context.Context, t *taskCtx) (string, error)
 	recordFn   func(ctx context.Context, t *taskCtx, req InvokeRequest, res *InvokeResult, approval string)
 	auditFn    func(ctx context.Context, t *taskCtx, tool *Tool, args Args, res *InvokeResult, approvedBy string)
+	// Planning-phase and plan-binding seams (n5/plan).
+	planningRunFn    func(ctx context.Context, id string) (*planningRun, error)
+	planningRecordFn func(run *planningRun, req PlanInvokeRequest, kind string, res *InvokeResult)
+	boundPlanFn      func(ctx context.Context, t *taskCtx) (*execplan.Plan, error)
+	deviationFn      func(t *taskCtx, req InvokeRequest, reasons []string)
 }
 
 type leaseRef struct {
@@ -162,6 +168,7 @@ type taskCtx struct {
 	CurrentVersion                                                    int
 	ID, BotID, BotName, Team, Status, Control, BotStatus, Role, Image string
 	MissionID, Input, Title, SignalID, GrantID                        string
+	PlanningRun                                                       string // set for read-only planning calls (no task)
 	Depth                                                             int
 	TrustCap                                                          *int
 	ScopeCap                                                          *charter.Scope
@@ -406,6 +413,12 @@ func (g *Gateway) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResult,
 		res.Decision = policy.Deny
 		res.Reasons = []string{grantRes.Code, grantRes.Reason}
 		res.Error = grantRes.Reason
+		rec("denied", "")
+		return res, nil
+	}
+	if bound, err := g.checkPlanBinding(ctx, t, tool, req, target, res); err != nil {
+		return nil, err
+	} else if !bound {
 		rec("denied", "")
 		return res, nil
 	}
@@ -827,6 +840,27 @@ func (g *Gateway) lease(ctx context.Context, t *taskCtx, conn string, write bool
 		return l.id, nil
 	}
 	methods := []string{"GET"}
+	if t.PlanningRun != "" {
+		if write {
+			return "", errors.New("规划阶段不签发可写凭据")
+		}
+		var out struct {
+			LeaseID   string    `json:"leaseId"`
+			ExpiresAt time.Time `json:"expiresAt"`
+		}
+		effective := charter.Intersect(charter.Intersect(t.Charter.Spec.Scope, t.Owner.Scopes), t.Requester.Scopes)
+		if t.ScopeCap != nil {
+			effective = charter.Intersect(effective, *t.ScopeCap)
+		}
+		if err := g.broker.Do(ctx, "POST", "/v1/leases", map[string]any{"planningRunId": t.PlanningRun, "botId": t.BotID, "connection": conn,
+			"scope": map[string]any{"methods": methods, "namespaces": effective.Namespaces, "repos": effective.Repos}, "ttlSeconds": 600}, &out); err != nil {
+			return "", err
+		}
+		g.mu.Lock()
+		g.leases[key] = leaseRef{out.LeaseID, out.ExpiresAt}
+		g.mu.Unlock()
+		return out.LeaseID, nil
+	}
 	if write {
 		methods = []string{"GET", "POST", "PATCH", "DELETE"}
 	}
@@ -850,6 +884,9 @@ func (g *Gateway) lease(ctx context.Context, t *taskCtx, conn string, write bool
 }
 
 func (g *Gateway) sandbox(ctx context.Context, t *taskCtx) (string, error) {
+	if t.PlanningRun != "" {
+		return "", errors.New("规划阶段不启动沙箱")
+	}
 	conn, err := g.lifecycle.Acquire(ctx)
 	if err != nil {
 		return "", err
@@ -1086,6 +1123,18 @@ func (g *Gateway) Handler() http.Handler {
 			return err
 		}
 		res, err := g.Invoke(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.Handle("POST /v1/plan-invoke", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		var req PlanInvokeRequest
+		if err := httpx.Decode(r, 1<<20, &req); err != nil {
+			return err
+		}
+		res, err := g.PlanInvoke(r.Context(), req)
 		if err != nil {
 			return err
 		}

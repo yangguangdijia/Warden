@@ -270,6 +270,17 @@ func (s *PGStore) Authorize(ctx context.Context, req AuthorizeRequest) (Authoriz
 			}
 			return err
 		}
+		if grant.Digest != revDigest {
+			// A revision reviewed with an execution plan (migration 021) is signed over the
+			// combined digest of the revision and its ready plan; accept exactly that.
+			var combined string
+			if err := tx.QueryRow(ctx, `SELECT combined_digest FROM plan_planning_runs WHERE plan_id=$1 AND revision=$2 AND status='ready' AND combined_digest=$3`,
+				grant.PlanID, grant.Revision, grant.Digest).Scan(&combined); err == nil {
+				revDigest = combined
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
 		if req.ExpectedDigest == "" {
 			req.ExpectedDigest = revDigest
 		} else if req.ExpectedDigest != revDigest {
