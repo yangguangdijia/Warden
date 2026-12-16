@@ -56,7 +56,7 @@ const usage = `用法: warden <命令> [参数]
   user disable|enable -username u  禁用/启用账号（禁用同时吊销会话、令牌与其发起的执行授权）
   token -username u [-name n] [-days 90]     为 MCP/自动化客户端签发 API 令牌
   model-config reencrypt           用 WARDEN_MODEL_CONFIG_KEY 加密数据库中明文保存的模型 API Key
-  connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-env VAR] [-config '{...}']
+  connection add -name n -kind k8s|prometheus|git|xingshu -endpoint URL [-secret-env VAR] [-config '{...}']
 `
 
 func env(k, def string) string {
@@ -193,6 +193,12 @@ func runCore(ctx context.Context) error {
 	}
 	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true").WithExecutionGate(execGate)
 	srv.SetBootstrap(boot)
+	if tok := os.Getenv("WARDEN_BROKER_ADMIN_TOKEN"); tok != "" {
+		srv.SetEnvBroker(httpx.NewClient(env("WARDEN_BROKER_URL", "http://localhost:8082"), tok, 6*time.Minute))
+		go srv.EnvMap().Run(ctx, time.Minute)
+	} else {
+		slog.Warn("未配置 WARDEN_BROKER_ADMIN_TOKEN：环境地图只读，无法登记连接或扫描")
+	}
 	if mem0URL := os.Getenv("WARDEN_MEM0_URL"); mem0URL != "" {
 		timeout := 3 * time.Second
 		if value := os.Getenv("WARDEN_MEM0_TIMEOUT"); value != "" {
@@ -265,7 +271,9 @@ func runBroker(ctx context.Context) error {
 	}
 	addr := env("WARDEN_BROKER_ADDR", ":8082")
 	slog.Info("warden broker listening", "addr", addr)
-	return httpx.Serve(ctx, addr, httpx.RequireToken(must("WARDEN_BROKER_TOKEN"), b.Handler()))
+	// The console-facing admin API (connection onboarding, read-only discovery) uses its own
+	// token so the tool gateway, which holds WARDEN_BROKER_TOKEN, cannot reach it.
+	return httpx.Serve(ctx, addr, b.Mount(must("WARDEN_BROKER_TOKEN"), os.Getenv("WARDEN_BROKER_ADMIN_TOKEN")))
 }
 
 func runSandboxd(ctx context.Context) error {
