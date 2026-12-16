@@ -222,6 +222,16 @@ func runCore(ctx context.Context) error {
 			return items, false, "", nil
 		})
 	}
+	// 企业身份：按 WARDEN_SSO_SYNC_INTERVAL 定时停用离职/长期未登录账号（需在「身份接入」开启自动停用）。
+	ssoSync := 24 * time.Hour
+	if v := os.Getenv("WARDEN_SSO_SYNC_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid WARDEN_SSO_SYNC_INTERVAL")
+		}
+		ssoSync = d
+	}
+	go srv.SSO().RunSyncLoop(ctx, ssoSync, nil)
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)
 	go (tasks.ReceiptDeliverer{Pool: pool, Sinks: receiptSinks(config)}).Run(ctx, 2*time.Second)

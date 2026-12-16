@@ -24,6 +24,7 @@ import (
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
+	"github.com/yangguangdijia/warden/core/sso"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/core/watch"
@@ -45,6 +46,7 @@ type Server struct {
 	secureCookie bool
 	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
 	bootstrap    *users.BootstrapConfig
+	sso          *sso.Service
 }
 
 // SetBootstrap lets the API remove the generated first-run password file once
@@ -53,7 +55,7 @@ func (s *Server) SetBootstrap(c users.BootstrapConfig) { s.bootstrap = &c }
 
 // New builds the API server with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
-	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie}
+	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie, sso: sso.New(pool)}
 }
 
 // WithExecutionGate sets the execution authorization gate (nil defaults to fail-closed).
@@ -148,6 +150,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST /api/login", httpx.Handler(s.login))
 	mux.Handle("POST /api/logout", httpx.Handler(s.logout))
+	s.ssoPublicRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.pool.Ping(r.Context()); err != nil {
 			httpx.Fail(w, err)
@@ -159,6 +162,7 @@ func (s *Server) Handler() http.Handler {
 	s.planRoutes(api)
 	s.shadowRoutes(api)
 	s.userRoutes(api)
+	s.ssoAdminRoutes(api)
 	api.Handle("GET /api/overview", h(s.overview))
 	api.Handle("GET /api/roles", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		list, err := roles.List(r.Context(), s.pool)

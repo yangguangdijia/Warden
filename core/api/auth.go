@@ -137,7 +137,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Errf(http.StatusForbidden, "bad_origin", "跨站请求被拒绝")
 	}
 	var id, hash string
-	err := s.pool.QueryRow(r.Context(), `SELECT id, password_hash FROM users WHERE lower(username)=lower($1) AND NOT disabled`, req.Username).Scan(&id, &hash)
+	var isAdmin bool
+	err := s.pool.QueryRow(r.Context(), `SELECT id, password_hash, 'admin'=ANY(roles) FROM users WHERE lower(username)=lower($1) AND NOT disabled`, req.Username).Scan(&id, &hash, &isAdmin)
+	if allowed, aerr := s.localLoginAllowed(r, req.Username, err == nil && isAdmin); aerr != nil {
+		return aerr
+	} else if !allowed {
+		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(req.Password))
+		return httpx.Errf(http.StatusForbidden, "sso_only", "已启用仅企业账号登录，请使用企业账号登录")
+	}
 	if err != nil || hash == "" {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(req.Password))
 		time.Sleep(300 * time.Millisecond)
