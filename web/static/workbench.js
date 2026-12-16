@@ -23,7 +23,7 @@ export function registerWorkbench({route, api, esc, fmt, tag, actions, current, 
     ]);
     if (!current(view)) return;
     const running = bots.filter(bot => bot.status === 'running').length;
-    actions(`<a class="button workbench-apply" href="#/apply">申请新 Bot</a><a class="button primary" href="#/missions">派发任务</a>`);
+    actions(`<a class="button workbench-apply" href="#/apply">申请新 Bot</a><a class="button primary" href="#/requests/new">下发任务</a>`);
     const recent = activity?.tasks || [];
     const groups = lanes.map(lane => ({...lane, tasks: recent.filter(task => laneFor(task.status) === lane.id)}))
       .filter(lane => lane.id !== 'other' || lane.tasks.length);
@@ -61,7 +61,7 @@ export function registerWorkbench({route, api, esc, fmt, tag, actions, current, 
         `<ul class="runway-tasks">${selected.tasks.slice(0, 5).map(task => taskEntry(task, 'runway-task')).join('')}</ul>
           <a class="runway-more" href="${taskBoard(selected.id)}">查看${selected.label}任务<span aria-hidden="true" class="link-chevron"></span></a>` :
         `<p class="runway-empty">${recent.length ? selected.empty : '还没有发起任务。'}</p>${!recent.length && running
-          ? '<a class="runway-more" href="#/missions">派发第一个任务<span aria-hidden="true" class="link-chevron"></span></a>' : ''}`;
+          ? '<a class="runway-more" href="#/requests/new">下发第一个任务<span aria-hidden="true" class="link-chevron"></span></a>' : ''}`;
     }
     if (activity) drawRunway();
     const switches = view.querySelectorAll('[data-lane]');
@@ -156,7 +156,7 @@ export function registerWorkbench({route, api, esc, fmt, tag, actions, current, 
       const visibleLanes = lanes.filter(lane => selector.value ? lane.id === selector.value :
         lane.id !== 'other' || filtered.some(task => laneFor(task.status) === lane.id));
       rows.innerHTML = !filtered.length ? `<section class="board-empty"><h2>${snapshot.length ? '没有匹配的任务' : '还没有发起任务'}</h2>
-        ${snapshot.length ? '<p>试试其他关键词，或把处理状态切回全部。</p>' : '<a class="button" href="#/missions">派发任务</a>'}</section>` :
+        ${snapshot.length ? '<p>试试其他关键词，或把处理状态切回全部。</p>' : '<a class="button" href="#/requests/new">下发任务</a>'}</section>` :
         `<div class="kanban${selector.value ? ' kanban-filtered' : ''}">${visibleLanes.map(lane => {
           const items = filtered.filter(task => laneFor(task.status) === lane.id);
           return `<section class="col" data-lane="${lane.id}"><h2>${lane.label}<span>${fmt.num(items.length)}</span></h2>

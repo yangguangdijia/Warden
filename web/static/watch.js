@@ -1,6 +1,6 @@
 // Tokens are returned only by create/rotate and rendered into the current view, never storage.
 export function registerWatch({route, api, esc, tag, table, toast, act, current, user, link, section, signals}) {
-  const actions = {digest: '只入晨报', notify: '通知', task: '派工', ignore: '忽略'};
+  const actions = {digest: '只入晨报', notify: '通知', task: '生成需求', ignore: '忽略'};
   const sources = {alertmanager: 'Alertmanager', webhook: '通用 Webhook'};
   const defaults = {name: '', bot: '', source: 'alertmanager', action: 'digest', template: '', match: {},
     maxLevel: 1, dedupSeconds: 1800, maxPerHour: 6, enabled: true};
@@ -14,10 +14,10 @@ export function registerWatch({route, api, esc, tag, table, toast, act, current,
       ${field('watchName', '名称', `<input required minlength="3" maxlength="41" placeholder="order-alerts" value="${esc(w.name)}" ${editing ? 'readonly' : ''}>`)}
       <div class="grid2">${field('watchSource', '接收来源', select(Object.entries(sources), w.source))}${field('watchBot', '目标 Bot', select(available, w.bot))}</div>
       ${field('watchAction', '处置', select(Object.entries(actions), w.action))}
-      ${field('watchTemplate', '指令模板（派工时必填）', `<input maxlength="2000" placeholder="处理告警：{{alertname}}" value="${esc(w.template)}">`)}
+      ${field('watchTemplate', '需求模板（生成需求时必填）', `<input maxlength="2000" placeholder="处理告警：{{alertname}}" value="${esc(w.template)}">`)}
       <div class="grid2">${field('watchLevel', '最高信任等级', select([0,1,2,3,4].map(n => [n, 'L' + n]), w.maxLevel))}
       ${field('watchSeverity', '最低级别', select([['','不限'], ...['info','warning','error','critical'].map(s => [s,s])], w.match?.minSeverity || '').replace(' required', ' '))}</div>
-      <div class="grid2">${field('watchDedup', '去重窗口（秒）', numbers(w.dedupSeconds, 60, 86400))}${field('watchPerHour', '每小时最多派工', numbers(w.maxPerHour, 1, 60))}</div>
+      <div class="grid2">${field('watchDedup', '去重窗口（秒）', numbers(w.dedupSeconds, 60, 86400))}${field('watchPerHour', '每小时最多生成需求', numbers(w.maxPerHour, 1, 60))}</div>
       <button class="primary" id="${editing ? 'saveWatch' : 'createWatch'}">${editing ? '保存更改' : '创建规则'}</button></fieldset></form>`;
   }
   const ruleInput = w => Object.fromEntries(Object.keys(defaults).map(k => [k, w[k]]));

@@ -363,3 +363,11 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--text-2)
 .plan-entry h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 18px 0 2px; padding-top: 14px; border-top: 1px solid var(--line); }
 .plan-entry h3 + .hint { margin: 0 0 4px; }
 @media (max-width: 720px) { .plan-open { grid-template-columns: 1fr; } }
+
+/* ---------- 下发任务 / 我的需求（intake.js） ---------- */
+.intake textarea { width: 100%; }
+.intake .query { align-items: center; margin-bottom: 24px; }
+.intake-files, .intake-verdicts { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+.intake-files li, .intake-verdicts li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.intake-scope { margin: 8px 0; }
+.intake-tools label { display: inline-flex; align-items: center; gap: 6px; }

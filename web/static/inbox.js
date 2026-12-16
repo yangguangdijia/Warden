@@ -3,6 +3,8 @@ export function registerInbox({route, api, esc, fmt, tag, toast, current, user, 
   const KIND = {
     plan: ['方案审阅', 'info'], approval: ['审批', 'warn'], memory: ['记忆候选', ''], receipt: ['执行回执', 'bad'],
   };
+  const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
+  const PRIORITY_TAG = { urgent: ['紧急', 'bad'], high: ['高', 'warn'] };
   const APPROVAL_KIND = { bot_application: 'Bot 申请', charter_change: 'Charter 变更', tool: '工具调用' };
   const RISK = { read: ['只读', ''], change: ['变更', 'warn'], high: ['高危', 'bad'] };
   const riskTag = (r) => r && RISK[r] ? `<span class="tag ${RISK[r][1]}">${RISK[r][0]}</span>` : '<span class="muted">—</span>';
@@ -28,7 +30,7 @@ export function registerInbox({route, api, esc, fmt, tag, toast, current, user, 
       if (d.reviewerId && d.reviewerId !== me.id) continue;
       if (p.requestedBy === me.id) continue;
       items.push({ key: 'plan:' + p.planId, type: 'plan', title: d.input || d.target || '未命名方案', sub: `修订 ${p.revision}${d.target ? ' · 目标 ' + d.target : ''}${d.environment ? ' · ' + d.environment : ''}`,
-        bot: botName.get(d.botId) || byName(d.bot) || '—', since: null, expires: p.expiresAt, risk: /prod|生产/i.test(d.environment || '') ? 'high' : 'change', data: p });
+        bot: botName.get(d.botId) || byName(d.bot) || '—', since: null, expires: p.expiresAt, priority: d.priority, due: d.dueAt, risk: /prod|生产/i.test(d.environment || '') ? 'high' : 'change', data: p });
     }
     for (const a of value(approvals, 'approvals')) {
       const s = a.summary || {};
@@ -42,9 +44,12 @@ export function registerInbox({route, api, esc, fmt, tag, toast, current, user, 
     }
     for (const t of [...value(failed, 'tasks'), ...value(human, 'tasks')]) {
       items.push({ key: 'receipt:' + t.id, type: 'receipt', title: t.title, sub: t.status === 'failed' ? '执行失败' : '结果不确定，需要人工确认', bot: byName(t.bot) || '—', since: t.updated_at || t.created_at,
-        risk: null, status: t.status, data: t });
+        risk: null, status: t.status, priority: t.priority, due: t.due_at, data: t });
     }
-    items.sort((x, y) => (new Date(x.since || 0)) - (new Date(y.since || 0)));
+    // 优先级（紧急→低）→ 截止时间（早→晚，无截止排后）→ 等待时长（久→新）。
+    const due = (x) => x.due ? new Date(x.due).getTime() : Infinity;
+    items.sort((x, y) => (PRIORITY_RANK[x.priority] ?? 2) - (PRIORITY_RANK[y.priority] ?? 2) || (due(x) - due(y) || 0) ||
+      (new Date(x.since || 0)) - (new Date(y.since || 0)));
     const errors = [plans, approvals, memory, failed].filter(r => r.status === 'rejected' && r.reason?.status !== 403).length;
     return { items, errors };
   }
@@ -71,7 +76,7 @@ export function registerInbox({route, api, esc, fmt, tag, toast, current, user, 
           ${list.length ? `<div class="inbox-head" aria-hidden="true"><span>类型</span><span>事项</span><span>来源 Bot</span><span>等待 / 时限</span><span>风险</span></div>
           <ul class="inbox-items" role="listbox" aria-label="待办事项">${list.map(x => `<li class="inbox-item" role="option" tabindex="0" data-key="${esc(x.key)}" aria-selected="${x.key === selected}">
             <span class="c-kind"><span class="tag ${KIND[x.type][1]}">${KIND[x.type][0]}</span></span>
-            <span class="c-main"><span class="title" title="${esc(x.title)}">${esc(x.title)}</span><span class="sub">${esc(x.sub || '')}</span></span>
+            <span class="c-main"><span class="title" title="${esc(x.title)}">${PRIORITY_TAG[x.priority] ? `<span class="tag ${PRIORITY_TAG[x.priority][1]}">${PRIORITY_TAG[x.priority][0]}</span> ` : ''}${esc(x.title)}</span><span class="sub">${esc(x.sub || '')}${x.due ? ' · 截止 ' + esc(fmt.time(x.due)) : ''}</span></span>
             <span class="cell c-bot" title="${esc(x.bot)}">${esc(x.bot)}</span>
             <span class="cell c-wait${x.since ? '' : ' soon'}" title="${x.expires ? '到期 ' + esc(fmt.time(x.expires)) : ''}">${x.since ? esc(waited(x.since)) : x.expires ? '剩 ' + esc(left(x.expires)) : '—'}</span>
             <span class="c-risk">${x.type === 'receipt' ? tag(x.status) : riskTag(x.risk)}</span></li>`).join('')}</ul>`
