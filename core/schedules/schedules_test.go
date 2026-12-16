@@ -37,13 +37,30 @@ func TestDispatchGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// C4: a due schedule generates exactly one requirement (concurrent ticks coalesce) on
+	// behalf of the rule creator and never enqueues a task directly.
 	list, err := svc.List(ctx, user)
-	if err != nil || len(list) != 1 || list[0].LastTask != "" || !list[0].Enabled || list[0].Reason == "" {
-		t.Fatalf("blocked dispatch: %+v %v", list, err)
+	if err != nil || len(list) != 1 || list[0].LastTask != "" || list[0].LastPlan == "" || !list[0].Enabled || list[0].Reason == "" {
+		t.Fatalf("request generation: %+v %v", list, err)
 	}
-	var audits int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='schedule.dispatch.blocked' AND target=$1 AND detail->>'code'='direct_dispatch_blocked'`, "schedule:"+id).Scan(&audits); err != nil || audits != 1 {
-		t.Fatalf("blocked audits: %d %v", audits, err)
+	var audits, requests, notes int
+	var requester, kind, status string
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM audit_log WHERE action='schedule.request.create' AND target=$1),
+		(SELECT count(*) FROM plan_requests), (SELECT count(*) FROM notifications WHERE user_id=$2 AND kind='plan')`, "schedule:"+id, user).Scan(&audits, &requests, &notes); err != nil || audits != 1 || requests != 1 || notes != 1 {
+		t.Fatalf("audits=%d requests=%d notes=%d %v", audits, requests, notes, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT req.requested_by::text, req.source->>'kind', rev.intake_status FROM plan_requests req
+		JOIN plan_revisions rev ON rev.plan_id=req.plan_id WHERE req.plan_id=$1`, list[0].LastPlan).Scan(&requester, &kind, &status); err != nil ||
+		requester != user || kind != "schedule" || status != "needs_clarification" {
+		t.Fatalf("request: %s %s %s %v", requester, kind, status, err)
+	}
+	// The next slot creates a new requirement (distinct idempotency key per slot).
+	due()
+	if err := svc.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM plan_requests`).Scan(&requests); err != nil || requests != 2 {
+		t.Fatalf("second slot: %d %v", requests, err)
 	}
 	exec(`UPDATE users SET team='elsewhere' WHERE id=$1`, user)
 	due()

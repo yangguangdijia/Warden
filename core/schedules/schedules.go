@@ -160,7 +160,7 @@ func generateRequest(ctx context.Context, tx pgx.Tx, id, uid, user, bot, instruc
 	plan, err := plans.SubmitTx(ctx, sp, actor, plans.Submission{
 		Details:        plans.Details{Input: instruction},
 		Bot:            bot,
-		IdempotencyKey: "schedule:" + id + ":" + strconv.FormatInt(slot.Unix(), 10),
+		IdempotencyKey: "schedule:" + id + ":" + strconv.FormatInt(slot.UnixMicro(), 10),
 		Source:         &plans.Source{Kind: "schedule", Ref: id, Label: "周期任务"},
 	})
 	if err != nil {
