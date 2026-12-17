@@ -128,3 +128,22 @@ func truncateRunes(s string, n int) string {
 	}
 	return string([]rune(s)[:n])
 }
+
+// RecheckPreset validates a rule's preset against the Bot's Charter at the moment a requirement is
+// generated: the Charter may have changed since the rule was saved. A preset that no longer fits is
+// dropped, so the requirement stops at needs_clarification, and the returned reason tells the rule
+// creator why. Database errors are returned as errors.
+func RecheckPreset(ctx context.Context, q Querier, botID string, preset *Preset) (*Preset, string, error) {
+	if preset == nil {
+		return nil, "", nil
+	}
+	err := CheckPresetForBot(ctx, q, botID, preset)
+	if err == nil {
+		return preset, "", nil
+	}
+	var he *httpx.Error
+	if errors.As(err, &he) && he.Status < 500 {
+		return nil, "预设工具不符合 Bot 当前 Charter（" + he.Message + "），需求已退回待补充", nil
+	}
+	return nil, "", err
+}

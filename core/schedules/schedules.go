@@ -147,7 +147,7 @@ func (s Service) Tick(ctx context.Context) error {
 			// C4: a due schedule never enqueues a task. It generates a requirement on behalf of
 			// the rule creator, which then goes through normal plan review and grant issuance.
 			// With a preset it enters review directly; without one it waits for the creator.
-			plan, perr := generateRequest(ctx, tx, id, uid, user, bot, in, next, preset)
+			plan, rejected, perr := generateRequest(ctx, tx, id, uid, user, bot, in, next, preset)
 			if perr != nil {
 				reason := "生成需求失败：" + errMessage(perr)
 				if _, err = tx.Exec(ctx, `UPDATE schedules SET last_reason=$2,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, tasks.Clip(reason, 200)); err != nil {
@@ -155,11 +155,16 @@ func (s Service) Tick(ctx context.Context) error {
 				}
 				return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.request.failed", Target: "schedule:" + id, Detail: map[string]any{"reason": reason}})
 			}
-			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_plan=$2,last_reason=$3,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, plan.PlanID, requestedReason(plan.Status)); err != nil {
+			reason := requestedReason(plan.Status)
+			detail := map[string]any{"planId": plan.PlanID, "revision": plan.Revision, "status": plan.Status}
+			if rejected != "" {
+				reason, detail["presetRejected"] = rejected, rejected
+			}
+			if _, err = tx.Exec(ctx, `UPDATE schedules SET last_plan=$2,last_reason=$3,next_at=clock_timestamp()+make_interval(mins=>minutes) WHERE id=$1`, id, plan.PlanID, tasks.Clip(reason, 200)); err != nil {
 				return err
 			}
 			return audit.Append(ctx, tx, audit.Entry{Actor: "system:scheduler", OnBehalfOf: user, Action: "schedule.request.create", Target: "schedule:" + id,
-				Detail: map[string]any{"planId": plan.PlanID, "revision": plan.Revision, "status": plan.Status}})
+				Detail: detail})
 		})
 		if err != nil {
 			return err
@@ -181,12 +186,18 @@ func requestedReason(status string) string {
 
 // generateRequest submits the schedule's instruction as a requirement inside a savepoint, so a
 // rejected submission (Bot no longer visible, reviewer missing...) never aborts the tick.
-func generateRequest(ctx context.Context, tx pgx.Tx, id, uid, user, bot, instruction string, slot time.Time, preset *plans.Preset) (*plans.Plan, error) {
+// The preset is checked again against the Bot's current Charter; one that no longer fits is dropped
+// (the requirement waits for the creator) and the returned reason says why.
+func generateRequest(ctx context.Context, tx pgx.Tx, id, uid, user, bot, instruction string, slot time.Time, preset *plans.Preset) (*plans.Plan, string, error) {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer sp.Rollback(ctx)
+	preset, rejected, err := plans.RecheckPreset(ctx, sp, bot, preset)
+	if err != nil {
+		return nil, "", err
+	}
 	actor := &bots.User{ID: uid, Username: user}
 	submission := plans.Submission{
 		Details:        plans.Details{Input: instruction},
@@ -197,17 +208,19 @@ func generateRequest(ctx context.Context, tx pgx.Tx, id, uid, user, bot, instruc
 	preset.Apply(&submission)
 	plan, err := plans.SubmitTx(ctx, sp, actor, submission)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	link := fmt.Sprintf("/api/v3/plans/%s?revision=%d", plan.PlanID, plan.Revision)
-	title := "周期任务已生成需求，请补全后提交评审"
-	if plan.Status != "needs_clarification" {
+	title, body := "周期任务已生成需求，请补全后提交评审", instruction
+	if rejected != "" {
+		title, body = "周期任务的预设已失效，需求退回待补充", rejected+"。"+instruction
+	} else if plan.Status != "needs_clarification" {
 		title = "周期任务已按预设生成需求，等待评审"
 	}
-	if err := inbox.Add(ctx, sp, uid, "plan", title, tasks.Clip(instruction, 120), link); err != nil {
-		return nil, err
+	if err := inbox.Add(ctx, sp, uid, "plan", title, tasks.Clip(body, 120), link); err != nil {
+		return nil, "", err
 	}
-	return plan, sp.Commit(ctx)
+	return plan, rejected, sp.Commit(ctx)
 }
 
 func errMessage(err error) string {

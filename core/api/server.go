@@ -571,6 +571,10 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 		return err
 	}
 	ctx, id := r.Context(), r.PathValue("id")
+	// A user who cannot see the task gets 404, as on the intervention endpoints.
+	if err := s.canSeeTask(ctx, u, id); err != nil {
+		return err
+	}
 	t, err := s.loadForIntervention(ctx, s.pool, id, false)
 	if err != nil {
 		return err

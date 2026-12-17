@@ -111,7 +111,7 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 		case "task":
 			// C4: a watch rule never enqueues a task. It generates a requirement on behalf of the
 			// rule creator; the signal content is shown to reviewers but never read as intent.
-			plan, perr := s.generateRequest(ctx, tx, rc, prev.id, p)
+			plan, rejected, perr := s.generateRequest(ctx, tx, rc, prev.id, p)
 			if perr != nil {
 				reason := "生成需求失败：" + errMessage(perr)
 				if err := set("blocked", tasks.Clip(reason, 200), ""); err != nil {
@@ -121,7 +121,9 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 					Detail: map[string]any{"watch": rc.watchID, "bot": rc.botName, "reason": reason}})
 			}
 			reason := "已生成需求，等待补全后评审"
-			if plan.Status != "needs_clarification" {
+			if rejected != "" {
+				reason = rejected
+			} else if plan.Status != "needs_clarification" {
 				reason = "已按预设生成需求，等待评审"
 			}
 			if err := set("requested", reason, ""); err != nil {
@@ -132,7 +134,7 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 				return err
 			}
 			return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.request.create", Target: "signal:" + prev.id,
-				Detail: map[string]any{"watch": rc.watchID, "bot": rc.botName, "planId": plan.PlanID, "status": plan.Status, "severity": p.severity}})
+				Detail: map[string]any{"watch": rc.watchID, "bot": rc.botName, "planId": plan.PlanID, "status": plan.Status, "severity": p.severity, "presetRejected": rejected}})
 		}
 		return nil
 	})
@@ -147,10 +149,10 @@ var placeholder = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}`)
 // generateRequest submits a requirement for a signal inside a savepoint (so a rejected
 // submission never aborts signal processing). Input carries the rendered template plus the
 // signal for reviewers; IntentInput is the template with every placeholder removed.
-func (s *Service) generateRequest(ctx context.Context, tx pgx.Tx, rc ruleCtx, signalID string, p parsed) (*plans.Plan, error) {
+func (s *Service) generateRequest(ctx context.Context, tx pgx.Tx, rc ruleCtx, signalID string, p parsed) (*plans.Plan, string, error) {
 	var username string
 	if err := tx.QueryRow(ctx, `SELECT username FROM users WHERE id=$1 AND NOT disabled`, rc.ownerID).Scan(&username); err != nil {
-		return nil, httpx.Errf(409, "owner_unavailable", "规则创建者不可用")
+		return nil, "", httpx.Errf(409, "owner_unavailable", "规则创建者不可用")
 	}
 	rendered := placeholder.ReplaceAllStringFunc(rc.template, func(m string) string {
 		return p.labels[placeholder.FindStringSubmatch(m)[1]]
@@ -166,9 +168,15 @@ func (s *Service) generateRequest(ctx context.Context, tx pgx.Tx, rc ruleCtx, si
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer sp.Rollback(ctx)
+	// The preset is checked again against the Bot's current Charter; one that no longer fits is
+	// dropped and the requirement waits for the rule creator.
+	preset, rejected, err := plans.RecheckPreset(ctx, sp, rc.botID, rc.preset)
+	if err != nil {
+		return nil, "", err
+	}
 	submission := plans.Submission{
 		Details:        plans.Details{Input: input},
 		Bot:            rc.botID,
@@ -177,20 +185,22 @@ func (s *Service) generateRequest(ctx context.Context, tx pgx.Tx, rc ruleCtx, si
 		IntentInput:    intent,
 	}
 	// The preset comes from the rule owner, never from the signal: label values cannot widen it.
-	rc.preset.Apply(&submission)
+	preset.Apply(&submission)
 	plan, err := plans.SubmitTx(ctx, sp, &bots.User{ID: rc.ownerID, Username: username}, submission)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	link := fmt.Sprintf("/api/v3/plans/%s?revision=%d", plan.PlanID, plan.Revision)
-	title := "值守告警已生成需求，请补全后提交评审"
-	if plan.Status != "needs_clarification" {
+	title, body := "值守告警已生成需求，请补全后提交评审", p.title
+	if rejected != "" {
+		title, body = "值守规则的预设已失效，需求退回待补充", rejected+"。"+p.title
+	} else if plan.Status != "needs_clarification" {
 		title = "值守告警已按预设生成需求，等待评审"
 	}
-	if err := inbox.Add(ctx, sp, rc.ownerID, "plan", title, tasks.Clip(p.title, 120), link); err != nil {
-		return nil, err
+	if err := inbox.Add(ctx, sp, rc.ownerID, "plan", title, tasks.Clip(body, 120), link); err != nil {
+		return nil, "", err
 	}
-	return plan, sp.Commit(ctx)
+	return plan, rejected, sp.Commit(ctx)
 }
 
 func errMessage(err error) string {

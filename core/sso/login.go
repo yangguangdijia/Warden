@@ -474,7 +474,7 @@ func syncRights(ctx context.Context, tx pgx.Tx, userID string, groups []string) 
 			primary = next[0].Team
 		}
 	}
-	if err := users.SetMemberships(ctx, tx, userID, next); err != nil {
+	if err := users.SetMemberships(ctx, tx, "system:sso", userID, next); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE user_teams SET source=$3 WHERE user_id=$1 AND team=ANY($2::text[])`, userID, teamsOf(filterSource(next, "sso")), "sso"); err != nil {

@@ -188,7 +188,10 @@ func primaryOf(ms []Membership, want string) string {
 
 // SetMemberships replaces an account's memberships inside tx. Rows kept from
 // SSO keep their source; new rows take the source given on the membership.
-func SetMemberships(ctx context.Context, tx pgx.Tx, userID string, ms []Membership) error {
+// When the account leaves its primary team, the primary team moves to one of
+// the remaining teams (the first by name), or is cleared when none is left;
+// the change is audited under actor.
+func SetMemberships(ctx context.Context, tx pgx.Tx, actor, userID string, ms []Membership) error {
 	if err := ManageMemberships(ctx, tx); err != nil {
 		return err
 	}
@@ -200,8 +203,28 @@ func SetMemberships(ctx context.Context, tx pgx.Tx, userID string, ms []Membersh
 			return err
 		}
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM user_teams WHERE user_id=$1 AND NOT (team = ANY($2::text[]))`, userID, teams)
-	return err
+	if _, err := tx.Exec(ctx, `DELETE FROM user_teams WHERE user_id=$1 AND NOT (team = ANY($2::text[]))`, userID, teams); err != nil {
+		return err
+	}
+	return reassignPrimary(ctx, tx, actor, userID)
+}
+
+// reassignPrimary keeps users.team pointing at a team the account still belongs to.
+func reassignPrimary(ctx context.Context, tx pgx.Tx, actor, userID string) error {
+	var from, to string
+	err := tx.QueryRow(ctx, `SELECT u.team, coalesce((SELECT ut.team FROM user_teams ut WHERE ut.user_id=u.id ORDER BY ut.team LIMIT 1),'')
+		FROM users u WHERE u.id=$1 AND u.team<>'' AND NOT EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=u.team)`, userID).Scan(&from, &to)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET team=$2, updated_at=now() WHERE id=$1`, userID, to); err != nil {
+		return err
+	}
+	return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "user.primary_team.reassign", Target: "user:" + userID,
+		Detail: map[string]any{"from": from, "to": to}})
 }
 
 // ManageMemberships tells the users.team compatibility trigger that this
@@ -401,7 +424,7 @@ func (s Service) Create(ctx context.Context, actor string, spec Spec) (*Account,
 		if err != nil {
 			return err
 		}
-		if err := SetMemberships(ctx, tx, a.ID, ms); err != nil {
+		if err := SetMemberships(ctx, tx, actor, a.ID, ms); err != nil {
 			return err
 		}
 		a.Teams = ms
@@ -467,7 +490,7 @@ func (s Service) Update(ctx context.Context, actorID, actor, id string, spec Spe
 		if err != nil {
 			return err
 		}
-		if err := SetMemberships(ctx, tx, cur.ID, ms); err != nil {
+		if err := SetMemberships(ctx, tx, actor, cur.ID, ms); err != nil {
 			return err
 		}
 		losesAdmin := slices.Contains(cur.Roles, "admin") && !slices.Contains(roles, "admin")
@@ -663,7 +686,7 @@ func (s Service) UpsertCLI(ctx context.Context, username, display, password, tea
 		if team != "" {
 			ms = []Membership{{Team: team, Lead: slices.Contains(roles, "lead"), Source: "manual"}}
 		}
-		if err := SetMemberships(ctx, tx, id, ms); err != nil {
+		if err := SetMemberships(ctx, tx, "system:cli", id, ms); err != nil {
 			return err
 		}
 		return audit.Append(ctx, tx, audit.Entry{Actor: "system:cli", Action: map[bool]string{true: "user.replace", false: "user.create"}[replaced],
