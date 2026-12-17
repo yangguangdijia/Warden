@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -25,6 +26,60 @@ type Action struct {
 }
 
 type Handler func(context.Context, Action) error
+
+// Message is a normalized inbound text message from a trusted SDK long connection.
+type Message struct {
+	EventID, AppID, TenantKey, OpenID, ChatID, ChatType, MessageID, Text string
+	// MentionedBot is true when the message @-mentions a bot (the app itself in practice:
+	// Feishu only delivers group messages that mention the app unless granted otherwise).
+	MentionedBot bool
+}
+
+// MessageHandler receives normalized inbound messages.
+type MessageHandler func(context.Context, Message) error
+
+var mentionKey = regexp.MustCompile(`@_user_\d+`)
+
+// HandleMessage normalizes an im.message.receive_v1 event and passes text messages from users
+// to h. Non-text messages and messages sent by bots are ignored.
+func (a *Adapter) HandleMessage(ctx context.Context, e *im.P2MessageReceiveV1, h MessageHandler) error {
+	if a == nil || h == nil || e == nil || e.EventV2Base == nil || e.EventV2Base.Header == nil || e.Event == nil || e.Event.Message == nil || e.Event.Sender == nil || e.Event.Sender.SenderId == nil {
+		return ErrInvalid
+	}
+	hd, msg, sender := e.EventV2Base.Header, e.Event.Message, e.Event.Sender
+	str := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	if hd.EventType != "im.message.receive_v1" || hd.AppID != a.appID || blank(hd.EventID) || blank(hd.TenantKey) {
+		return ErrInvalid
+	}
+	if str(sender.SenderType) != "user" || str(msg.MessageType) != "text" {
+		return nil
+	}
+	if sender.TenantKey != nil && *sender.TenantKey != hd.TenantKey {
+		return ErrInvalid
+	}
+	var content struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(str(msg.Content)), &content); err != nil {
+		return nil
+	}
+	m := Message{EventID: hd.EventID, AppID: hd.AppID, TenantKey: hd.TenantKey, OpenID: str(sender.SenderId.OpenId), ChatID: str(msg.ChatId),
+		ChatType: str(msg.ChatType), MessageID: str(msg.MessageId), Text: strings.TrimSpace(mentionKey.ReplaceAllString(content.Text, ""))}
+	for _, mention := range msg.Mentions {
+		if mention != nil && (str(mention.MentionedType) == "bot" || (mention.Id != nil && str(mention.Id.OpenId) == "" && str(mention.Id.UserId) == "")) {
+			m.MentionedBot = true
+		}
+	}
+	if blank(m.OpenID) || blank(m.ChatID) || blank(m.MessageID) {
+		return ErrInvalid
+	}
+	return h(ctx, m)
+}
 
 type messageClient interface {
 	Create(context.Context, *im.CreateMessageReq, ...larkcore.RequestOptionFunc) (*im.CreateMessageResp, error)

@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -52,24 +53,27 @@ type RuleInput struct {
 	DedupSeconds                        int   `json:"dedupSeconds,omitempty"`
 	MaxPerHour                          int   `json:"maxPerHour,omitempty"`
 	Enabled                             *bool `json:"enabled,omitempty"`
+	// Preset fixes tools and targets for action=task; such requirements go straight to review.
+	Preset *plans.Preset `json:"preset,omitempty"`
 }
 
 type Rule struct {
-	OwnerID      string    `json:"ownerId"`
-	BotID        string    `json:"botId"`
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	Bot          string    `json:"bot"`
-	Source       string    `json:"source"`
-	Action       string    `json:"action"`
-	Template     string    `json:"template"`
-	Match        Match     `json:"match"`
-	MaxLevel     int       `json:"maxLevel"`
-	DedupSeconds int       `json:"dedupSeconds"`
-	MaxPerHour   int       `json:"maxPerHour"`
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	OwnerID      string        `json:"ownerId"`
+	BotID        string        `json:"botId"`
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	Bot          string        `json:"bot"`
+	Source       string        `json:"source"`
+	Action       string        `json:"action"`
+	Template     string        `json:"template"`
+	Match        Match         `json:"match"`
+	MaxLevel     int           `json:"maxLevel"`
+	DedupSeconds int           `json:"dedupSeconds"`
+	MaxPerHour   int           `json:"maxPerHour"`
+	Enabled      bool          `json:"enabled"`
+	CreatedAt    time.Time     `json:"createdAt"`
+	UpdatedAt    time.Time     `json:"updatedAt"`
+	Preset       *plans.Preset `json:"preset"`
 }
 
 type Signal struct {
@@ -236,9 +240,16 @@ func (s *Service) Create(ctx context.Context, u *bots.User, in RuleInput) (*Rule
 	if err := valid(in); err != nil {
 		return nil, "", err
 	}
+	preset, err := plans.NormalizePreset(in.Preset)
+	if err != nil {
+		return nil, "", err
+	}
 	var botID string
 	if err := s.Pool.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.name=$4 AND `+visibleBot, append(vis(u), in.Bot)...).Scan(&botID); err != nil {
 		return nil, "", httpx.Errf(http.StatusBadRequest, "bot_not_found", "Bot %s 不存在或你无权使用", in.Bot)
+	}
+	if preset, err = taskPreset(ctx, s.Pool, in.Action, botID, preset); err != nil {
+		return nil, "", err
 	}
 	tok, hashed := token()
 	enabled := true
@@ -246,12 +257,12 @@ func (s *Service) Create(ctx context.Context, u *bots.User, in RuleInput) (*Rule
 		enabled = *in.Enabled
 	}
 	var r Rule
-	err := s.Pool.QueryRow(ctx, `INSERT INTO watches(name, owner_id, bot_id, enabled, source, token_hash, match, action, template, max_level, dedup_seconds, max_per_hour)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		RETURNING id::text, name, source, action, template, match, max_level, dedup_seconds, max_per_hour, enabled, created_at, updated_at`,
+	err = s.Pool.QueryRow(ctx, `INSERT INTO watches(name, owner_id, bot_id, enabled, source, token_hash, match, action, template, max_level, dedup_seconds, max_per_hour, preset)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING id::text, name, source, action, template, match, max_level, dedup_seconds, max_per_hour, enabled, created_at, updated_at, preset`,
 		in.Name, u.ID, botID, enabled, in.Source, hashed, in.Match, in.Action, strings.TrimSpace(in.Template),
-		level(in.MaxLevel), orDefault(in.DedupSeconds, DefaultDedup), orDefault(in.MaxPerHour, DefaultPerHr)).
-		Scan(&r.ID, &r.Name, &r.Source, &r.Action, &r.Template, &r.Match, &r.MaxLevel, &r.DedupSeconds, &r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt)
+		level(in.MaxLevel), orDefault(in.DedupSeconds, DefaultDedup), orDefault(in.MaxPerHour, DefaultPerHr), preset).
+		Scan(&r.ID, &r.Name, &r.Source, &r.Action, &r.Template, &r.Match, &r.MaxLevel, &r.DedupSeconds, &r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt, &r.Preset)
 	if err != nil {
 		if strings.Contains(err.Error(), "watches_name_key") {
 			return nil, "", httpx.Errf(http.StatusBadRequest, "invalid_rule", "规则名称 %s 已被使用", in.Name)
@@ -260,7 +271,7 @@ func (s *Service) Create(ctx context.Context, u *bots.User, in RuleInput) (*Rule
 	}
 	r.Bot, r.BotID, r.OwnerID = in.Bot, botID, u.ID
 	_ = audit.Record(ctx, s.Pool, audit.Entry{Actor: "user:" + u.Username, Action: "watch.create", Target: "watch:" + r.ID,
-		Detail: map[string]any{"name": r.Name, "bot": in.Bot, "source": r.Source, "action": r.Action}})
+		Detail: map[string]any{"name": r.Name, "bot": in.Bot, "source": r.Source, "action": r.Action, "preset": preset != nil}})
 	return &r, tok, nil
 }
 
@@ -268,10 +279,10 @@ func (s *Service) Create(ctx context.Context, u *bots.User, in RuleInput) (*Rule
 func (s *Service) Get(ctx context.Context, u *bots.User, id string) (*Rule, error) {
 	var r Rule
 	err := s.Pool.QueryRow(ctx, `SELECT w.id::text, w.name, w.owner_id::text, w.bot_id::text, b.name, w.source, w.action, w.template, w.match, w.max_level, w.dedup_seconds,
-		w.max_per_hour, w.enabled, w.created_at, w.updated_at
+		w.max_per_hour, w.enabled, w.created_at, w.updated_at, w.preset
 		FROM watches w JOIN bots b ON b.id=w.bot_id
 		WHERE w.id::text=$3 AND `+visibleRule, append(ruleVis(u), id)...).
-		Scan(&r.ID, &r.Name, &r.OwnerID, &r.BotID, &r.Bot, &r.Source, &r.Action, &r.Template, &r.Match, &r.MaxLevel, &r.DedupSeconds, &r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt)
+		Scan(&r.ID, &r.Name, &r.OwnerID, &r.BotID, &r.Bot, &r.Source, &r.Action, &r.Template, &r.Match, &r.MaxLevel, &r.DedupSeconds, &r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt, &r.Preset)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(http.StatusNotFound, "watch_not_found", "值守规则不存在")
 	}
@@ -292,24 +303,40 @@ func (s *Service) Update(ctx context.Context, u *bots.User, id string, in RuleIn
 	if err := valid(in); err != nil {
 		return nil, err
 	}
+	preset, err := plans.NormalizePreset(in.Preset)
+	if err != nil {
+		return nil, err
+	}
 	var botID string
 	if err := s.Pool.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.name=$4 AND `+visibleBot, append(vis(u), in.Bot)...).Scan(&botID); err != nil {
 		return nil, httpx.Errf(http.StatusBadRequest, "bot_not_found", "Bot %s 不存在或你无权使用", in.Bot)
+	}
+	if preset, err = taskPreset(ctx, s.Pool, in.Action, botID, preset); err != nil {
+		return nil, err
 	}
 	enabled := old.Enabled
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
 	_, err = s.Pool.Exec(ctx, `UPDATE watches SET bot_id=$2, enabled=$3, source=$4, match=$5, action=$6, template=$7,
-		max_level=$8, dedup_seconds=$9, max_per_hour=$10, updated_at=now() WHERE id=$1`,
+		max_level=$8, dedup_seconds=$9, max_per_hour=$10, preset=$11, updated_at=now() WHERE id=$1`,
 		id, botID, enabled, in.Source, in.Match, in.Action, strings.TrimSpace(in.Template),
-		level(in.MaxLevel), orDefault(in.DedupSeconds, DefaultDedup), orDefault(in.MaxPerHour, DefaultPerHr))
+		level(in.MaxLevel), orDefault(in.DedupSeconds, DefaultDedup), orDefault(in.MaxPerHour, DefaultPerHr), preset)
 	if err != nil {
 		return nil, err
 	}
 	_ = audit.Record(ctx, s.Pool, audit.Entry{Actor: "user:" + u.Username, Action: "watch.update", Target: "watch:" + id,
-		Detail: map[string]any{"bot": in.Bot, "source": in.Source, "action": in.Action, "enabled": enabled}})
+		Detail: map[string]any{"bot": in.Bot, "source": in.Source, "action": in.Action, "enabled": enabled, "preset": preset != nil}})
 	return s.Get(ctx, u, id)
+}
+
+// taskPreset keeps a preset only for action=task (other actions never generate requirements)
+// and checks its tools against the Bot's Charter.
+func taskPreset(ctx context.Context, q plans.Querier, action, botID string, preset *plans.Preset) (*plans.Preset, error) {
+	if action != "task" || preset == nil {
+		return nil, nil
+	}
+	return preset, plans.CheckPresetForBot(ctx, q, botID, preset)
 }
 
 func (s *Service) ownerRule(ctx context.Context, u *bots.User, id string) (*Rule, error) {
@@ -338,7 +365,7 @@ func (s *Service) Rotate(ctx context.Context, u *bots.User, id string) (string, 
 
 func (s *Service) List(ctx context.Context, u *bots.User) ([]Rule, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT w.id::text, w.name, w.owner_id::text, w.bot_id::text, b.name, w.source, w.action, w.template, w.match, w.max_level, w.dedup_seconds,
-		w.max_per_hour, w.enabled, w.created_at, w.updated_at
+		w.max_per_hour, w.enabled, w.created_at, w.updated_at, w.preset
 		FROM watches w JOIN bots b ON b.id=w.bot_id
 		WHERE `+visibleRule+` ORDER BY w.created_at DESC`, ruleVis(u)...)
 	if err != nil {
@@ -349,7 +376,7 @@ func (s *Service) List(ctx context.Context, u *bots.User) ([]Rule, error) {
 	for rows.Next() {
 		var r Rule
 		if err := rows.Scan(&r.ID, &r.Name, &r.OwnerID, &r.BotID, &r.Bot, &r.Source, &r.Action, &r.Template, &r.Match, &r.MaxLevel, &r.DedupSeconds,
-			&r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.MaxPerHour, &r.Enabled, &r.CreatedAt, &r.UpdatedAt, &r.Preset); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

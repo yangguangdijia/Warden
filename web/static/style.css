@@ -391,3 +391,11 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--text-2)
 .rv-list > li:first-child { border-top: 0; }
 .rv-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; align-items: end; }
 .rv-form .rv-wide { grid-column: 1 / -1; }
+
+/* ---------- 下发任务 / 我的需求（intake.js） ---------- */
+.intake textarea { width: 100%; }
+.intake .query { align-items: center; margin-bottom: 24px; }
+.intake-files, .intake-verdicts { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+.intake-files li, .intake-verdicts li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.intake-scope { margin: 8px 0; }
+.intake-tools label { display: inline-flex; align-items: center; gap: 6px; }

@@ -17,6 +17,12 @@ type Details struct {
 	Input       string `json:"input"`
 	Target      string `json:"target"`
 	Environment string `json:"environment"`
+	// Requirement metadata (C7). All optional and omitted when empty, so digests of
+	// requirements submitted before migration 020 are unchanged.
+	Priority    string       `json:"priority,omitempty"`
+	DueAt       *time.Time   `json:"dueAt,omitempty"`
+	Links       []string     `json:"links,omitempty"`
+	Attachments []Attachment `json:"attachments,omitempty"`
 }
 
 type Submission struct {
@@ -25,6 +31,11 @@ type Submission struct {
 	TargetScope    *charter.Scope `json:"targetScope,omitempty"`
 	Bot            string         `json:"bot"`
 	IdempotencyKey string         `json:"idempotencyKey"`
+	// DraftID consumes an IM requirement draft owned by the submitter.
+	DraftID string `json:"draftId,omitempty"`
+	// Source and IntentInput are set by trusted server code only (schedules, watches).
+	Source      *Source `json:"-"`
+	IntentInput string  `json:"-"`
 }
 
 type Expected struct {
@@ -67,6 +78,10 @@ type Draft struct {
 	Questions     []string       `json:"questions"`
 	Steps         []string       `json:"steps"`
 	TargetScope   *charter.Scope `json:"targetScope,omitempty"`
+	Source        *Source        `json:"source,omitempty"`
+	// IntentInput is the trusted text change intent is read from when Input contains
+	// untrusted content (watch signals). Empty means Input itself is trusted.
+	IntentInput string `json:"intentInput,omitempty"`
 }
 
 type Review struct {
@@ -106,7 +121,7 @@ func (details *Details) normalize() error {
 		strings.ContainsRune(details.Input+details.Target+details.Environment, 0) {
 		return httpx.Errf(400, "invalid_request", "请填写 1–%d 字的需求；目标和环境分别不超过 256、128 字", tasks.MaxInput)
 	}
-	return nil
+	return details.normalizeMeta(time.Now())
 }
 
 func checkKey(key string) error {

@@ -11,6 +11,7 @@ import { registerInbox } from './inbox.js';
 import { registerModels } from './models.js';
 import { registerReviewers } from './reviewers.js';
 import { renderPlanVsActual } from './execution-plan.js';
+import { registerIntake } from './intake.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -55,7 +56,7 @@ const STATUS = {
   active: ['生效中', 'ok'], superseded: ['历史版本', ''], allow: ['放行', 'ok'], deny: ['拒绝', 'bad'], require_approval: ['需审批', 'warn'], propose: ['仅建议', 'info'],
   waiting: ['等待', 'warn'], skipped: ['跳过', ''],
   blocked: ['等待上游', 'warn'], busy: ['资源占用', 'warn'], ignored: ['已忽略', ''], deduplicated: ['已去重', ''],
-  rate_limited: ['已限流', 'warn'], digested: ['已入晨报', 'info'], notified: ['已通知', 'info'], dispatched: ['已派工', 'ok'],
+  rate_limited: ['已限流', 'warn'], digested: ['已入晨报', 'info'], notified: ['已通知', 'info'], dispatched: ['已派工', 'ok'], requested: ['已生成需求', 'info'],
   resolved: ['已恢复', 'ok'], dedup: ['已去重', ''],
 };
 const tag = (s) => { const [t, c] = Object.hasOwn(STATUS, s) ? STATUS[s] : [s, '']; return `<span class="tag ${c}">${esc(t)}</span>`; };
@@ -86,7 +87,7 @@ let countTodo = async () => 0;
 const hasRole = (...names) => (me?.roles || []).some(role => names.includes(role));
 // 侧栏分组：[分组, [[链接, 名称, 可见性]]]。可见性：admin 仅管理员；sec 管理员/安全/审计；inbox 显示未读数；todo 显示待办数。
 const NAV = [
-  ['工作台', [['#/inbox', '我的待办', 'todo'], ['#/admin', '总览'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
+  ['工作台', [['#/inbox', '我的待办', 'todo'], ['#/admin', '总览'], ['#/notifications', '通知', 'inbox'], ['#/requests/new', '下发任务'], ['#/requests', '我的需求'], ['#/apply', '申请 Bot']]],
   ['执行', [['#/console', '方案审阅'], ['#/admin/tasks', '任务'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/sandboxes', '沙箱']]],
   ['治理', [['#/admin/bots', 'Bot'], ['#/admin/approvals', '审批记录'], ['#/memory', '记忆'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停'],
     ['#/governance', '治理中心'], ['#/admin/watch', '值守规则'], ['#/reviewers', '评审与通知']]],
@@ -767,6 +768,7 @@ route('/admin/bots/:id', 'Bot 详情', async (v, id, params) => {
   const tabBar = `<nav class="tabs" aria-label="Bot 详情">${tabs.map(([key, label]) =>
     `<a href="${detailLink}?tab=${key}" ${key === tab ? 'class="active" aria-current="page"' : ''}>${label}</a>`).join('')}</nav>`;
   actions([
+    b.status === 'running' ? `<a class="button primary" href="#/requests/new?bot=${encodeURIComponent(b.name)}">给它下任务</a>` : '',
     b.status === 'running' ? `<button data-l="pause">暂停</button>` : '', ['paused', 'degraded'].includes(b.status) ? `<button data-l="resume">恢复</button>` : '',
     b.status !== 'retired' ? `<button data-l="retire">退役</button>` : '', `<button class="danger" id="estopBot">急停此 Bot</button>`,
   ].join(''));
@@ -922,6 +924,7 @@ registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 registerModels({route, api, esc, fmt, toast, current, table, go, user: () => me});
 registerReviewers({route, api, esc, fmt, toast, current, user: () => me});
+registerIntake({route, api, esc, fmt, table, toast, act, current, go});
 const inbox = registerInbox({route, api, esc, fmt, tag, toast, current, approvalBody, render: () => render(), user: () => me});
 countTodo = inbox.count;
 render();

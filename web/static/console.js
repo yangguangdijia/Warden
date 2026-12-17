@@ -33,23 +33,21 @@ export function registerConsole(shared) {
     const [{missions}, {bots}] = await Promise.all([api('/api/missions'), api('/api/bots')]);
     if (!current(v)) return;
     const $ = s => v.querySelector(s);
-    v.innerHTML = section('派发任务', `<label for="missionInput">任务说明</label><textarea id="missionInput" placeholder="描述要排查的问题或需要协作的任务"></textarea>
+    v.innerHTML = section('转为需求', `<p class="hint">任务须先作为需求提交评审、签发授权后才会执行。描述任务并选定 Bot 后，转到需求表单补全工具和目标范围。</p><label for="missionInput">任务说明</label><textarea id="missionInput" placeholder="描述要排查的问题或需要协作的任务"></textarea>
       <div class="query"><button id="matchBtn" disabled>自动匹配</button><div id="candidates" aria-live="polite">描述任务后匹配，或按执行顺序指定 Bot。</div></div>
       <fieldset><legend>指定 Bot</legend><div id="botChecks" class="checks">${bots.filter(b => b.status === 'running').map(b =>
         `<label><input type="checkbox" value="${esc(b.name)}"> ${esc(b.display_name || b.name)}（${esc(b.name)}）</label>`).join('') || '没有运行中的 Bot'}</div></fieldset>
-      <div class="checks"><label><input type="checkbox" id="relay"> 接力执行（后一项等待前一项完成）</label></div>
-      <div class="query"><button class="primary" id="dispatchBtn" disabled>派发</button><output id="order"></output></div>`) + section('我的任务网络', missionTable(missions));
+      <div class="query"><button class="primary" id="dispatchBtn" disabled>转为需求</button><output id="order"></output></div>`) + section('我的任务网络', missionTable(missions));
     const selected = new Set();
     let revision = 0, matched = [], sending = false;
     const recipients = () => selected.size ? [...selected] : matched.map(c => c.name);
     const sync = () => {
       const names = recipients(), input = $('#missionInput').value.trim();
       $('#matchBtn').disabled = sending || !input;
-      $('#dispatchBtn').disabled = sending || !input || !names.length || names.length > 8;
-      $('#order').textContent = names.length > 8 ? '一次最多派发 8 项任务' : names.join($('#relay').checked ? ' → ' : '、');
+      $('#dispatchBtn').disabled = !input || !names.length;
+      $('#order').textContent = !names.length ? '' : names.length > 1 ? `将交给「${names[0]}」；一份需求对应一个 Bot，其他 Bot 请另行提交。` : `将交给「${names[0]}」。`;
     };
     $('#missionInput').oninput = () => { revision++; matched = []; $('#candidates').textContent = '请重新匹配或指定 Bot。'; sync(); };
-    $('#relay').onchange = sync;
     $('#botChecks').onchange = ({target}) => { if (target.checked) selected.add(target.value); else selected.delete(target.value); sync(); };
     $('#matchBtn').onclick = act(async () => {
       const rev = ++revision, input = $('#missionInput').value.trim();
@@ -62,15 +60,11 @@ export function registerConsole(shared) {
         sync();
       } catch (e) { if (current(v) && rev === revision) $('#candidates').textContent = e.message; }
     });
-    $('#dispatchBtn').onclick = act(async () => {
-      const input = $('#missionInput').value.trim(), names = recipients(), relay = $('#relay').checked;
-      if (sending || !input || !names.length || !confirm('确认派发给 ' + names.join(relay ? ' → ' : '、') + '？')) return;
-      sending = true; sync();
-      try {
-        const {mission} = await api('/api/missions', {body: {input, relay, tasks: names.map(bot => ({bot}))}});
-        if (current(v) && validId(mission.id)) location.hash = '#/missions/' + mission.id;
-      } finally { sending = false; if (current(v)) sync(); }
-    });
+    $('#dispatchBtn').onclick = () => {
+      const input = $('#missionInput').value.trim(), [bot] = recipients();
+      if (!input || !bot) return;
+      location.hash = '#/requests/new?' + new URLSearchParams({bot, input}).toString();
+    };
   });
   route('/admin/missions', '任务网络', async v => {
     const {missions} = await api('/api/missions'); v.innerHTML = section('可见任务网络', missionTable(missions));

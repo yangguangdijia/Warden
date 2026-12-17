@@ -11,6 +11,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/watch"
 	"github.com/yangguangdijia/warden/internal/testdb"
 )
@@ -95,20 +96,32 @@ func TestTokenAndRuleValidation(t *testing.T) {
 
 func intp(n int) *int { return &n }
 
-func TestTaskDispatchBlockedAndIdempotent(t *testing.T) {
-	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task", Match: watch.Match{MinSeverity: "warning"}})
+// C4: a "task" rule no longer only writes a blocked audit; it generates a requirement on
+// behalf of the rule creator that goes through normal review. Still no task without a grant.
+func TestTaskRuleGeneratesRequestAndIsIdempotent(t *testing.T) {
+	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task", Template: "处理告警 {{alertname}}", Match: watch.Match{MinSeverity: "warning"}})
 	body := map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing"), alert("fp-2", "info", "order", "Noise", "firing")}}
 	res := e.hook(t, body)
-	if res.Received != 2 || len(res.Outcomes) != 2 || res.Outcomes[0].Status != "blocked" || res.Outcomes[0].TaskID != "" || res.Outcomes[1].Status != "ignored" {
+	if res.Received != 2 || len(res.Outcomes) != 2 || res.Outcomes[0].Status != "requested" || res.Outcomes[0].TaskID != "" || res.Outcomes[0].PlanID == "" || res.Outcomes[1].Status != "ignored" {
 		t.Fatalf("hook: %+v", res)
 	}
 	again := e.hook(t, map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing")}})
-	if len(again.Outcomes) != 1 || !again.Outcomes[0].Duplicate || again.Outcomes[0].Status != "blocked" || again.Outcomes[0].TaskID != "" {
+	if len(again.Outcomes) != 1 || !again.Outcomes[0].Duplicate || again.Outcomes[0].Status != "requested" || again.Outcomes[0].PlanID != res.Outcomes[0].PlanID {
 		t.Fatalf("replay: %+v", again)
 	}
-	var occurrences, taskCount, auditCount int
-	if err := e.pool.QueryRow(context.Background(), `SELECT occurrences,(SELECT count(*) FROM tasks),(SELECT count(*) FROM audit_log WHERE action='signal.dispatch.blocked' AND detail->>'code'='direct_dispatch_blocked') FROM signals WHERE id=$1`, res.Outcomes[0].SignalID).Scan(&occurrences, &taskCount, &auditCount); err != nil || occurrences != 2 || taskCount != 0 || auditCount != 1 {
-		t.Fatalf("blocked signal: occurrences=%d tasks=%d audits=%d err=%v", occurrences, taskCount, auditCount, err)
+	var occurrences, taskCount, plansCount, auditCount int
+	var requester, source, input, intent string
+	if err := e.pool.QueryRow(context.Background(), `SELECT occurrences,(SELECT count(*) FROM tasks),(SELECT count(*) FROM plan_requests),
+		(SELECT count(*) FROM audit_log WHERE action='signal.request.create')
+		FROM signals WHERE id=$1`, res.Outcomes[0].SignalID).Scan(&occurrences, &taskCount, &plansCount, &auditCount); err != nil || occurrences != 2 || taskCount != 0 || plansCount != 1 || auditCount != 1 {
+		t.Fatalf("signal: occurrences=%d tasks=%d plans=%d audits=%d err=%v", occurrences, taskCount, plansCount, auditCount, err)
+	}
+	if err := e.pool.QueryRow(context.Background(), `SELECT req.requested_by::text, req.source->>'kind', rev.draft->>'input', rev.draft->>'intentInput'
+		FROM plan_requests req JOIN plan_revisions rev ON rev.plan_id=req.plan_id WHERE req.plan_id=$1`, res.Outcomes[0].PlanID).Scan(&requester, &source, &input, &intent); err != nil {
+		t.Fatal(err)
+	}
+	if requester != e.ownerID || source != "watch" || !strings.Contains(input, "OrderApiDown") || strings.Contains(intent, "OrderApiDown") || intent != "处理告警" {
+		t.Fatalf("request: requester=%s source=%s input=%q intent=%q", requester, source, input, intent)
 	}
 }
 
@@ -167,5 +180,48 @@ func TestDisabledRuleRejects(t *testing.T) {
 	}
 	if _, err := e.svc.Hook(context.Background(), e.watchID, []byte(`{"id":"x"}`), e.token, ""); err == nil {
 		t.Fatal("disabled rule must reject like a wrong token")
+	}
+}
+
+// A task rule with preset tools and targets generates requirements that go straight to review;
+// the preset belongs to the rule owner and is kept only for action=task.
+func TestTaskRulePresetGoesToReview(t *testing.T) {
+	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}}
+	preset := &plans.Preset{Steps: []string{"k8s.read.pods"}, TargetScope: &scope, Environment: "测试", Target: "order-api"}
+	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task", Template: "处理告警 {{alertname}}", Preset: preset})
+	ctx := context.Background()
+	rule, err := e.svc.Get(ctx, e.owner, e.watchID)
+	if err != nil || rule.Preset == nil || rule.Preset.Target != "order-api" {
+		t.Fatalf("rule: %+v %v", rule, err)
+	}
+	res := e.hook(t, map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing")}})
+	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "requested" || res.Outcomes[0].PlanID == "" {
+		t.Fatalf("hook: %+v", res)
+	}
+	var status, steps, target, env string
+	var tasks int
+	if err := e.pool.QueryRow(ctx, `SELECT rev.intake_status, rev.draft->>'steps', rev.draft->>'target', rev.draft->>'environment', (SELECT count(*) FROM tasks)
+		FROM plan_revisions rev WHERE rev.plan_id=$1`, res.Outcomes[0].PlanID).Scan(&status, &steps, &target, &env, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	// The owner is also the Bot owner here, so the requirement waits for a reviewer to be assigned
+	// rather than for the owner to fill in tools and targets.
+	if status == "needs_clarification" || steps != `["k8s.read.pods"]` || target != "order-api" || env != "测试" || tasks != 0 {
+		t.Fatalf("request: status=%s steps=%s target=%q env=%q tasks=%d", status, steps, target, env, tasks)
+	}
+	// Tools outside the Charter are rejected; a non-task rule drops the preset.
+	bad := watch.RuleInput{Name: "bad-preset", Bot: "order-sre", Source: "webhook", Action: "task", Template: "x",
+		Preset: &plans.Preset{Steps: []string{"k8s.delete"}, TargetScope: &scope, Environment: "测试"}}
+	if _, _, err := e.svc.Create(ctx, e.owner, bad); err == nil {
+		t.Fatal("tool outside charter accepted")
+	}
+	notify, _, err := e.svc.Create(ctx, e.owner, watch.RuleInput{Name: "notify-only", Bot: "order-sre", Source: "webhook", Action: "notify", Preset: preset})
+	if err != nil || notify.Preset != nil {
+		t.Fatalf("notify rule: %+v %v", notify, err)
+	}
+	// Updating without a preset clears it.
+	updated, err := e.svc.Update(ctx, e.owner, e.watchID, watch.RuleInput{Bot: "order-sre", Source: "alertmanager", Action: "task", Template: "处理告警 {{alertname}}"})
+	if err != nil || updated.Preset != nil {
+		t.Fatalf("update: %+v %v", updated, err)
 	}
 }
