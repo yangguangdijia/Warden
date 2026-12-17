@@ -70,6 +70,14 @@ spec:
                   name: {{ $root.Values.secrets.existingSecret | quote }}
                   key: {{ $key }}
             {{- end }}
+            {{- if or (eq $component "core") (eq $component "broker") }}
+            - name: WARDEN_BROKER_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecret | quote }}
+                  key: WARDEN_BROKER_ADMIN_TOKEN
+                  optional: true
+            {{- end }}
             {{- if or (eq $component "core") (eq $component "gateway") }}
             - name: WARDEN_EXECUTION_ENABLED
               value: {{ $root.Values.executionEnabled | quote }}
@@ -85,6 +93,8 @@ spec:
             {{- end }}
             - name: WARDEN_GATEWAY_URL
               value: {{ printf "http://%s-gateway:8081" (include "warden.fullname" $root) | quote }}
+            - name: WARDEN_BROKER_URL
+              value: {{ printf "http://%s-broker:8082" (include "warden.fullname" $root) | quote }}
             - name: WARDEN_SECURE_COOKIE
               value: {{ $cfg.secureCookie | quote }}
             {{- if $cfg.modelsSecretKey }}

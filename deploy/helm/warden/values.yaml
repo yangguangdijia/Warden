@@ -6,6 +6,10 @@ secrets:
   # Placeholder name only; create this Secret before deploying.
   # Required keys: WARDEN_DATABASE_URL, WARDEN_GATEWAY_TOKEN,
   # WARDEN_BROKER_TOKEN, WARDEN_BROKER_KEY, WARDEN_SANDBOXD_TOKEN.
+  # Optional key: WARDEN_BROKER_ADMIN_TOKEN, read by core and broker. It enables
+  # the broker admin API used by the environment map to register connections and
+  # scan; without it the environment map is read-only. Use a value distinct from
+  # WARDEN_BROKER_TOKEN.
   existingSecret: warden-secrets
 # Execution stays off until explicitly enabled: approvals issue no grants.
 executionEnabled: false
