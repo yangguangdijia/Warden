@@ -6,6 +6,8 @@
 
 ### 新增
 
+- 企业账号登录（OpenID Connect，授权码 + PKCE）：管理端「系统 → 身份接入」配置身份服务地址、应用 ID 与密钥（`WARDEN_SSO_KEY` 加密保存，不回显）、测试连接；登录页新增「企业账号登录」按钮，失败原因以中文提示。首次登录可自动开通（默认普通成员），可按邮箱域与必需组限制；组映射到团队、团队负责人或平台角色，每次登录按组同步并保留手动授予的部分（最后一名管理员不会被同步降级）。可开启「只允许企业账号登录」，至少保留一个管理员应急账号，其余平台账号的会话立即失效、API 令牌吊销，开启期间不能再为它们签发令牌。由组映射得到的团队随组增减，手动添加的团队不受影响。新增「标记离职」与「停用离职与长期未登录账号」（预览后执行，或按 `WARDEN_SSO_SYNC_INTERVAL` 定时执行），停用时收回会话、令牌与执行授权。全部操作写审计。SCIM 尚未实现（`/scim/v2/` 返回 501）。接口：`GET /api/sso/status`、`GET /auth/sso/login`、`GET /auth/sso/callback`、`GET|PUT /api/admin/sso`、`POST /api/admin/sso/test`、`POST /api/admin/sso/mappings`、`DELETE /api/admin/sso/mappings/{id}`、`GET|POST /api/admin/sso/sync`、`POST /api/admin/users/{id}/departed`。迁移 `024_sso_multi_team.sql`。
+- 一人多团队：账号可属于多个团队，可见所属各团队的 Bot、任务与方案；团队负责人按团队设置，只对所领团队生效。用户接口与 `/api/me` 新增 `teams`（`/api/me` 另有 `leadTeams`），旧的 `team` 字段保留为主团队；升级时自动迁移原团队与负责人。用户管理页支持编辑多个团队与负责人、标记离职。
 - Web 管理端重新设计（清单优先）：默认进入「我的待办」，统一列出待本人处理的方案审阅、审批、记忆候选和执行回执，右侧详情可直接批准、驳回或收录，等待列显示等待时长或剩余时限；侧栏分组导航、顶栏急停状态与快速跳转，窄屏为抽屉导航。总览「最近活动」显示中文动作名与用户名/Bot 名；模型页接入厂商预置、协议与高级设置、测试连接和获取模型列表；用户管理支持「团队负责人」角色；沙箱页列出隔离沙箱并可二次确认后清除（`/api/sandboxes` 返回 `quarantined`、`quarantine_reason`、`quarantined_at`）。浏览器测试同步新界面。
 - 沙箱卷身份核验失败自动隔离：预热池领用核验失败时，该预热实例标记为 `quarantined`（写审计 `sandbox.volume.identity_mismatch`，带原因），保留可疑卷用于取证并停止其容器，随后为本次请求透明新建一个全新沙箱（新 nonce、新卷，每请求最多重建 1 次，新建失败走创建失败清理）；同一任务幂等重领核验失败时不替换沙箱，隔离后返回 409 `sandbox_quarantined`，网关将该沙箱记为失败（`destroy_reason=quarantined`），由上层决定失败或重新审批。对账报告新增 `QuarantinedClaims` 与 `Quarantined` 列表；新增 `POST /api/sandboxes/{id}/purge`（仅 admin/security，需 `confirm=true`，写审计）在管理员确认后释放隔离资源。领用核验改为按 ID 查询单个容器，不再列出全部容器。新增迁移 `019_sandbox_quarantine.sql`。
 - 执行授权闭环：独立评审人批准方案后，在同一事务内签发执行授权（ExecutionGrant）并创建任务；授权绑定方案版本、摘要、Bot 版本、步骤白名单、目标范围、有效期和执行次数。
@@ -34,6 +36,7 @@
 
 ### 变更
 
+- 申请 Bot 时选择的团队必须是申请人所属团队之一（管理员除外），否则返回 400（`field=team`）；所属多个团队的用户在申请表中可选择归属团队。
 - **不兼容**：模型配置含 API Key 时必须设置 `WARDEN_MODEL_CONFIG_KEY`，否则拒绝保存、core 拒绝启动；已有明文 Key 的数据库需先设置密钥并运行 `warden model-config reencrypt`。
 - 执行授权：同一幂等键重放时授权选项不同返回 409；变更类工具调用每个步骤只能执行一次，失败后需重新审批；只读调用在有效期内可重复且不计次数；摘要改用规范化 JSON。
 - 长期记忆按团队和 Bot 划分权限：团队成员可读本团队记忆，Bot 负责人可审核和遗忘该 Bot 的记忆，跨团队不可见。

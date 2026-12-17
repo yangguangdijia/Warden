@@ -124,6 +124,8 @@ Web / REST / Webhook / MCP
 | `WARDEN_BOOTSTRAP_ADMIN_PASSWORD_FILE` | core | 从文件读取初始管理员密码；不设则随机生成，写入 `$WARDEN_DATA_DIR/initial-admin-password`（0600） |
 | `WARDEN_IM_ENABLED`、`WARDEN_IM_APP_ID`、`WARDEN_IM_APP_SECRET`、`WARDEN_IM_TENANT`、`WARDEN_IM_ORIGIN` | core | 飞书通知，默认关闭；`WARDEN_IM_ORIGIN` 为 Web 的可信 HTTPS 地址 |
 | `WARDEN_MEM0_URL`、`WARDEN_MEM0_TOKEN`、`WARDEN_MEM0_TIMEOUT` | core | 可选 Mem0 侧车；需自备经审核、按 digest 固定的镜像 |
+| `WARDEN_SSO_KEY` | core | Base64 编码的 32 字节密钥，加密存库的企业身份服务应用密钥；不设时沿用 `WARDEN_MODEL_CONFIG_KEY` |
+| `WARDEN_SSO_SYNC_INTERVAL` | core | 自动停用离职/长期未登录账号的检查间隔，默认 `24h`；`0` 关闭定时检查（仍需在「身份接入」开启自动停用） |
 | `WARDEN_SANDBOX_LOCK_PATH`、`WARDEN_SANDBOX_IMAGES`、`WARDEN_DOCKER_SOCKET` | sandboxd | 宿主机锁文件、允许的沙箱镜像、Docker 套接字 |
 
 ### 支持的模型厂商
@@ -165,6 +167,32 @@ warden connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-en
 ```
 
 MCP 客户端（Streamable HTTP）连接 `http://<host>/mcp`，使用 `Authorization: Bearer <token>`；只提供按账号权限过滤的只读工具。
+
+### 多团队与团队负责人
+
+一个账号可以属于多个团队：在「用户管理 → 编辑」里添加多个团队，并按团队勾选「负责人」。成员能看到所属各团队的 Bot、任务与方案；团队负责人只对勾选的团队生效（如审核该团队记忆）。「主团队」是申请 Bot 时默认归属的团队；申请时只能选择自己所属的团队，管理员不受此限制。升级时旧数据自动迁移：原来的团队成为唯一团队，原「团队负责人」只对原团队生效。
+
+### 企业账号登录（SSO）
+
+Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统 → 身份接入」中配置：
+
+1. 在企业身份服务中创建一个网页应用，回调地址填页面上显示的地址（形如 `https://warden.example.com/auth/sso/callback`；反向代理后请在「回调地址」中填写外部地址）。
+2. 填写身份服务地址（Issuer）、应用 ID、应用密钥（加密保存，不回显），点「测试连接」确认可以读取身份服务信息，再勾选启用。
+3. 「组映射」把身份服务中的组映射到团队（可设为该团队负责人）或平台角色（管理员、安全、审计）。每次企业账号登录都会按组重新计算：由组映射得到的团队随组增减，人离开某组后对应团队被移除，重新加入后恢复；管理员在用户页手动添加的团队和角色不受同步影响。组映射可以授予管理员，保存时界面会要求再次确认。
+4. 可限制允许的邮箱域、必须属于的组；首次登录自动开通的账号默认是普通成员。
+5. 「只允许企业账号登录」开启时须指定至少一个有密码的管理员作为应急账号，其余平台账号立即退出、不能再用密码登录，它们的 API 令牌同时吊销，开启期间也不能再为它们签发令牌（写审计 `sso.local_tokens_revoke`）。应急账号与企业账号的令牌不受影响。关闭该选项后已吊销的令牌不会恢复，需要时重新签发。
+6. 用户页可「标记离职」（立即停用并收回会话、令牌与其申请的执行授权）；「停用离职与长期未登录账号」可先预览再执行，也可开启定时自动停用。目前不从身份服务拉取离职名单，SCIM 尚未实现（`/scim/v2/` 返回 501）。
+
+常见身份服务的填写方式如下。这些写法未在真实环境连通验证，以各厂商最新文档为准。
+
+| 身份服务 | Issuer | 组字段 | 说明 |
+| --- | --- | --- | --- |
+| Keycloak | `https://<host>/realms/<realm>` | `groups`（需在客户端加 Group Membership 映射器，关闭 Full group path）或 `realm_access.roles` | 客户端类型 OpenID Connect，开启 Client authentication 与 Standard flow |
+| Azure AD / Entra ID | `https://login.microsoftonline.com/<租户ID>/v2.0` | `groups`（在应用的「令牌配置」中添加组声明，值为组的对象 ID） | 用户名字段建议填 `preferred_username`；权限范围 `openid profile email` |
+| 飞书 | 需通过支持 OIDC 的身份网关接入（如飞书 IDaaS 的 OIDC 应用，或 Keycloak 身份代理） | 以网关输出的字段为准 | 飞书开放平台网页登录不是标准 OIDC，不能直接填写 |
+| 企业微信 | 同上，需经 OIDC 身份网关接入 | 以网关输出的字段为准 | 企业微信网页授权不是标准 OIDC |
+
+字段名可用点号读取嵌套声明（如 `realm_access.roles`）。ID 令牌缺少用户名、邮箱或组字段时会再向身份服务的用户信息接口读取。
 
 ## 文档
 
