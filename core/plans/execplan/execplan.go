@@ -142,10 +142,12 @@ func (p Plan) Digest() (string, error) {
 	return canonjson.Digest([]any{"warden.execplan", p.Version, p})
 }
 
-// CombinedDigest binds a revision digest to its execution plan digest; it is what the
-// reviewer confirms and what the ExecutionGrant carries.
-func CombinedDigest(revisionDigest, planDigest string) (string, error) {
-	return canonjson.Digest([]any{"warden.plan+execplan", Version, revisionDigest, planDigest})
+// CombinedDigest binds a revision digest to one planning attempt and its execution plan
+// digest; it is what the reviewer confirms and what the ExecutionGrant carries. The attempt
+// is part of it so a re-plan always supersedes the digest reviewers saw before, even when
+// the new plan happens to be identical.
+func CombinedDigest(revisionDigest string, attempt int, planDigest string) (string, error) {
+	return canonjson.Digest([]any{"warden.plan+execplan", Version, revisionDigest, attempt, planDigest})
 }
 
 // Constraints are the planning-time ceilings a plan must respect.

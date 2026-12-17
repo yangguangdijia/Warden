@@ -31,7 +31,7 @@ import (
 // authorization (Charter ∩ requested allowlist, effective target scope) and produces an
 // execution plan. Until the latest attempt is ready the revision reads as "planning"
 // (or "planning_failed") and cannot be approved. Once ready, the revision's reviewable digest
-// becomes execplan.CombinedDigest(revision digest, plan digest), so the reviewer's expected
+// becomes execplan.CombinedDigest(revision digest, attempt, plan digest), so the reviewer's expected
 // digest and the issued ExecutionGrant are bound to that exact plan.
 
 const (
@@ -269,7 +269,7 @@ func finishTx(ctx context.Context, tx pgx.Tx, runID string, ep *execplan.Plan, e
 		if err != nil {
 			return err
 		}
-		combined, err := execplan.CombinedDigest(revDigest, planDigest)
+		combined, err := execplan.CombinedDigest(revDigest, attempt, planDigest)
 		if err != nil {
 			return err
 		}

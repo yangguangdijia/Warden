@@ -17,7 +17,9 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/yangguangdijia/warden/core/api"
+	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/plans/execplan"
@@ -542,4 +544,83 @@ func TestV3PlanIntakeReplayAfterBotChange(test *testing.T) {
 		test.Fatalf("expected one request, revision, notice and audit entry: %d %v", count, err)
 	}
 	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanPlanningGateAndReplan(test *testing.T) {
+	f := newPlanFixture(test)
+	owner, requester, teammate := f.login(test, "owner"), f.login(test, "requester"), f.login(test, "teammate")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核对 pods", Target: "demo", Environment: "测试"}, Steps: []string{"k8s.read.pods"}, IdempotencyKey: "replan-1"}
+	status, raw, err := f.call(requester, "POST", "/api/v3/requests", "", input)
+	if err != nil || status != 201 || raw.Status != plans.StatusPlanning || raw.Planning == nil || raw.Planning.Attempt != 1 {
+		test.Fatalf("submission should start planning: %d %+v %v", status, raw.Plan, err)
+	}
+	path := "/api/v3/plans/" + raw.PlanID
+	approve := func(p plans.Plan, key string) (int, planResponse) {
+		test.Helper()
+		code, body, err := f.call(owner, "POST", path+"/decisions", "", plans.Decision{Expected: plans.Expected{Revision: p.Revision, Digest: p.Digest}, Decision: "approve", IdempotencyKey: key})
+		if err != nil {
+			test.Fatal(err)
+		}
+		return code, body
+	}
+	if code, _ := approve(raw.Plan, "too-early"); code < 400 {
+		test.Fatalf("approval before the execution plan is ready: %d", code)
+	}
+	// 规划失败：方案显示 planning_failed，仍不能批准；受派评审人或发起人可以要求重新规划。
+	job, err := plans.ClaimPlanning(test.Context(), f.pool, "test-planner", testCatalog)
+	if err != nil || job == nil || job.PlanID != raw.PlanID || len(job.PreviewTools) != 0 || len(job.ReadTools) != 1 {
+		test.Fatalf("claim: %+v %v", job, err)
+	}
+	if err := plans.FinishPlanning(test.Context(), f.pool, job.RunID, "test-planner", nil, "模型超时"); err != nil {
+		test.Fatal(err)
+	}
+	failed := f.check(test, requester, "GET", path, nil, 200, "")
+	if failed.Status != plans.StatusPlanningFailed || failed.Planning.Error != "模型超时" || failed.ExecutionPlan != nil {
+		test.Fatalf("failed planning: %+v", failed)
+	}
+	if code, _ := approve(failed, "after-failure"); code < 400 {
+		test.Fatalf("approval after failed planning: %d", code)
+	}
+	expected := plans.Expected{Revision: failed.Revision, Digest: failed.Digest}
+	f.check(test, teammate, "POST", path+"/replan", expected, 404, "plan_not_found")
+	f.check(test, requester, "POST", path+"/replan", plans.Expected{Revision: failed.Revision, Digest: "00"}, 409, "")
+	replanned := f.check(test, requester, "POST", path+"/replan", expected, 200, "")
+	if replanned.Status != "pending_review" || replanned.Planning.Attempt != 2 || replanned.ExecutionPlan == nil {
+		test.Fatalf("replan (finished synchronously by the fixture): %+v", replanned)
+	}
+	if replanned.Digest == failed.Digest || replanned.Planning.PlanDigest == "" {
+		test.Fatalf("reviewable digest must bind the execution plan: %s vs %s", replanned.Digest, failed.Digest)
+	}
+	// 评审人对已就绪计划再要求重规划：旧摘要作废，必须按新计划审批。
+	again := f.check(test, owner, "POST", path+"/replan", plans.Expected{Revision: replanned.Revision, Digest: replanned.Digest}, 200, "")
+	if again.Planning.Attempt != 3 || again.Status != "pending_review" {
+		test.Fatalf("second replan: %+v", again)
+	}
+	f.check(test, owner, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: replanned.Revision, Digest: replanned.Digest},
+		Decision: "approve", IdempotencyKey: "stale-plan"}, 409, "stale_plan")
+	// 本夹具的执行授权门禁关闭：摘要校验通过后才会被门禁拦下，说明新摘要已被接受。
+	f.check(test, owner, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: again.Revision, Digest: again.Digest},
+		Decision: "approve", IdempotencyKey: "gate-closed"}, 409, "execution_grant_unavailable")
+	var ownerUser bots.User
+	if err := f.pool.QueryRow(test.Context(), `SELECT id::text, username, team FROM users WHERE username='owner'`).Scan(&ownerUser.ID, &ownerUser.Username, &ownerUser.Team); err != nil {
+		test.Fatal(err)
+	}
+	service := plans.Service{Pool: f.pool, Gate: grants.NewGate(true)}
+	approved, err := service.Decide(test.Context(), &ownerUser, raw.PlanID, plans.Decision{Expected: plans.Expected{Revision: again.Revision, Digest: again.Digest},
+		Decision: "approve", IdempotencyKey: "final"})
+	if err != nil || approved.Status != "approved" || approved.Grant == nil || approved.Grant.Digest != again.Digest {
+		test.Fatalf("grant must carry the plan-bound digest: %+v %v", approved, err)
+	}
+	bound, err := plans.BoundPlan(test.Context(), f.pool, approved.Grant.ID)
+	if err != nil || bound == nil || len(bound.Steps) == 0 {
+		test.Fatalf("grant must resolve to its execution plan: %+v %v", bound, err)
+	}
+	var replans int
+	if err := f.pool.QueryRow(test.Context(), `SELECT count(*) FROM audit_log WHERE action='plan.replan' AND target=$1`, "plan:"+raw.PlanID).Scan(&replans); err != nil || replans != 2 {
+		test.Fatalf("replan audit: %d %v", replans, err)
+	}
+	verified, err := audit.Verify(test.Context(), f.pool)
+	if err != nil || !verified.OK {
+		test.Fatalf("audit chain: %+v %v", verified, err)
+	}
 }
