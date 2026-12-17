@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"github.com/yangguangdijia/warden/broker"
 	"github.com/yangguangdijia/warden/core/api"
 	"github.com/yangguangdijia/warden/core/harness"
+	"github.com/yangguangdijia/warden/core/memory"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/roles"
@@ -142,6 +144,35 @@ func runCore(ctx context.Context) error {
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
 	go (schedules.Service{Pool: pool}).Run(ctx)
 	srv := api.New(pool, models, gw, web.FS(), env("WARDEN_SECURE_COOKIE", "false") == "true")
+	if mem0URL := os.Getenv("WARDEN_MEM0_URL"); mem0URL != "" {
+		timeout := 3 * time.Second
+		if value := os.Getenv("WARDEN_MEM0_TIMEOUT"); value != "" {
+			var err error
+			timeout, err = time.ParseDuration(value)
+			if err != nil || timeout <= 0 {
+				return fmt.Errorf("invalid WARDEN_MEM0_TIMEOUT")
+			}
+		}
+		adapter, err := memory.NewMem0Adapter(memory.Mem0Config{URL: mem0URL, Token: os.Getenv("WARDEN_MEM0_TOKEN"), Timeout: timeout, AllowRemote: true, TopK: 500}, memory.Service{Pool: pool})
+		if err != nil {
+			return fmt.Errorf("invalid Mem0 configuration: %w", err)
+		}
+		srv.SetMemoryRecall(func(ctx context.Context, scope memory.Scope, query string, limit int) ([]memory.Memory, bool, string, error) {
+			items, err := adapter.Search(ctx, scope, query)
+			if err != nil {
+				var degraded *memory.Mem0DegradedError
+				if errors.As(err, &degraded) {
+					slog.Warn("mem0 recall disabled", "reason", degraded.Reason)
+					return []memory.Memory{}, true, degraded.Reason, nil
+				}
+				return nil, false, "", err
+			}
+			if len(items) > limit {
+				items = items[:limit]
+			}
+			return items, false, "", nil
+		})
+	}
 	addr := env("WARDEN_CORE_ADDR", ":8080")
 	slog.Info("warden core listening", "addr", addr)
 	return httpx.Serve(ctx, addr, srv.Handler())

@@ -78,6 +78,14 @@ wcompose exec -T broker warden connection add -name lab-prometheus -kind prometh
 
 日常使用时，按 `Ctrl+K`（macOS：`⌘K`）跳转页面或 Bot。任务看板可按状态和关键词筛选自己发起的最近 200 项任务。临时停用试用环境可运行 `wcompose --profile lab down`，保留数据库卷，不加 `-v`。
 
+## 可选 Mem0 召回
+
+默认关闭。配置 `WARDEN_MEM0_URL` 后，仅带 `q` 的记忆召回使用 Mem0；不带 `q` 或未配置 URL 时继续使用 Warden PostgreSQL 召回。`WARDEN_MEM0_TOKEN` 可设置 Bearer 令牌，`WARDEN_MEM0_TIMEOUT` 默认为 `3s`。scope ACL 不变，Mem0 排序结果必须与 Warden 当前有效记忆的 ID 和内容哈希相交；侧车异常返回空结果和 `recallDisabled`，不会回退放宽权限。
+
+`deploy/compose.yml` 的 `mem0` profile 仅连接内部 `control` 网络，并关闭遥测和外部 API 密钥。占位镜像不可运行，部署者必须设置经过审核且以 digest 固定的 `MEM0_IMAGE`，另行配置内部本地 LLM、embedder 和向量存储（例如 pgvector）；这些依赖不由此 Compose 文件提供。应用不会自动索引或删除侧车数据，须由可信的外部索引过程使用 Mem0 自托管 REST API 和 Warden ID/内容哈希元数据进行同步。侧车可能保留旧数据，Warden 的权威过滤防止它们被召回，但不保证侧车物理删除。
+
+本机无 Docker，未验收真实 Mem0 容器或离线依赖；PG17 CI 使用按官方 REST 契约构造的 mock 侧车，不证明真实容器可运行。详情见 [未发布说明](docs/releases/unreleased-p2-mem0-sidecar.md)。
+
 ## 云机部署
 
 | 方式 | 适用场景 | 做法 |

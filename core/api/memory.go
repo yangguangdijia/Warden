@@ -130,11 +130,19 @@ func (s *Server) memoryRoutes(api *http.ServeMux) {
 		if err := authorizeMemoryScope(r.Context(), u, scope, false, s.canSeeBot); err != nil {
 			return err
 		}
+		query := strings.TrimSpace(r.URL.Query().Get("q"))
+		if query != "" && s.mem0Recall != nil {
+			list, disabled, reason, err := s.mem0Recall(r.Context(), scope, query, limit(r, 100))
+			if err != nil {
+				return memoryError(w, err)
+			}
+			return ok(w, map[string]any{"memories": list, "source": "mem0", "recallDisabled": disabled, "degradedReason": reason})
+		}
 		list, err := service.Recall(r.Context(), scope)
 		if err != nil {
 			return memoryError(w, err)
 		}
-		return ok(w, map[string]any{"memories": list})
+		return ok(w, map[string]any{"memories": list, "source": "warden", "recallDisabled": false})
 	}))
 	api.Handle("POST /api/memory/candidates/{id}/approve", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		if err := requireMemoryGovernor(u); err != nil {
