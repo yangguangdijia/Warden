@@ -67,7 +67,7 @@ func authorizeMemoryScope(ctx context.Context, u *bots.User, scope memoryScope, 
 		if memoryGovernor(u) {
 			return nil
 		}
-		if u.Team == "" || u.Team != scope.ID {
+		if !u.InTeam(scope.ID) {
 			return httpx.Errf(http.StatusNotFound, "scope_not_found", "作用域不存在或无权访问")
 		}
 		if access != memoryReview || u.LeadOf(scope.ID) {
@@ -209,11 +209,7 @@ func (s *Server) memoryRoutes(api *http.ServeMux) {
 			list, err = s.rows(r.Context(), cols+` ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100))
 		} else {
 			// Team leads also see their team's project-scope candidates, which they review.
-			leadTeam := ""
-			if u.LeadOf(u.Team) {
-				leadTeam = u.Team
-			}
-			list, err = s.rows(r.Context(), cols+` WHERE c.submitted_by=$2::uuid OR (c.scope_type='bot' AND EXISTS (SELECT 1 FROM bots b WHERE b.id::text=c.scope_id AND b.owner_id=$2::uuid)) OR ($3<>'' AND c.scope_type='project' AND c.scope_id=$3) ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100), u.ID, leadTeam)
+			list, err = s.rows(r.Context(), cols+` WHERE c.submitted_by=$2::uuid OR (c.scope_type='bot' AND EXISTS (SELECT 1 FROM bots b WHERE b.id::text=c.scope_id AND b.owner_id=$2::uuid)) OR (c.scope_type='project' AND c.scope_id=ANY($3::text[])) ORDER BY c.created_at DESC,c.id DESC LIMIT $1`, limit(r, 100), u.ID, u.LeadTeamList())
 		}
 		if err != nil {
 			return err

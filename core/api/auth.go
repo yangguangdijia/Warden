@@ -15,6 +15,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/sso"
 	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -50,6 +51,9 @@ func (s *Server) loadUser(ctx context.Context, where, arg string) (*bots.User, e
 		return nil, err
 	}
 	_ = json.Unmarshal(scopes, &u.Scopes)
+	if err := bots.LoadTeams(ctx, s.pool, u); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 
@@ -134,7 +138,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Errf(http.StatusForbidden, "bad_origin", "跨站请求被拒绝")
 	}
 	var id, hash string
-	err := s.pool.QueryRow(r.Context(), `SELECT id, password_hash FROM users WHERE lower(username)=lower($1) AND NOT disabled`, req.Username).Scan(&id, &hash)
+	var isAdmin bool
+	err := s.pool.QueryRow(r.Context(), `SELECT id, password_hash, 'admin'=ANY(roles) FROM users WHERE lower(username)=lower($1) AND NOT disabled`, req.Username).Scan(&id, &hash, &isAdmin)
+	if allowed, aerr := s.localLoginAllowed(r, req.Username, err == nil && isAdmin); aerr != nil {
+		return aerr
+	} else if !allowed {
+		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(req.Password))
+		return httpx.Errf(http.StatusForbidden, "sso_only", "已启用仅企业账号登录，请使用企业账号登录")
+	}
 	if err != nil || hash == "" {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(req.Password))
 		time.Sleep(300 * time.Millisecond)
@@ -194,6 +205,11 @@ func CreateToken(ctx context.Context, s *Server, username, name string, days int
 	token := "wdn_" + ids.Secret(32)
 	if days < 1 || days > 365 {
 		return "", errors.New("-days 需在 1–365 之间")
+	}
+	if ok, err := sso.TokenAllowed(ctx, s.pool, username); err != nil {
+		return "", err
+	} else if !ok {
+		return "", errors.New("已启用仅企业账号登录，非应急本地账号不能签发 API 令牌")
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO api_tokens(user_id, name, token_hash, expires_at)
 		SELECT id, $2, $3, now() + make_interval(days => $4) FROM users WHERE lower(username)=lower($1) AND NOT disabled`, username, name, ids.SHA256(token), days)

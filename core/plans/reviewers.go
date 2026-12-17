@@ -184,7 +184,7 @@ type botFacts struct {
 
 func loadBotFacts(ctx context.Context, q db.Querier, botID, requesterID string) (botFacts, error) {
 	var f botFacts
-	err := q.QueryRow(ctx, `SELECT b.team, o.id::text, o.username, (NOT o.disabled AND o.id<>$2 AND b.team<>'' AND o.team=b.team)
+	err := q.QueryRow(ctx, `SELECT b.team, o.id::text, o.username, (NOT o.disabled AND o.id<>$2 AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=o.id AND ut.team=b.team))
 		FROM bots b JOIN users o ON o.id=b.owner_id WHERE b.id=$1`, botID, requesterID).Scan(&f.team, &f.ownerID, &f.ownerName, &f.ownerOK)
 	return f, err
 }
@@ -219,14 +219,14 @@ func tier(ctx context.Context, q db.Querier, source string, f botFacts, groupID,
 			return nil, nil
 		}
 		return queryCandidates(ctx, q, SourceLead, `SELECT id::text, username FROM users
-			WHERE 'lead'=ANY(roles) AND team=$1 AND NOT disabled AND id<>$2 ORDER BY username`, f.team, requesterID)
+			WHERE EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=users.id AND ut.team=$1 AND ut.is_lead) AND NOT disabled AND id<>$2 ORDER BY username`, f.team, requesterID)
 	case SourceGroup:
 		if f.team == "" || groupID == "" {
 			return nil, nil
 		}
 		return queryCandidates(ctx, q, SourceGroup, `SELECT u.id::text, u.username FROM approval_group_members m
 			JOIN approval_groups g ON g.id=m.group_id JOIN users u ON u.id=m.user_id
-			WHERE g.id=$1 AND g.team=$2 AND u.team=g.team AND NOT u.disabled AND u.id<>$3 ORDER BY u.username`, groupID, f.team, requesterID)
+			WHERE g.id=$1 AND g.team=$2 AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=g.team) AND NOT u.disabled AND u.id<>$3 ORDER BY u.username`, groupID, f.team, requesterID)
 	case SourceAdmin, SourceSecurity:
 		return queryCandidates(ctx, q, source, `SELECT id::text, username FROM users
 			WHERE $1=ANY(roles) AND NOT disabled AND id<>$2 ORDER BY username`, source, requesterID)
@@ -366,18 +366,18 @@ type Eligibility struct {
 // for the source it was assigned through. An admin may hold a security assignment when the plan had to
 // be handed to admins because no security reviewer was available.
 const validAssignment = `a.revoked_at IS NULL AND NOT u.disabled AND (
-		(a.source='owner' AND b.owner_id=u.id AND b.team<>'' AND u.team=b.team) OR
-		(a.source='lead' AND 'lead'=ANY(u.roles) AND u.team=b.team) OR
-		(a.source='group' AND u.team=b.team AND EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id
+		(a.source='owner' AND b.owner_id=u.id AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team)) OR
+		(a.source='lead' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team AND ut.is_lead)) OR
+		(a.source='group' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team) AND EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id
 			WHERE m.user_id=u.id AND g.team=b.team)) OR
 		(a.source='admin' AND 'admin'=ANY(u.roles)) OR
 		(a.source='security' AND u.roles && ARRAY['security','admin']::text[]) OR
-		(a.source IN ('escalated','reassigned') AND (u.team=b.team OR 'admin'=ANY(u.roles))))`
+		(a.source IN ('escalated','reassigned') AND (EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team) OR 'admin'=ANY(u.roles))))`
 
 // delegateQualifies holds when the delegate me could review this Bot's plans in their own right: owner
 // of the Bot, a lead or approval group member of its team, or an admin. A delegate without that standing
 // cannot approve through someone else's assignment.
-const delegateQualifies = `(me.team=b.team AND b.team<>'' AND (b.owner_id=me.id OR 'lead'=ANY(me.roles) OR EXISTS (SELECT 1 FROM approval_group_members m
+const delegateQualifies = `(EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=me.id AND ut.team=b.team) AND b.team<>'' AND (b.owner_id=me.id OR EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=me.id AND ut.team=b.team AND ut.is_lead) OR EXISTS (SELECT 1 FROM approval_group_members m
 		JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=me.id AND g.team=b.team))) OR 'admin'=ANY(me.roles) OR
 		(a.source='security' AND 'security'=ANY(me.roles))`
 
@@ -544,9 +544,10 @@ func loadReviewState(ctx context.Context, q db.Querier, viewerID string, plan *P
 // can review in that team (team lead, approval group member, owner of a team Bot, admin or security).
 func QualifiedDelegate(ctx context.Context, q db.Querier, userID, delegateID string) (bool, error) {
 	var ok bool
-	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users me JOIN users d ON d.id=$2 AND NOT d.disabled AND d.team=me.team AND d.team<>''
-		WHERE me.id=$1 AND d.id<>me.id AND (d.roles && ARRAY['lead','admin','security']::text[]
-			OR EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=d.id AND g.team=d.team)
-			OR EXISTS (SELECT 1 FROM bots b WHERE b.owner_id=d.id AND b.team=d.team)))`, userID, delegateID).Scan(&ok)
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users me JOIN users d ON d.id=$2 AND NOT d.disabled
+		JOIN user_teams mt ON mt.user_id=me.id JOIN user_teams dt ON dt.user_id=d.id AND dt.team=mt.team
+		WHERE me.id=$1 AND d.id<>me.id AND (d.roles && ARRAY['admin','security']::text[] OR dt.is_lead
+			OR EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=d.id AND g.team=dt.team)
+			OR EXISTS (SELECT 1 FROM bots b WHERE b.owner_id=d.id AND b.team=dt.team)))`, userID, delegateID).Scan(&ok)
 	return ok, err
 }

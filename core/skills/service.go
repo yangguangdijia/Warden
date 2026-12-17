@@ -39,11 +39,11 @@ func notFound(err error) error {
 // Mutations take locks in bot -> skill order, including creation and first activation.
 func loadBot(ctx context.Context, tx pgx.Tx, u *bots.User, bot string, write bool) (botState, error) {
 	var b botState
-	sql := `SELECT id,owner_id,status,current_version FROM bots WHERE id::text=$1 AND (owner_id=$2 OR (team<>'' AND team=$3) OR $4)`
+	sql := `SELECT id,owner_id,status,current_version FROM bots WHERE id::text=$1 AND (owner_id=$2 OR (team<>'' AND team=ANY($3::text[])) OR $4)`
 	if write {
 		sql += " FOR UPDATE"
 	}
-	err := tx.QueryRow(ctx, sql, bot, u.ID, u.Team, privileged(u)).Scan(&b.ID, &b.Owner, &b.Status, &b.Version)
+	err := tx.QueryRow(ctx, sql, bot, u.ID, u.MemberTeams(), privileged(u)).Scan(&b.ID, &b.Owner, &b.Status, &b.Version)
 	return b, notFound(err)
 }
 func record(ctx context.Context, tx pgx.Tx, u *bots.User, id, action string, details map[string]any) error {

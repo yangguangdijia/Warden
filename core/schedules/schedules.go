@@ -48,7 +48,7 @@ type Rule struct {
 	Preset      *plans.Preset `json:"preset"`
 }
 
-const usable = `NOT u.disabled AND b.status='running' AND (u.id=b.owner_id OR (u.team<>'' AND u.team=b.team) OR u.roles && ARRAY['admin','security'])`
+const usable = `NOT u.disabled AND b.status='running' AND (u.id=b.owner_id OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=u.id AND ut.team=b.team)) OR u.roles && ARRAY['admin','security'])`
 
 func (s Service) Create(ctx context.Context, uid string, in Input) (string, error) {
 	in.Instruction = strings.TrimSpace(in.Instruction)

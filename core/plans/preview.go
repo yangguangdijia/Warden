@@ -110,14 +110,14 @@ type FormOptions struct {
 const usableBotSQL = `FROM bots b JOIN users owner ON owner.id=b.owner_id
 	JOIN bot_versions ver ON ver.bot_id=b.id AND ver.version=b.current_version JOIN charters c ON c.id=ver.charter_id
 	JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
-	WHERE ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team))
+	WHERE ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team)))
 	AND b.status='running' AND (b.expires_at IS NULL OR b.expires_at>clock_timestamp()) AND ver.status='active'`
 
 // Options returns what the requirement form needs. Only Bots the actor can see and use are listed.
 func (service Service) Options(ctx context.Context, actor *bots.User, botRef string) (*FormOptions, error) {
 	out := &FormOptions{Bots: []BotOption{}, Connections: []Connection{}, Priorities: Priorities}
 	rows, err := service.Pool.Query(ctx, `SELECT b.id::text, b.name, coalesce(b.display_name,''), owner.username,
-		owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND owner.team=b.team `+usableBotSQL+` ORDER BY b.name`, actor.ID)
+		owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=owner.id AND ut.team=b.team) `+usableBotSQL+` ORDER BY b.name`, actor.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func (service Service) PreviewScope(ctx context.Context, actor *bots.User, in Pr
 	var hasReviewer, ownerDisabled bool
 	var botName, team, botID string
 	err := service.Pool.QueryRow(ctx, `SELECT b.id::text, b.name, b.team, c.yaml, owner.id::text, owner.username, owner.disabled, owner.scopes, viewer.scopes,
-		owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND owner.team=b.team `+usableBotSQL+` AND (b.id::text=$2 OR b.name=$2)`,
+		owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=owner.id AND ut.team=b.team) `+usableBotSQL+` AND (b.id::text=$2 OR b.name=$2)`,
 		actor.ID, strings.TrimSpace(in.Bot)).Scan(&botID, &botName, &team, &yaml, &ownerID, &owner, &ownerDisabled, &ownerScopes, &reqScopes, &hasReviewer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, httpx.Errf(404, "bot_not_found", "Bot 不存在、不可用或无权访问")

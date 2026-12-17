@@ -230,9 +230,11 @@ const visibleRule = `(w.owner_id=$1::uuid OR b.owner_id=$1 OR $2)`
 
 func ruleVis(u *bots.User) []any { return []any{u.ID, u.Has("admin") || u.Has("security")} }
 
-const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=$2) OR $3)`
+const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
-func vis(u *bots.User) []any { return []any{u.ID, u.Team, u.Has("admin") || u.Has("security")} }
+func vis(u *bots.User) []any {
+	return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")}
+}
 
 // Create inserts a rule and returns the plaintext token once.
 func (s *Service) Create(ctx context.Context, u *bots.User, in RuleInput) (*Rule, string, error) {

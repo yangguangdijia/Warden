@@ -122,14 +122,14 @@ func (s *Server) reviewerRoutes(api *http.ServeMux) {
 		if err != nil {
 			return err
 		}
-		return ok(w, map[string]any{"groups": groups, "canManage": u.Has("admin") || (u.Has("lead") && u.Team != "")})
+		return ok(w, map[string]any{"groups": groups, "canManage": u.Has("admin") || len(u.LeadTeamList()) > 0})
 	}))
 	api.Handle("GET /api/approval-groups/candidates", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		team := strings.TrimSpace(r.URL.Query().Get("team"))
 		if team == "" {
 			team = u.Team
 		}
-		if !u.Has("admin") && team != u.Team {
+		if !u.Has("admin") && !u.InTeam(team) {
 			return httpx.Errf(http.StatusForbidden, "forbidden", "只能查看本团队成员")
 		}
 		people, err := teamMembers(r.Context(), s.pool, team)
@@ -165,14 +165,14 @@ func (s *Server) reviewerRoutes(api *http.ServeMux) {
 			if in.Team == "" {
 				in.Team = u.Team
 			}
-			if !u.Has("admin") && !(u.Has("lead") && u.Team != "" && u.Team == in.Team) {
+			if !u.Has("admin") && !u.LeadOf(in.Team) {
 				return httpx.Errf(http.StatusForbidden, "forbidden", "只有管理员或本团队负责人能管理审批组")
 			}
 			if in.Team == "" {
 				return httpx.Errf(http.StatusBadRequest, "invalid_group", "审批组必须属于一个团队")
 			}
 			var n int
-			if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM users WHERE id::text=ANY($1) AND team=$2 AND NOT disabled`, in.Members, in.Team).Scan(&n); err != nil {
+			if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM users WHERE id::text=ANY($1) AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=users.id AND ut.team=$2) AND NOT disabled`, in.Members, in.Team).Scan(&n); err != nil {
 				return err
 			}
 			members := slices.Compact(slices.Sorted(slices.Values(in.Members)))
@@ -220,7 +220,7 @@ func (s *Server) reviewerRoutes(api *http.ServeMux) {
 			if err := tx.QueryRow(r.Context(), `SELECT g.team, (SELECT count(*) FROM bot_review_policies p WHERE p.group_id=g.id) FROM approval_groups g WHERE g.id::text=$1 FOR UPDATE`, id).Scan(&team, &used); err != nil {
 				return httpx.Errf(http.StatusNotFound, "group_not_found", "审批组不存在")
 			}
-			if !u.Has("admin") && !(u.Has("lead") && u.Team == team) {
+			if !u.Has("admin") && !u.LeadOf(team) {
 				return httpx.Errf(http.StatusForbidden, "forbidden", "只有管理员或本团队负责人能管理审批组")
 			}
 			if used > 0 {
@@ -239,15 +239,21 @@ func (s *Server) reviewerRoutes(api *http.ServeMux) {
 		if err != nil {
 			return err
 		}
-		people, err := teamMembers(r.Context(), s.pool, u.Team)
-		if err != nil {
-			return err
+		people := []plans.Candidate{}
+		for _, team := range u.MemberTeams() {
+			members, err := teamMembers(r.Context(), s.pool, team)
+			if err != nil {
+				return err
+			}
+			people = append(people, members...)
 		}
 		candidates := []plans.Candidate{}
+		seen := map[string]bool{}
 		for _, p := range people {
-			if p.ID == u.ID {
+			if p.ID == u.ID || seen[p.ID] {
 				continue
 			}
+			seen[p.ID] = true
 			if okd, err := plans.QualifiedDelegate(r.Context(), s.pool, u.ID, p.ID); err != nil {
 				return err
 			} else if okd {
@@ -408,7 +414,7 @@ func (s *Server) canEditReviewPolicy(ctx context.Context, u *bots.User, botID st
 	if err := s.pool.QueryRow(ctx, `SELECT owner_id::text, team FROM bots WHERE id::text=$1`, botID).Scan(&owner, &team); err != nil {
 		return false, "", httpx.Errf(http.StatusNotFound, "bot_not_found", "Bot 不存在或无权访问")
 	}
-	return u.Has("admin") || owner == u.ID || (team != "" && u.Has("lead") && u.Team == team), team, nil
+	return u.Has("admin") || owner == u.ID || u.LeadOf(team), team, nil
 }
 
 func teamMembers(ctx context.Context, q db.Querier, team string) ([]plans.Candidate, error) {
@@ -416,7 +422,7 @@ func teamMembers(ctx context.Context, q db.Querier, team string) ([]plans.Candid
 	if team == "" {
 		return out, nil
 	}
-	rows, err := q.Query(ctx, `SELECT id::text, username, CASE WHEN 'lead'=ANY(roles) THEN 'lead' ELSE '' END FROM users WHERE team=$1 AND NOT disabled ORDER BY username`, team)
+	rows, err := q.Query(ctx, `SELECT u.id::text, u.username, CASE WHEN ut.is_lead THEN 'lead' ELSE '' END FROM users u JOIN user_teams ut ON ut.user_id=u.id AND ut.team=$1 WHERE NOT u.disabled ORDER BY u.username`, team)
 	if err != nil {
 		return nil, err
 	}
@@ -436,7 +442,7 @@ func (s *Server) listGroups(ctx context.Context, u *bots.User) ([]approvalGroup,
 		COALESCE((SELECT json_agg(json_build_object('id',m.user_id::text,'username',x.username,'source',CASE WHEN x.disabled THEN 'disabled' ELSE '' END) ORDER BY x.username)
 			FROM approval_group_members m JOIN users x ON x.id=m.user_id WHERE m.group_id=g.id),'[]'),
 		(SELECT count(*) FROM bot_review_policies p WHERE p.group_id=g.id)
-		FROM approval_groups g WHERE $1 OR g.team=$2 ORDER BY g.team, g.name`, ledgerRole(u), u.Team)
+		FROM approval_groups g WHERE $1 OR g.team=ANY($2::text[]) ORDER BY g.team, g.name`, ledgerRole(u), u.MemberTeams())
 	if err != nil {
 		return nil, err
 	}

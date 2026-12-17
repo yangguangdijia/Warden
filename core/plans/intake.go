@@ -304,7 +304,7 @@ func (service Service) ListMine(ctx context.Context, actor *bots.User, limit int
 		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
 		LEFT JOIN users rv ON rv.id=rev.reviewer_id
 		LEFT JOIN execution_grants g ON g.plan_id=rev.plan_id AND g.revision=rev.revision
-		WHERE req.requested_by=viewer.id AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team))) s
+		WHERE req.requested_by=viewer.id AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team)))) s
 		ORDER BY (s.status IN ('approved','rejected','expired')), s.rank, s.due_at ASC NULLS LAST, s.created_at DESC, s.plan_id
 		LIMIT $2`, actor.ID, limit)
 	if err != nil {

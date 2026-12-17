@@ -78,9 +78,11 @@ type SummaryItem struct {
 type Service struct{ Pool *pgxpool.Pool }
 
 // visibleBot mirrors core/api: owner, same non-empty team, admin or security.
-const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=$2) OR $3)`
+const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
-func vis(u *bots.User) []any { return []any{u.ID, u.Team, u.Has("admin") || u.Has("security")} }
+func vis(u *bots.User) []any {
+	return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")}
+}
 
 func bad(code, f string, a ...any) error { return httpx.Errf(http.StatusBadRequest, code, f, a...) }
 

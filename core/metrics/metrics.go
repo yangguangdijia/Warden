@@ -47,7 +47,7 @@ type Report struct {
 
 type Service struct{ Pool *pgxpool.Pool }
 
-const visible = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=$2) OR $3)`
+const visible = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
 // Each data source uses its own event timestamp. Aggregate before joining so a task with
 // several approvals or tool calls cannot multiply costs, completions or minutes saved.
@@ -80,7 +80,7 @@ const facts = `WITH vb AS (
  WHERE f.id IS NOT NULL OR c.id IS NOT NULL OR d.id IS NOT NULL OR x.id IS NOT NULL OR u.id IS NOT NULL ORDER BY b.name`
 
 func (s *Service) Get(ctx context.Context, u *bots.User, q Query) (*Report, error) {
-	rows, err := s.Pool.Query(ctx, facts, u.ID, u.Team, u.Has("admin") || u.Has("security"), q.From, q.To, q.Bot)
+	rows, err := s.Pool.Query(ctx, facts, u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security"), q.From, q.To, q.Bot)
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/roles"
+	"github.com/yangguangdijia/warden/core/sso"
 	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/core/watch"
@@ -51,6 +52,7 @@ type Server struct {
 	live          liveHub
 	livePoll      time.Duration
 	liveHeartbeat time.Duration
+	sso           *sso.Service
 }
 
 // SetBootstrap lets the API remove the generated first-run password file once
@@ -59,7 +61,7 @@ func (s *Server) SetBootstrap(c users.BootstrapConfig) { s.bootstrap = &c }
 
 // New builds the API server with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
-	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie}
+	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie, sso: sso.New(pool)}
 }
 
 // WithExecutionGate sets the execution authorization gate (nil defaults to fail-closed).
@@ -122,9 +124,11 @@ func limit(r *http.Request, def int) int {
 }
 
 // visibleBot: admins/security see everything; others see Bots they own or their team's Bots.
-const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=$2) OR $3)`
+const visibleBot = `(b.owner_id=$1::uuid OR (b.team<>'' AND b.team=ANY($2::text[])) OR $3)`
 
-func vis(u *bots.User) []any { return []any{u.ID, u.Team, u.Has("admin") || u.Has("security")} }
+func vis(u *bots.User) []any {
+	return []any{u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security")}
+}
 
 func (s *Server) canSeeBot(ctx context.Context, u *bots.User, botID string) error {
 	var okv bool
@@ -152,6 +156,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST /api/login", httpx.Handler(s.login))
 	mux.Handle("POST /api/logout", httpx.Handler(s.logout))
+	s.ssoPublicRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.pool.Ping(r.Context()); err != nil {
 			httpx.Fail(w, err)
@@ -164,6 +169,7 @@ func (s *Server) Handler() http.Handler {
 	s.reviewerRoutes(api)
 	s.shadowRoutes(api)
 	s.userRoutes(api)
+	s.ssoAdminRoutes(api)
 	api.Handle("GET /api/overview", h(s.overview))
 	api.Handle("GET /api/roles", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		list, err := roles.List(r.Context(), s.pool)
@@ -451,7 +457,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request, u *bots.User)
 		LEFT JOIN execution_grants g ON g.task_id=t.id LEFT JOIN plan_requests req ON req.plan_id=g.plan_id
 		WHERE (t.requested_by=$1::uuid OR `+visibleBot+`) AND ($4='' OR t.status=$4) AND ($5='' OR b.id::text=$5 OR b.name=$5) AND (NOT $7 OR t.requested_by=$1::uuid)
 		ORDER BY CASE WHEN $8 THEN `+plans.PriorityOrderSQL+` ELSE 0 END, CASE WHEN $8 THEN req.due_at END ASC NULLS LAST, t.created_at DESC LIMIT $6`,
-		u.ID, u.Team, u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1", q.Get("sort") == "priority")
+		u.ID, u.MemberTeams(), u.Has("admin") || u.Has("security"), q.Get("status"), q.Get("bot"), limit(r, 100), q.Get("mine") == "1", q.Get("sort") == "priority")
 	if err != nil {
 		return err
 	}
@@ -842,7 +848,7 @@ func (s *Server) estop(w http.ResponseWriter, r *http.Request, u *bots.User) err
 		if req.Target == "" {
 			return httpx.Errf(http.StatusBadRequest, "bad_target", "请指定团队")
 		}
-		if !u.Has("admin") && !u.Has("security") && u.Team != req.Target {
+		if !u.Has("admin") && !u.Has("security") && !u.InTeam(req.Target) {
 			return httpx.Errf(http.StatusForbidden, "forbidden", "只能急停自己团队")
 		}
 	case "bot":

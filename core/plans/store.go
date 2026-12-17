@@ -40,12 +40,12 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	var team string
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT b.id, b.name, ver.version, c.digest,
-		CASE WHEN owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND owner.team=b.team THEN owner.id::text ELSE '' END, b.team,
+		CASE WHEN owner.id<>viewer.id AND NOT owner.disabled AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=owner.id AND ut.team=b.team) THEN owner.id::text ELSE '' END, b.team,
 		b.status='running' AND (b.expires_at IS NULL OR b.expires_at>clock_timestamp()) AND ver.status='active'
 		FROM bots b JOIN users owner ON owner.id=b.owner_id
 		JOIN bot_versions ver ON ver.bot_id=b.id AND ver.version=b.current_version JOIN charters c ON c.id=ver.charter_id
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
-		WHERE (b.id::text=$2 OR b.name=$2) AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team))
+		WHERE (b.id::text=$2 OR b.name=$2) AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team)))
 		FOR SHARE OF b,ver,owner,viewer`, userID, botRef).
 		Scan(&draft.BotID, &draft.Bot, &draft.BotVersion, &draft.CharterDigest, &draft.ReviewerID, &team, &active)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -59,8 +59,8 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 
 // planActionable: the viewer is the requester (own plans) or a reviewer whose assignment is still valid
 // (see validAssignment), or an active delegate of one.
-const planActionable = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
-		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team)
+const planActionable = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team))))
+		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team))
 		OR EXISTS (SELECT 1 FROM plan_review_assignments a JOIN users u ON u.id=a.reviewer_id WHERE a.plan_id=rev.plan_id AND a.revision=rev.revision
 			AND ` + validAssignment + `
 			AND (a.reviewer_id=viewer.id OR EXISTS (SELECT 1 FROM review_delegations d WHERE d.user_id=a.reviewer_id AND d.delegate_id=viewer.id
