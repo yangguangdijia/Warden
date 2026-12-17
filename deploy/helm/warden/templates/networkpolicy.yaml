@@ -20,6 +20,11 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "warden.labels" (dict "root" $root "component" (ternary "core" "gateway" (eq $component "gateway"))) | nindent 14 }}
+        {{- if eq $component "broker" }}
+        - podSelector:
+            matchLabels:
+              {{- include "warden.labels" (dict "root" $root "component" "core") | nindent 14 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ index (dict "gateway" 8081 "broker" 8082 "sandboxd" 8083) $component }}
@@ -37,7 +42,7 @@ spec:
   {{- end }}
   {{- $targets := list }}
   {{- if eq $component "core" }}
-    {{- $targets = list "gateway" }}
+    {{- $targets = list "gateway" "broker" }}
   {{- else if eq $component "gateway" }}
     {{- $targets = list "broker" }}
     {{- if $root.Values.sandboxd.enabled }}

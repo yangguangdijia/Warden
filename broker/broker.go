@@ -31,13 +31,14 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/internal/audit"
+	"github.com/yangguangdijia/warden/internal/envdisc"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
 // Connection is a target system. Secret is the decrypted credential (token or password).
 type Connection struct {
 	Name     string         `json:"name"`
-	Kind     string         `json:"kind"` // k8s | prometheus | git
+	Kind     string         `json:"kind"` // k8s | prometheus | git | xingshu (any envdisc source kind)
 	Endpoint string         `json:"endpoint"`
 	Config   map[string]any `json:"config"`
 	Secret   string         `json:"-"`
@@ -109,9 +110,13 @@ func (b *Broker) open(sealed []byte) (string, error) {
 
 // PutConnection creates or replaces a connection, encrypting its secret.
 func (b *Broker) PutConnection(ctx context.Context, c Connection) error {
-	switch c.Kind {
-	case "k8s", "prometheus", "git":
-	default:
+	return b.putConnection(ctx, c, "system:broker", false)
+}
+
+// putConnection stores a connection. keepSecret preserves the stored credential when no new
+// one is given (edits from the console never need to re-enter or read back the secret).
+func (b *Broker) putConnection(ctx context.Context, c Connection, actor string, keepSecret bool) error {
+	if _, ok := envdisc.Lookup(c.Kind); !ok {
 		return fmt.Errorf("unsupported connection kind %q", c.Kind)
 	}
 	if _, err := url.ParseRequestURI(c.Endpoint); err != nil {
@@ -122,12 +127,14 @@ func (b *Broker) PutConnection(ctx context.Context, c Connection) error {
 	if c.Secret != "" {
 		secret = b.seal(c.Secret)
 	}
+	keep := keepSecret && c.Secret == ""
 	_, err := b.pool.Exec(ctx, `INSERT INTO connections(name, kind, endpoint, config, secret) VALUES ($1,$2,$3,$4,$5)
-		ON CONFLICT (name) DO UPDATE SET kind=$2, endpoint=$3, config=$4, secret=$5, updated_at=now()`,
-		c.Name, c.Kind, strings.TrimRight(c.Endpoint, "/"), cfg, secret)
+		ON CONFLICT (name) DO UPDATE SET kind=$2, endpoint=$3, config=$4,
+		secret=CASE WHEN $6 THEN connections.secret ELSE $5 END, updated_at=now()`,
+		c.Name, c.Kind, strings.TrimRight(c.Endpoint, "/"), cfg, secret, keep)
 	if err == nil {
-		err = audit.Record(ctx, b.pool, audit.Entry{Actor: "system:broker", Action: "connection.put", Target: "connection:" + c.Name,
-			Detail: map[string]any{"kind": c.Kind, "endpoint": c.Endpoint, "hasSecret": c.Secret != ""}})
+		err = audit.Record(ctx, b.pool, audit.Entry{Actor: actor, Action: "connection.put", Target: "connection:" + c.Name,
+			Detail: map[string]any{"kind": c.Kind, "endpoint": c.Endpoint, "hasSecret": c.Secret != "", "keptSecret": keep}})
 	}
 	return err
 }
@@ -530,49 +537,63 @@ func (b *Broker) credential(ctx context.Context, c *Connection, l *lease) (strin
 		if ok && time.Until(cached.exp) > 30*time.Second {
 			return "Bearer " + cached.token, nil
 		}
-		ns, _ := tr["namespace"].(string)
-		sa, _ := tr["serviceAccount"].(string)
 		ttl := int(time.Until(l.ExpiresAt).Seconds())
-		if ttl < 600 {
-			ttl = 600 // Kubernetes minimum
-		}
-		body, _ := json.Marshal(map[string]any{"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
-			"spec": map[string]any{"expirationSeconds": ttl}})
-		client, err := b.httpClient(c)
+		token, exp, err := b.mintK8sToken(ctx, c, tr, ttl)
 		if err != nil {
 			return "", err
-		}
-		req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/v1/namespaces/%s/serviceaccounts/%s/token", c.Endpoint, ns, sa), bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+c.Secret)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-		var out struct {
-			Status struct {
-				Token               string    `json:"token"`
-				ExpirationTimestamp time.Time `json:"expirationTimestamp"`
-			} `json:"status"`
-		}
-		if resp.StatusCode != 201 || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Status.Token == "" {
-			return "", fmt.Errorf("TokenRequest failed: HTTP %d", resp.StatusCode)
 		}
 		b.mu.Lock()
-		b.tokens[l.ID] = shortToken{token: out.Status.Token, exp: out.Status.ExpirationTimestamp}
+		b.tokens[l.ID] = shortToken{token: token, exp: exp}
 		b.mu.Unlock()
-		return "Bearer " + out.Status.Token, nil
+		return "Bearer " + token, nil
 	case "git":
 		return "Bearer " + c.Secret, nil
 	default:
-		if user, _ := c.Config["username"].(string); user != "" {
-			req, _ := http.NewRequest("GET", "http://x", nil)
-			req.SetBasicAuth(user, c.Secret)
-			return req.Header.Get("Authorization"), nil
-		}
-		return "Bearer " + c.Secret, nil
+		return promAuth(c), nil
 	}
+}
+
+// mintK8sToken exchanges the stored credential for a short-lived ServiceAccount token.
+func (b *Broker) mintK8sToken(ctx context.Context, c *Connection, tr map[string]any, ttl int) (string, time.Time, error) {
+	ns, _ := tr["namespace"].(string)
+	sa, _ := tr["serviceAccount"].(string)
+	if ttl < 600 {
+		ttl = 600 // Kubernetes minimum
+	}
+	body, _ := json.Marshal(map[string]any{"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+		"spec": map[string]any{"expirationSeconds": ttl}})
+	client, err := b.httpClient(c)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/v1/namespaces/%s/serviceaccounts/%s/token", c.Endpoint, ns, sa), bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+c.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Status struct {
+			Token               string    `json:"token"`
+			ExpirationTimestamp time.Time `json:"expirationTimestamp"`
+		} `json:"status"`
+	}
+	if resp.StatusCode != 201 || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Status.Token == "" {
+		return "", time.Time{}, fmt.Errorf("TokenRequest failed: HTTP %d", resp.StatusCode)
+	}
+	return out.Status.Token, out.Status.ExpirationTimestamp, nil
+}
+
+// promAuth builds the Prometheus Authorization header (Basic when a username is configured).
+func promAuth(c *Connection) string {
+	if user, _ := c.Config["username"].(string); user != "" {
+		req, _ := http.NewRequest("GET", "http://x", nil)
+		req.SetBasicAuth(user, c.Secret)
+		return req.Header.Get("Authorization")
+	}
+	return "Bearer " + c.Secret
 }
 
 type proxyReq struct {

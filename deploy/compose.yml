@@ -48,6 +48,8 @@ services:
       WARDEN_BOOTSTRAP_ADMIN: ${WARDEN_BOOTSTRAP_ADMIN:-true}
       WARDEN_BOOTSTRAP_ADMIN_USERNAME: ${WARDEN_BOOTSTRAP_ADMIN_USERNAME:-admin}
       WARDEN_DATA_DIR: /var/lib/warden
+      WARDEN_BROKER_URL: http://broker:8082
+      WARDEN_BROKER_ADMIN_TOKEN: ${WARDEN_BROKER_ADMIN_TOKEN:-}
     volumes: [core-data:/var/lib/warden]
     ports: ["127.0.0.1:8080:8080"]
     healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"], interval: 10s}
@@ -74,6 +76,7 @@ services:
       <<: *env
       WARDEN_BROKER_TOKEN: ${WARDEN_BROKER_TOKEN:?}
       WARDEN_BROKER_KEY: ${WARDEN_BROKER_KEY:?}
+      WARDEN_BROKER_ADMIN_TOKEN: ${WARDEN_BROKER_ADMIN_TOKEN:-}
     depends_on: {core: {condition: service_started}}
     networks: [data, control, egress]
 

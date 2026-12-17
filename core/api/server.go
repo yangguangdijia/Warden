@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/envmap"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/harness"
 	"github.com/yangguangdijia/warden/core/memory"
@@ -53,6 +54,7 @@ type Server struct {
 	livePoll      time.Duration
 	liveHeartbeat time.Duration
 	sso           *sso.Service
+	env           *envmap.Service
 }
 
 // SetBootstrap lets the API remove the generated first-run password file once
@@ -61,7 +63,7 @@ func (s *Server) SetBootstrap(c users.BootstrapConfig) { s.bootstrap = &c }
 
 // New builds the API server with a fail-closed execution gate by default.
 func New(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client, web fs.FS, secureCookie bool) *Server {
-	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie, sso: sso.New(pool)}
+	return &Server{pool: pool, bots: &bots.Service{Pool: pool}, missions: &missions.Service{Pool: pool}, watch: &watch.Service{Pool: pool}, metrics: &metrics.Service{Pool: pool}, models: models, gw: gw, web: web, gate: grants.FailClosedGate(), secureCookie: secureCookie, sso: sso.New(pool), env: &envmap.Service{Pool: pool}}
 }
 
 // WithExecutionGate sets the execution authorization gate (nil defaults to fail-closed).
@@ -298,6 +300,7 @@ func (s *Server) Handler() http.Handler {
 	s.skillRoutes(api)
 	s.inboxRoutes(api)
 	s.scheduleRoutes(api)
+	s.envRoutes(api)
 	s.watchRoutes(mux, api)
 	s.insightRoutes(api)
 	api.Handle("POST /api/estop", h(s.estop))
