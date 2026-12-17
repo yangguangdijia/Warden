@@ -472,3 +472,69 @@ func TestNeedsHumanCanBeStopped(t *testing.T) {
 		t.Fatalf("needs_human actions: %v", taskActions("needs_human", ""))
 	}
 }
+
+// The Bot team's lead may pause, resume and stop the team's tasks through the existing control
+// endpoint, the same people who may intervene; plain members and other teams' leads may not.
+func TestTeamLeadCanControlTask(t *testing.T) {
+	f := newLiveFixture(t)
+	f.exec(t, `UPDATE tasks SET status='running', control='', error='', finished_at=NULL WHERE id=$1`, f.task)
+	control := func(user, action string) (int, map[string]any) {
+		t.Helper()
+		resp := f.request(t, "POST", "/api/tasks/"+f.task+"/control", user, `{"action":"`+action+`"}`, nil)
+		defer resp.Body.Close()
+		out := map[string]any{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	detail := func(user string) map[string]any {
+		t.Helper()
+		resp := f.request(t, "GET", "/api/tasks/"+f.task, user, "", nil)
+		defer resp.Body.Close()
+		out := map[string]any{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	state := func() (string, string) {
+		t.Helper()
+		var status, ctl string
+		if err := f.pool.QueryRow(context.Background(), `SELECT status, control FROM tasks WHERE id=$1`, f.task).Scan(&status, &ctl); err != nil {
+			t.Fatal(err)
+		}
+		return status, ctl
+	}
+	for _, user := range []string{"carol", "otto", "eve", "audrey"} {
+		if code, out := control(user, "pause"); code != http.StatusForbidden || errCode(out) != "forbidden" {
+			t.Fatalf("%s pause: %d %v", user, code, out)
+		}
+	}
+	if d := detail("carol"); d["task"].(map[string]any)["can_control"] != false || len(d["actions"].([]any)) != 0 {
+		t.Fatalf("plain member offered control: %v %v", d["task"].(map[string]any)["can_control"], d["actions"])
+	}
+	if d := detail("lena"); d["task"].(map[string]any)["can_control"] != true || len(d["actions"].([]any)) != 2 {
+		t.Fatalf("lead control actions: %v", d["actions"])
+	}
+	if code, out := control("lena", "pause"); code != http.StatusOK {
+		t.Fatalf("lead pause: %d %v", code, out)
+	}
+	if _, ctl := state(); ctl != "pause" || f.lastGatewayCall() != "POST /v1/tasks/"+f.task+"/freeze" {
+		t.Fatalf("after pause: control=%s gateway=%s", ctl, f.lastGatewayCall())
+	}
+	f.exec(t, `UPDATE tasks SET status='paused' WHERE id=$1`, f.task)
+	if code, out := control("lena", "resume"); code != http.StatusOK {
+		t.Fatalf("lead resume: %d %v", code, out)
+	}
+	if status, ctl := state(); status != "running" || ctl != "" {
+		t.Fatalf("after resume: %s %s", status, ctl)
+	}
+	f.exec(t, `UPDATE tasks SET status='needs_human' WHERE id=$1`, f.task)
+	if code, out := control("lena", "stop"); code != http.StatusOK {
+		t.Fatalf("lead stop: %d %v", code, out)
+	}
+	if status, _ := state(); status != "stopped" {
+		t.Fatalf("after stop: %s", status)
+	}
+	var audits int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE actor='user:lena' AND target=$1 AND action IN ('task.pause','task.resume','task.stop')`, "task:"+f.task).Scan(&audits); err != nil || audits != 3 {
+		t.Fatalf("control audits: %d %v", audits, err)
+	}
+}
