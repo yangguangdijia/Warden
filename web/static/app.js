@@ -9,6 +9,8 @@ import { registerGovernanceCenter } from './governance-center.js';
 import { registerUsers, renderPasswordChange } from './users.js';
 import { registerInbox } from './inbox.js';
 import { registerModels } from './models.js';
+import { registerEnvMap } from './envmap.js';
+import { registerOnboard } from './onboard.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -88,6 +90,7 @@ const NAV = [
   ['执行', [['#/console', '方案审阅'], ['#/admin/tasks', '任务'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/sandboxes', '沙箱']]],
   ['治理', [['#/admin/bots', 'Bot'], ['#/admin/approvals', '审批记录'], ['#/memory', '记忆'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停'],
     ['#/governance', '治理中心'], ['#/admin/watch', '值守规则']]],
+  ['环境', [['#/envmap', '环境地图'], ['#/envmap/onboard', '接入环境', 'sec']]],
   ['系统', [['#/admin/models', '模型', 'sec'], ['#/admin/users', '用户', 'admin'], ['#/admin/metrics', '效率度量']]],
 ];
 // 不在侧栏中的页面归属到哪个入口（面包屑与高亮）。
@@ -917,6 +920,8 @@ registerUsers({route, api, esc, tag, table, fmt, toast, act, current, poll, acti
 registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 registerModels({route, api, esc, fmt, toast, current, table, go, user: () => me});
+registerEnvMap({route, api, esc, table, fmt, toast, act, current, user: () => me});
+registerOnboard({route, api, esc, tag, table, fmt, toast, act, current, user: () => me});
 const inbox = registerInbox({route, api, esc, fmt, tag, toast, current, approvalBody, render: () => render(), user: () => me});
 countTodo = inbox.count;
 render();
