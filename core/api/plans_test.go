@@ -53,6 +53,7 @@ func newPlanFixture(test *testing.T) *planFixture {
 	testdb.User(test, fixture.pool, "requester", "orders", nil, scope)
 	testdb.User(test, fixture.pool, "teammate", "orders", nil, scope)
 	testdb.User(test, fixture.pool, "admin", "other", []string{"admin"}, scope)
+	testdb.User(test, fixture.pool, "stranger", "other", nil, scope)
 	hash, err := bcrypt.GenerateFromPassword([]byte("synthetic-test-only"), bcrypt.MinCost)
 	if err != nil {
 		test.Fatal(err)
@@ -241,7 +242,7 @@ func TestV3PendingPlanList(test *testing.T) {
 func TestV3PlanReviewFlow(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
-	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "admin")
+	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "stranger")
 	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核实订单汇总", Target: "一组汇总", Environment: "本地"}, Steps: []string{"k8s.read.pods"}, IdempotencyKey: "request-1"}
 	fixture.check(test, http.DefaultClient, "POST", "/api/v3/requests", input, 401, "unauthenticated")
 	fixture.check(test, outsider, "POST", "/api/v3/requests", input, 404, "bot_not_found")
@@ -442,30 +443,52 @@ func TestV3PlanExpiryAndRestart(test *testing.T) {
 func TestV3PlanUnassignedReviewers(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
-	outsider := fixture.login(test, "admin")
+	outsider := fixture.login(test, "stranger")
+	var adminID string
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT id::text FROM users WHERE username='admin'`).Scan(&adminID); err != nil {
+		test.Fatal(err)
+	}
 	makeInput := func(key, target, environment string) plans.Submission {
 		return plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "合成值班摘要", Target: target, Environment: environment}, IdempotencyKey: key}
 	}
-	assertHeld := func(client *http.Client, plan plans.Plan, status string) {
+	refuse := func(client *http.Client, plan plans.Plan) {
 		test.Helper()
-		if plan.Status != status || plan.Draft.ReviewerID != "" {
-			test.Errorf("expected unassigned %s, got %s, reviewer %q", status, plan.Status, plan.Draft.ReviewerID)
-		}
 		path := "/api/v3/plans/" + plan.PlanID
 		fixture.check(test, client, "GET", path, nil, 200, "")
 		for _, decision := range []string{"reject", "return", "approve"} {
 			fixture.check(test, client, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: 1, Digest: plan.Digest},
 				Decision: decision, Reason: "本人代批不生效", IdempotencyKey: decision}, 403, "not_reviewer")
 		}
+	}
+	// 团队内无人可审（Bot 负责人自己发起，或负责人不在 Bot 所属团队）：转给管理员并通知。
+	toAdmin := func(client *http.Client, plan plans.Plan) {
+		test.Helper()
+		plan = fixture.check(test, client, "GET", "/api/v3/plans/"+plan.PlanID, nil, 200, "")
+		if plan.Status != "pending_review" || plan.Draft.ReviewerID != adminID || plan.ReviewState == nil || plan.ReviewState.Fallback != plans.SourceAdmin {
+			test.Errorf("expected admin fallback, got %s, reviewer %q, %+v", plan.Status, plan.Draft.ReviewerID, plan.ReviewState)
+		}
+		refuse(client, plan)
+		var notes int
+		if err := fixture.pool.QueryRow(test.Context(), `SELECT count(*) FROM notifications WHERE link=$1 AND user_id=$2`,
+			"/api/v3/plans/"+plan.PlanID+"?revision=1", adminID).Scan(&notes); err != nil || notes != 1 {
+			test.Errorf("admin notice: %d %v", notes, err)
+		}
+	}
+	assertHeld := func(client *http.Client, plan plans.Plan, status string) {
+		test.Helper()
+		if plan.Status != status || plan.Draft.ReviewerID != "" {
+			test.Errorf("expected unassigned %s, got %s, reviewer %q", status, plan.Status, plan.Draft.ReviewerID)
+		}
+		refuse(client, plan)
 		var notes, reviewers, audits int
 		if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM notifications WHERE link=$1),
 			(SELECT count(reviewer_id) FROM plan_revisions WHERE plan_id=$2),(SELECT count(*) FROM audit_log WHERE target=$3)`,
-			path+"?revision=1", plan.PlanID, "plan:"+plan.PlanID).Scan(&notes, &reviewers, &audits); err != nil || notes != 0 || reviewers != 0 || audits != 1 {
+			"/api/v3/plans/"+plan.PlanID+"?revision=1", plan.PlanID, "plan:"+plan.PlanID).Scan(&notes, &reviewers, &audits); err != nil || notes != 0 || reviewers != 0 || audits != 1 {
 			test.Errorf("unassigned notes/reviewers/audits: %d/%d/%d, %v", notes, reviewers, audits, err)
 		}
 	}
 	ownPlan := fixture.check(test, owner, "POST", "/api/v3/requests", makeInput("self", "示例", "测试"), 201, "")
-	assertHeld(owner, ownPlan, "awaiting_reviewer")
+	toAdmin(owner, ownPlan)
 	ambiguous := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("unclear", "", ""), 201, "")
 	assertHeld(requester, ambiguous, "needs_clarification")
 	if len(ambiguous.Draft.Questions) != 2 {
@@ -481,10 +504,16 @@ func TestV3PlanUnassignedReviewers(test *testing.T) {
 		test.Fatal(err)
 	}
 	crossTeam := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross", "示例", "本地"), 201, "")
-	assertHeld(requester, crossTeam, "awaiting_reviewer")
+	toAdmin(requester, crossTeam)
 	unfinished := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross-unknown", "", "本地"), 201, "")
 	assertHeld(requester, unfinished, "needs_clarification")
-	for _, plan := range []plans.Plan{crossTeam, unfinished, resolved} {
+	// 连管理员也没有：停在待指派，不通知任何人。
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE users SET disabled=true WHERE username='admin'`); err != nil {
+		test.Fatal(err)
+	}
+	nobody := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("nobody", "示例", "本地"), 201, "")
+	assertHeld(requester, nobody, "awaiting_reviewer")
+	for _, plan := range []plans.Plan{crossTeam, unfinished, resolved, nobody} {
 		fixture.check(test, outsider, "GET", "/api/v3/plans/"+plan.PlanID, nil, 404, "plan_not_found")
 	}
 	fixture.assertNoExecution(test)

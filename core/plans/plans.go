@@ -88,6 +88,7 @@ type Plan struct {
 	Review      *Review                `json:"review,omitempty"`
 	Grant       *grants.ExecutionGrant `json:"grant,omitempty"`
 	TaskID      string                 `json:"taskId,omitempty"`
+	ReviewState *ReviewState           `json:"reviewState,omitempty"`
 	// Planning and ExecutionPlan come from the read-only planning phase (migration 021).
 	Planning      *PlanningInfo  `json:"planning,omitempty"`
 	ExecutionPlan *execplan.Plan `json:"executionPlan,omitempty"`

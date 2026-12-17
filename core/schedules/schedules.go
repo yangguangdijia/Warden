@@ -16,7 +16,12 @@ import (
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
-type Service struct{ Pool *pgxpool.Pool }
+type Service struct {
+	Pool *pgxpool.Pool
+	// Jobs run after every scheduler tick (review reminders/escalation, notification delivery). Each job
+	// must be idempotent and safe on several instances.
+	Jobs []func(context.Context) error
+}
 type Input struct {
 	Bot         string `json:"bot"`
 	Instruction string `json:"instruction"`
@@ -142,6 +147,11 @@ func (s Service) Run(ctx context.Context) {
 	for {
 		if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("周期调度失败", "err", err)
+		}
+		for _, job := range s.Jobs {
+			if err := job(ctx); err != nil && ctx.Err() == nil {
+				slog.Error("周期作业失败", "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -17,6 +17,7 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
+	"github.com/yangguangdijia/warden/core/notify"
 	"github.com/yangguangdijia/warden/core/plans/execplan"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/internal/audit"
@@ -278,12 +279,22 @@ func finishTx(ctx context.Context, tx pgx.Tx, runID string, ep *execplan.Plan, e
 			return err
 		}
 		detail["planDigest"], detail["digest"], detail["steps"], detail["maxRisk"] = planDigest, combined, len(ep.Steps), ep.Summary.MaxRisk
-		if reviewer != "" {
-			if err := inbox.Add(ctx, tx, reviewer, "plan", "执行计划已生成，待你审阅", title, link); err != nil {
-				return err
-			}
+		target := &Plan{PlanID: planID, Revision: revision, RequestedBy: requester}
+		if err := upgradeRiskFromPlan(ctx, tx, target, ep); err != nil {
+			return err
 		}
-		return audit.Append(ctx, tx, audit.Entry{Actor: "system:planner", Action: "plan.planning.ready", Target: "plan:" + planID, Detail: detail})
+		if err := audit.Append(ctx, tx, audit.Entry{Actor: "system:planner", Action: "plan.planning.ready", Target: "plan:" + planID, Detail: detail}); err != nil {
+			return err
+		}
+		// 计划就绪通知发给全部有效评审人（及其在期代理人），不只是首位评审人。
+		reviewers, err := activeReviewers(ctx, tx, target)
+		if err != nil {
+			return err
+		}
+		if len(reviewers) == 0 && reviewer != "" {
+			reviewers = []string{reviewer}
+		}
+		return notifyReviewers(ctx, tx, target, reviewers, notify.TypeReviewPending, "执行计划已生成，待你审阅", fmt.Sprintf("planned:%d", attempt))
 	}
 	if errMsg == "" {
 		errMsg = "规划失败"
@@ -294,14 +305,116 @@ func finishTx(ctx context.Context, tx pgx.Tx, runID string, ep *execplan.Plan, e
 		return err
 	}
 	detail["error"] = errMsg
-	for _, to := range []string{reviewer, requester} {
-		if to != "" {
-			if err := inbox.Add(ctx, tx, to, "plan", "执行计划生成失败："+errMsg, title, link); err != nil {
+	if requester != "" {
+		if err := inbox.Add(ctx, tx, requester, "plan", "执行计划生成失败："+errMsg, title, link); err != nil {
+			return err
+		}
+	}
+	target := &Plan{PlanID: planID, Revision: revision, RequestedBy: requester}
+	reviewers, err := activeReviewers(ctx, tx, target)
+	if err != nil {
+		return err
+	}
+	if len(reviewers) == 0 && reviewer != "" {
+		reviewers = []string{reviewer}
+	}
+	if err := notifyReviewers(ctx, tx, target, reviewers, notify.TypeReviewPending, "执行计划生成失败："+errMsg, fmt.Sprintf("planfail:%d", attempt)); err != nil {
+		return err
+	}
+	return audit.Append(ctx, tx, audit.Entry{Actor: "system:planner", Action: "plan.planning.failed", Target: "plan:" + planID, Detail: detail})
+}
+
+// upgradeRiskFromPlan re-evaluates the risk once the execution plan is known: a step whose catalog
+// risk is high, or a mutating step aimed at production, makes the revision high risk. A revision
+// assigned as normal risk is then raised to two approvals (four eyes), gets a security reviewer when
+// the Bot's policy asks for one, and gains reviewers from the fallback tiers when it has too few.
+func upgradeRiskFromPlan(ctx context.Context, tx pgx.Tx, plan *Plan, ep *execplan.Plan) error {
+	high := false
+	for _, step := range ep.Steps {
+		if step.Risk == policy.RiskHigh || (execplan.IsMutating(step.Risk) && mentionsProd(append(slices.Clone(step.Target.Clusters), step.Target.Namespaces...)...)) {
+			high = true
+		}
+	}
+	if !high {
+		return nil
+	}
+	var botID string
+	var required int
+	var security bool
+	err := tx.QueryRow(ctx, `UPDATE plan_review_meta m SET high_risk=true, required_approvals=GREATEST(m.required_approvals,2),
+		security_required=m.security_required OR coalesce((SELECT p.high_risk_security FROM bot_review_policies p WHERE p.bot_id=rev.bot_id),false)
+		FROM plan_revisions rev WHERE rev.plan_id=m.plan_id AND rev.revision=m.revision AND m.plan_id=$1 AND m.revision=$2 AND NOT m.high_risk
+		RETURNING rev.bot_id::text, m.required_approvals, m.security_required`, plan.PlanID, plan.Revision).Scan(&botID, &required, &security)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	facts, err := loadBotFacts(ctx, tx, botID, plan.RequestedBy)
+	if err != nil {
+		return err
+	}
+	policyCfg, err := LoadReviewPolicy(ctx, tx, botID)
+	if err != nil {
+		return err
+	}
+	var regular, securityCount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE a.source<>'security'), count(*) FILTER (WHERE a.source='security')
+		FROM plan_review_assignments a JOIN users u ON u.id=a.reviewer_id AND NOT u.disabled WHERE a.plan_id=$1 AND a.revision=$2 AND a.revoked_at IS NULL`,
+		plan.PlanID, plan.Revision).Scan(&regular, &securityCount); err != nil {
+		return err
+	}
+	assign := func(c Candidate, source string) (bool, error) {
+		tag, err := tx.Exec(ctx, `INSERT INTO plan_review_assignments(plan_id,revision,reviewer_id,source) VALUES ($1,$2,$3,$4)
+			ON CONFLICT (plan_id,revision,reviewer_id) DO NOTHING`, plan.PlanID, plan.Revision, c.ID, source)
+		return err == nil && tag.RowsAffected() > 0, err
+	}
+	var added []string
+	for _, source := range []string{SourceLead, SourceGroup, SourceAdmin} {
+		if regular >= required {
+			break
+		}
+		people, err := tier(ctx, tx, source, facts, policyCfg.GroupID, plan.RequestedBy)
+		if err != nil {
+			return err
+		}
+		for _, c := range people {
+			if regular >= required {
+				break
+			}
+			ok, err := assign(c, source)
+			if err != nil {
 				return err
+			}
+			if ok {
+				regular++
+				added = append(added, c.ID)
 			}
 		}
 	}
-	return audit.Append(ctx, tx, audit.Entry{Actor: "system:planner", Action: "plan.planning.failed", Target: "plan:" + planID, Detail: detail})
+	if security && securityCount == 0 {
+		people, err := tier(ctx, tx, SourceSecurity, facts, "", plan.RequestedBy)
+		if err != nil {
+			return err
+		}
+		if len(people) == 0 {
+			if people, err = tier(ctx, tx, SourceAdmin, facts, "", plan.RequestedBy); err != nil {
+				return err
+			}
+		}
+		for _, c := range people {
+			ok, err := assign(c, SourceSecurity)
+			if err != nil {
+				return err
+			}
+			if ok {
+				added = append(added, c.ID)
+			}
+		}
+	}
+	return audit.Append(ctx, tx, audit.Entry{Actor: "system:planner", Action: "plan.review.high_risk", Target: "plan:" + plan.PlanID,
+		Detail: map[string]any{"revision": plan.Revision, "requiredApprovals": required, "securityRequired": security, "added": added}})
 }
 
 // RecordPlanningCall appends one planning-phase read or preview call to its run and the audit chain.
