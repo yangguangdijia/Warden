@@ -12,8 +12,9 @@
 - **急停与审计**：可按全局、团队或 Bot 急停，并同时吊销作用域内的执行授权；所有关键操作写入可校验的审计哈希链，支持按 trace 回溯。
 - **隔离执行**：需要运行代码时在 S1 Docker 沙箱中执行；工作卷身份核验失败的沙箱被隔离保留取证，管理员或安全人员在「沙箱」页确认后清除。
 - **模型与成本可控**：接入 OpenAI 兼容模型，按档位路由、限流，按 Bot 设置月度预算；未配置时使用内置离线模型。
+- **环境地图**：只读接入星枢、Kubernetes、Prometheus 和 Git，把资源和依赖关系整理成可确认的地图，按业务系统和环境筛选。
 - **可接入**：REST、Webhook、只读 MCP 观察；可选飞书通知、可选 Mem0 记忆召回。
-- **Web 管理端**：清单优先的界面，登录后默认进入「我的待办」，把需要本人处理的方案审阅、审批、记忆候选和执行回执汇成一张列表，点开在右侧详情直接处理；左侧导航按工作台、执行、治理、系统分组，顶栏显示急停状态，`Ctrl K` 快速跳转。窄屏下导航收为抽屉。
+- **Web 管理端**：清单优先的界面，登录后默认进入「我的待办」，把需要本人处理的方案审阅、审批、记忆候选和执行回执汇成一张列表，点开在右侧详情直接处理；左侧导航按工作台、执行、治理、环境、系统分组，顶栏显示急停状态，`Ctrl K` 快速跳转。窄屏下导航收为抽屉。
 
 ## 快速开始
 
@@ -112,6 +113,7 @@ Web / REST / Webhook / MCP
 | `WARDEN_GATEWAY_TOKEN` / `WARDEN_BROKER_TOKEN` / `WARDEN_SANDBOXD_TOKEN` | 服务间 | 各自独立的 Bearer 令牌（必填） |
 | `WARDEN_GATEWAY_URL` / `WARDEN_BROKER_URL` / `WARDEN_SANDBOXD_URL` | core / gateway | 下游服务地址 |
 | `WARDEN_CORE_ADDR` 等 `*_ADDR` | 各服务 | 监听地址，默认 `:8080`–`:8083` |
+| `WARDEN_BROKER_ADMIN_TOKEN` | core / broker | 凭据代理管理接口令牌，供环境地图登记连接和扫描；两边取值一致且与 `WARDEN_BROKER_TOKEN` 不同；留空则环境地图只读 |
 | `WARDEN_BROKER_KEY` | broker | 连接密钥加密主密钥，≥32 字符，丢失后无法解密已存凭据 |
 | `WARDEN_EXECUTION_ENABLED` | core / gateway | 执行总开关，默认 `false` |
 | `WARDEN_SECURE_COOKIE` | core | HTTPS 部署时设为 `true` |
@@ -165,6 +167,20 @@ warden connection add -name n -kind k8s|prometheus|git -endpoint URL [-secret-en
 ```
 
 MCP 客户端（Streamable HTTP）连接 `http://<host>/mcp`，使用 `Authorization: Bearer <token>`；只提供按账号权限过滤的只读工具。
+
+### 环境地图
+
+环境地图记录 Bot 可能操作的对象：集群、命名空间、工作负载、服务、入口、主机、数据库、代码仓库和监控对象，以及它们之间的运行、依赖、暴露、监控和部署关系。
+
+**启用管理令牌。** 生成一个随机值（`openssl rand -hex 32`），同时配置给 core 和 broker 的 `WARDEN_BROKER_ADMIN_TOKEN`，不要与 `WARDEN_BROKER_TOKEN` 相同。Compose 写在 `deploy/.env`；Helm 在 `secrets.existingSecret` 指向的 Secret 中加入同名键（可选键，缺省时不影响启动）；systemd 写在 `/etc/warden/warden.env`。未配置时可以浏览已有数据，但不能登记数据源或扫描。
+
+**接入环境。** 管理员或安全人员在侧栏「环境 → 接入环境」选择数据源，推荐先接入星枢，它会一并带出纳管的集群、主机、监控数据源和资产树里的业务系统与环境；也可以直连 Kubernetes、Prometheus 或 Git。请使用只读凭据：向导会检测连通性，并提示凭据是否带写权限。凭据交给凭据代理加密保存，发现过程只做读取。登记后执行首次扫描，并可设置 1 小时到 7 天的定期重扫。
+
+**确认与维护。** 扫描结果先是「待确认」，管理员或安全人员确认后，团队成员才能看到本团队负责或在自己资源范围内的资源；审计员可查看全部。之后的重扫若发现属性变化、新增或消失，会列在「待确认变化」中，确认后才生效。业务系统、环境、负责团队和重要级别只能人工填写，扫描不会改动；某数据源自动发现的关系在重扫时整体更新，人工录入的关系保留。
+
+**作为任务目标。** 直连 Kubernetes 的集群可以作为任务目标。只从星枢发现的集群也能选中，但没有直连凭据，标为「不可执行」，工具无法直接对其执行。
+
+拓扑页点选节点查看详情、关系和变化记录，可调整邻居层数，按名称高亮，滚轮缩放、拖动平移。
 
 ## 文档
 
