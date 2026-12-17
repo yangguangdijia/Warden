@@ -57,10 +57,12 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	return draft, team, err
 }
 
-// planActionable: the viewer is the requester (own plans) or a current reviewer / active delegate of one.
+// planActionable: the viewer is the requester (own plans) or a reviewer whose assignment is still valid
+// (see validAssignment), or an active delegate of one.
 const planActionable = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
 		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team)
-		OR EXISTS (SELECT 1 FROM plan_review_assignments a WHERE a.plan_id=rev.plan_id AND a.revision=rev.revision AND a.revoked_at IS NULL
+		OR EXISTS (SELECT 1 FROM plan_review_assignments a JOIN users u ON u.id=a.reviewer_id WHERE a.plan_id=rev.plan_id AND a.revision=rev.revision
+			AND ` + validAssignment + `
 			AND (a.reviewer_id=viewer.id OR EXISTS (SELECT 1 FROM review_delegations d WHERE d.user_id=a.reviewer_id AND d.delegate_id=viewer.id
 				AND d.revoked_at IS NULL AND clock_timestamp()>=d.starts_at AND clock_timestamp()<d.ends_at))))`
 

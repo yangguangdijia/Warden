@@ -144,6 +144,11 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 			result = plan
 			return nil
 		}
+		if el != nil && votes != nil && input.Decision == "approve" && slices.ContainsFunc(el.Votes, func(v Vote) bool { return v.ReviewerID == actor.ID }) {
+			// 同一评审人对同一修订只计一票：换了幂等键的重复批准不再记票，返回当前结果。
+			result, err = tx.ReloadPlan(ctx, actor, planID)
+			return err
+		}
 		if el != nil && !el.CanAct {
 			reason := el.Reason
 			if reason == "" {

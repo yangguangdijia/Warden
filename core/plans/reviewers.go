@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 
@@ -105,11 +106,33 @@ func mentionsProd(values ...string) bool {
 	return false
 }
 
+// highRiskTools are tools whose catalog risk is high; set once at start-up from the gateway catalog.
+var highRiskTools atomic.Pointer[map[string]bool]
+
+// SetHighRiskTools records the tools the gateway catalog marks as high risk. A plan that lists one of
+// them is high risk regardless of environment.
+func SetHighRiskTools(names []string) {
+	m := make(map[string]bool, len(names))
+	for _, name := range names {
+		m[name] = true
+	}
+	highRiskTools.Store(&m)
+}
+
+func isHighRiskTool(name string) bool {
+	m := highRiskTools.Load()
+	return m != nil && (*m)[name]
+}
+
 // PlanRisk classifies a plan for the reviewer policy: "read" when every step only reads, "high" when a
-// change touches production (the same escalation the runtime policy applies), "change" otherwise.
+// change targets production or a step is a high-risk tool, "change" otherwise. High-risk plans need
+// two distinct approvals (four eyes).
 func PlanRisk(steps []string, details Details, scope *charter.Scope) string {
 	change := false
 	for _, step := range steps {
+		if isHighRiskTool(step) {
+			return "high"
+		}
 		if !stepIsRead(step) {
 			change = true
 		}
@@ -240,6 +263,10 @@ func ResolveReviewers(ctx context.Context, q db.Querier, botID, requesterID stri
 		return Resolution{}, err
 	}
 	res := Resolution{Policy: policy}
+	res.HighRisk = PlanRisk(steps, details, scope) == "high"
+	if res.HighRisk && res.Policy.RequiredApprovals < 2 {
+		res.Policy.RequiredApprovals = 2
+	}
 	order := []string{policy.Source}
 	for _, s := range []string{SourceLead, SourceGroup, SourceAdmin} {
 		if s != policy.Source {
@@ -247,7 +274,7 @@ func ResolveReviewers(ctx context.Context, q db.Querier, botID, requesterID stri
 		}
 	}
 	for i, source := range order {
-		if i > 0 && len(res.Reviewers) >= policy.RequiredApprovals {
+		if i > 0 && len(res.Reviewers) >= res.Policy.RequiredApprovals {
 			break
 		}
 		people, err := tier(ctx, q, source, facts, policy.GroupID, requesterID)
@@ -261,17 +288,28 @@ func ResolveReviewers(ctx context.Context, q db.Querier, botID, requesterID stri
 			res.Note = fallbackNotes[source]
 		}
 	}
-	res.HighRisk = PlanRisk(steps, details, scope) == "high"
 	res.SecurityRequired = res.HighRisk && policy.HighRiskSecurity
 	if res.SecurityRequired {
 		if res.Security, err = tier(ctx, q, SourceSecurity, facts, "", requesterID); err != nil {
 			return Resolution{}, err
 		}
 		if len(res.Security) == 0 {
-			res.Note = strings.TrimPrefix(res.Note+"；", "；") + "高风险方案需要安全角色批准，但当前没有可用的安全人员"
+			// 没有可用的安全人员：由管理员承担安全复核。
+			admins, err := tier(ctx, q, SourceAdmin, facts, "", requesterID)
+			if err != nil {
+				return Resolution{}, err
+			}
+			for _, c := range admins {
+				res.Security = append(res.Security, Candidate{ID: c.ID, Username: c.Username, Source: SourceSecurity})
+			}
+			note := "高风险方案需要安全复核，当前没有可用的安全人员，已转给管理员"
+			if len(admins) == 0 {
+				note = "高风险方案需要安全复核，但当前没有可用的安全人员或管理员"
+			}
+			res.Note = strings.TrimPrefix(res.Note+"；", "；") + note
 		}
 	}
-	if len(res.Reviewers) > 0 && len(res.Reviewers) < policy.RequiredApprovals && res.Note == "" {
+	if len(res.Reviewers) > 0 && len(res.Reviewers) < res.Policy.RequiredApprovals && res.Note == "" {
 		res.Note = "可用评审人不足所需批准人数"
 	}
 	return res, nil
@@ -324,6 +362,25 @@ type Eligibility struct {
 	Votes            []Vote
 }
 
+// validAssignment holds when assignment a (holder u, Bot b) is active and its holder still qualifies
+// for the source it was assigned through. An admin may hold a security assignment when the plan had to
+// be handed to admins because no security reviewer was available.
+const validAssignment = `a.revoked_at IS NULL AND NOT u.disabled AND (
+		(a.source='owner' AND b.owner_id=u.id AND b.team<>'' AND u.team=b.team) OR
+		(a.source='lead' AND 'lead'=ANY(u.roles) AND u.team=b.team) OR
+		(a.source='group' AND u.team=b.team AND EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id
+			WHERE m.user_id=u.id AND g.team=b.team)) OR
+		(a.source='admin' AND 'admin'=ANY(u.roles)) OR
+		(a.source='security' AND u.roles && ARRAY['security','admin']::text[]) OR
+		(a.source IN ('escalated','reassigned') AND (u.team=b.team OR 'admin'=ANY(u.roles))))`
+
+// delegateQualifies holds when the delegate me could review this Bot's plans in their own right: owner
+// of the Bot, a lead or approval group member of its team, or an admin. A delegate without that standing
+// cannot approve through someone else's assignment.
+const delegateQualifies = `(me.team=b.team AND b.team<>'' AND (b.owner_id=me.id OR 'lead'=ANY(me.roles) OR EXISTS (SELECT 1 FROM approval_group_members m
+		JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=me.id AND g.team=b.team))) OR 'admin'=ANY(me.roles) OR
+		(a.source='security' AND 'security'=ANY(me.roles))`
+
 // eligibilityFor evaluates the actor against the active assignments of the locked revision.
 // It re-checks every condition at decision time: an account disabled, moved team, lost its role or left
 // the group since assignment can no longer decide, and a delegate must still be inside the window.
@@ -344,18 +401,9 @@ func eligibilityFor(ctx context.Context, q db.Querier, actorID string, plan *Pla
 		el.Reason = "发起人不能审批自己的需求"
 		return el, nil
 	}
-	// valid(x) = x is an active assignment whose holder still qualifies for its source.
-	const valid = `a.revoked_at IS NULL AND NOT u.disabled AND (
-		(a.source='owner' AND b.owner_id=u.id AND b.team<>'' AND u.team=b.team) OR
-		(a.source='lead' AND 'lead'=ANY(u.roles) AND u.team=b.team) OR
-		(a.source='group' AND u.team=b.team AND EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id
-			WHERE m.user_id=u.id AND g.team=b.team)) OR
-		(a.source='admin' AND 'admin'=ANY(u.roles)) OR
-		(a.source='security' AND 'security'=ANY(u.roles)) OR
-		(a.source IN ('escalated','reassigned') AND (u.team=b.team OR 'admin'=ANY(u.roles))))`
 	var source string
 	err = q.QueryRow(ctx, `SELECT a.source FROM plan_review_assignments a JOIN users u ON u.id=a.reviewer_id JOIN bots b ON b.id=$4
-		WHERE a.plan_id=$1 AND a.revision=$2 AND a.reviewer_id=$3 AND `+valid+` ORDER BY a.source='security' LIMIT 1`,
+		WHERE a.plan_id=$1 AND a.revision=$2 AND a.reviewer_id=$3 AND `+validAssignment+` ORDER BY a.source='security' LIMIT 1`,
 		plan.PlanID, plan.Revision, actorID, botID).Scan(&source)
 	if err == nil {
 		el.CanAct = true
@@ -368,9 +416,9 @@ func eligibilityFor(ctx context.Context, q db.Querier, actorID string, plan *Pla
 			JOIN users u ON u.id=a.reviewer_id JOIN bots b ON b.id=$4
 			JOIN review_delegations d ON d.user_id=a.reviewer_id AND d.delegate_id=$3 AND d.revoked_at IS NULL
 				AND clock_timestamp()>=d.starts_at AND clock_timestamp()<d.ends_at
-			JOIN users me ON me.id=$3 AND NOT me.disabled AND me.team=u.team
-				AND (a.source<>'security' OR 'security'=ANY(me.roles)) AND (a.source<>'admin' OR 'admin'=ANY(me.roles))
-			WHERE a.plan_id=$1 AND a.revision=$2 AND a.reviewer_id<>$5 AND `+valid+`
+			JOIN users me ON me.id=$3 AND NOT me.disabled AND (`+delegateQualifies+`)
+				AND (a.source<>'security' OR me.roles && ARRAY['security','admin']::text[]) AND (a.source<>'admin' OR 'admin'=ANY(me.roles))
+			WHERE a.plan_id=$1 AND a.revision=$2 AND a.reviewer_id<>$5 AND `+validAssignment+`
 			AND NOT EXISTS (SELECT 1 FROM plan_approvals v WHERE v.plan_id=a.plan_id AND v.revision=a.revision AND (v.reviewer_id=a.reviewer_id OR v.on_behalf_of=a.reviewer_id))
 			ORDER BY a.source='security', u.username LIMIT 1`,
 			plan.PlanID, plan.Revision, actorID, botID, plan.RequestedBy).Scan(&el.OnBehalfOf, &el.OnBehalfName, &el.AsSecurity)
@@ -495,7 +543,7 @@ func loadReviewState(ctx context.Context, q db.Querier, viewerID string, plan *P
 func QualifiedDelegate(ctx context.Context, q db.Querier, userID, delegateID string) (bool, error) {
 	var ok bool
 	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users me JOIN users d ON d.id=$2 AND NOT d.disabled AND d.team=me.team AND d.team<>''
-		WHERE me.id=$1 AND (d.roles && ARRAY['lead','admin','security']::text[]
+		WHERE me.id=$1 AND d.id<>me.id AND (d.roles && ARRAY['lead','admin','security']::text[]
 			OR EXISTS (SELECT 1 FROM approval_group_members m JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=d.id AND g.team=d.team)
 			OR EXISTS (SELECT 1 FROM bots b WHERE b.owner_id=d.id AND b.team=d.team)))`, userID, delegateID).Scan(&ok)
 	return ok, err
