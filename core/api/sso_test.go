@@ -474,3 +474,77 @@ func TestSSOManualSyncDisables(t *testing.T) {
 	e.do(e.admin, "GET", "/api/admin/sso/sync?inactiveDays=-1", nil, 400, "bad_inactive_days", nil)
 	e.do(e.admin, "GET", "/scim/v2/Users", nil, 501, "scim_not_implemented", nil)
 }
+
+func (e *ssoEnv) tokenStatus(tok string) int {
+	e.t.Helper()
+	req, _ := http.NewRequest("GET", e.srv.URL+"/api/me", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestSSOOnlyRevokesLocalTokens(t *testing.T) {
+	e := newSSOEnv(t)
+	ctx := context.Background()
+	bobTok, err := api.CreateToken(ctx, e.core, "bob", "ci", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTok, err := api.CreateToken(ctx, e.core, "root", "ops", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setClaims("s-1", "zhang", "zhang@corp.example", true, "sre-staff")
+	e.ssoLogin("")
+	ssoTok, err := api.CreateToken(ctx, e.core, "zhang", "mcp", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range []string{bobTok, rootTok, ssoTok} {
+		if st := e.tokenStatus(tok); st != 200 {
+			t.Fatalf("token unusable before sso only: %d", st)
+		}
+	}
+
+	e.configure(func(c map[string]any) { c["ssoOnly"] = true; c["breakGlassUsers"] = []string{"root"} })
+	if st := e.tokenStatus(bobTok); st != 401 {
+		t.Fatalf("local token still works under sso only: %d", st)
+	}
+	if e.tokenStatus(rootTok) != 200 || e.tokenStatus(ssoTok) != 200 {
+		t.Fatal("break-glass or sso token revoked")
+	}
+	if e.auditCount("sso.local_tokens_revoke") != 1 {
+		t.Fatal("token revocation not audited")
+	}
+	var detail []byte
+	if err := e.pool.QueryRow(ctx, `SELECT detail FROM audit_log WHERE action='sso.local_tokens_revoke'`).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(detail), `"bob"`) || strings.Contains(string(detail), `"root"`) {
+		t.Fatalf("audit detail: %s", detail)
+	}
+	// No new tokens for non-break-glass local accounts while it stays on.
+	if _, err := api.CreateToken(ctx, e.core, "bob", "ci", 30); err == nil {
+		t.Fatal("token issued to local account under sso only")
+	}
+	if _, err := api.CreateToken(ctx, e.core, "zhang", "mcp2", 30); err != nil {
+		t.Fatalf("sso account refused a token: %v", err)
+	}
+	// Saving again without changes revokes nothing new and logs nothing new.
+	e.configure(func(c map[string]any) { c["ssoOnly"] = true; c["breakGlassUsers"] = []string{"root"} })
+	if e.auditCount("sso.local_tokens_revoke") != 1 {
+		t.Fatal("empty revocation audited")
+	}
+	// Turning it off again allows tokens; revoked ones stay revoked.
+	e.configure(func(c map[string]any) { c["ssoOnly"] = false })
+	if e.tokenStatus(bobTok) != 401 {
+		t.Fatal("revoked token came back")
+	}
+	if _, err := api.CreateToken(ctx, e.core, "bob", "ci", 30); err != nil {
+		t.Fatalf("token refused after sso only off: %v", err)
+	}
+}

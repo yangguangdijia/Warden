@@ -346,11 +346,26 @@ func (s *Service) checkCollaborators(ctx context.Context, u *User, names []strin
 	return nil
 }
 
+// checkTeam requires the team a Bot is applied for (the form's team, or the
+// applicant's primary team when left empty) to be one of the applicant's
+// teams. Admins may apply for any team.
+func checkTeam(u *User, f Form) error {
+	team := orStr(f.Team, u.Team)
+	if team == "" || u.Has("admin") || u.InTeam(team) {
+		return nil
+	}
+	return bad("team", "只能为自己所属的团队申请 Bot（%s 不在你的团队中）", team)
+}
+
 // Preview generates a draft without persisting it.
 func (s *Service) Preview(ctx context.Context, u *User, f Form) (*Draft, error) {
 	r, err := roles.Get(ctx, s.Pool, f.Role)
 	if err != nil {
 		return nil, bad("role", "%v", err)
+	}
+	f.Team = strings.TrimSpace(f.Team)
+	if err := checkTeam(u, f); err != nil {
+		return nil, err
 	}
 	if err := s.checkCollaborators(ctx, u, clean(f.DelegateTo), "delegateTo"); err != nil {
 		return nil, err
@@ -361,6 +376,7 @@ func (s *Service) Preview(ctx context.Context, u *User, f Form) (*Draft, error) 
 
 // Apply stores an application and opens its approval.
 func (s *Service) Apply(ctx context.Context, u *User, f Form) (string, *Draft, error) {
+	f.Team = strings.TrimSpace(f.Team)
 	d, err := s.Preview(ctx, u, f)
 	if err != nil {
 		return "", nil, err

@@ -237,21 +237,34 @@ func SaveConfig(ctx context.Context, tx pgx.Tx, actor string, p ConfigPatch) (*C
 		c.AllowedDomains, c.RequiredGroups, c.AutoCreate, c.LinkByEmail, c.SSOOnly, c.BreakGlassUsers, c.InactiveDays, c.AutoDisable, actor); err != nil {
 		return nil, err
 	}
-	dropped := int64(0)
-	if c.SSOOnly && !cur.SSOOnly {
+	// While "SSO only" is on, local accounts other than the break-glass admins
+	// keep neither sessions nor API tokens. This also covers an account that
+	// was just removed from the break-glass list.
+	dropped, revokedTokens := int64(0), []string(nil)
+	if c.SSOOnly {
 		tag, err := tx.Exec(ctx, `DELETE FROM user_sessions s USING users u WHERE s.user_id=u.id AND u.auth_source='local'
 			AND NOT (lower(u.username)=ANY($1::text[]) AND 'admin'=ANY(u.roles))`, c.BreakGlassUsers)
 		if err != nil {
 			return nil, err
 		}
 		dropped = tag.RowsAffected()
+		if revokedTokens, err = revokeLocalTokens(ctx, tx, c.BreakGlassUsers); err != nil {
+			return nil, err
+		}
 	}
 	detail := map[string]any{"enabled": c.Enabled, "issuer": c.Issuer, "clientId": c.ClientID, "scopes": c.Scopes, "allowedDomains": c.AllowedDomains,
 		"requiredGroups": c.RequiredGroups, "autoCreate": c.AutoCreate, "linkByEmail": c.LinkByEmail, "ssoOnly": c.SSOOnly,
 		"breakGlassUsers": c.BreakGlassUsers, "inactiveDays": c.InactiveDays, "autoDisable": c.AutoDisable,
-		"clientSecretChanged": sealed != cur.secretSealed, "clientSecretSet": sealed != "", "droppedLocalSessions": dropped}
+		"clientSecretChanged": sealed != cur.secretSealed, "clientSecretSet": sealed != "", "droppedLocalSessions": dropped,
+		"revokedLocalTokens": len(revokedTokens)}
 	if err := audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "sso.config_update", Target: "sso:config", Detail: detail}); err != nil {
 		return nil, err
+	}
+	if len(revokedTokens) > 0 {
+		if err := audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "sso.local_tokens_revoke", Target: "sso:config",
+			Detail: map[string]any{"reason": "sso_only", "tokens": len(revokedTokens), "users": uniqueSorted(revokedTokens)}}); err != nil {
+			return nil, err
+		}
 	}
 	return LoadConfig(ctx, tx)
 }
@@ -344,4 +357,46 @@ func DeleteMapping(ctx context.Context, tx pgx.Tx, actor, id string) error {
 	}
 	return audit.Append(ctx, tx, audit.Entry{Actor: actor, Action: "sso.mapping_delete", Target: "sso_mapping:" + id,
 		Detail: map[string]any{"group": group, "team": team}})
+}
+
+// revokeLocalTokens revokes the live API tokens of local accounts that are not
+// break-glass admins and returns the owning username of each revoked token.
+func revokeLocalTokens(ctx context.Context, tx pgx.Tx, breakGlass []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `UPDATE api_tokens t SET revoked_at=now() FROM users u
+		WHERE t.user_id=u.id AND t.revoked_at IS NULL AND u.auth_source='local'
+		AND NOT (lower(u.username)=ANY($1::text[]) AND 'admin'=ANY(u.roles))
+		RETURNING u.username`, breakGlass)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func uniqueSorted(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// TokenAllowed reports whether a new API token may be issued to an account
+// under the current settings: with "SSO only" on, local accounts other than
+// the break-glass admins get none.
+func TokenAllowed(ctx context.Context, q querier, username string) (bool, error) {
+	cfg, err := LoadConfig(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	if !cfg.SSOOnly {
+		return true, nil
+	}
+	var source string
+	var isAdmin bool
+	err = q.QueryRow(ctx, `SELECT auth_source, 'admin'=ANY(roles) FROM users WHERE lower(username)=lower($1)`, username).Scan(&source, &isAdmin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil // the caller reports the missing account
+	}
+	if err != nil {
+		return false, err
+	}
+	return source != "local" || (isAdmin && slices.Contains(cfg.BreakGlassUsers, strings.ToLower(username))), nil
 }

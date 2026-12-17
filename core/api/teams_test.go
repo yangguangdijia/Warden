@@ -196,3 +196,64 @@ func TestLegacyTeamMigration(t *testing.T) {
 		t.Fatalf("legacy team change: %+v", got)
 	}
 }
+
+// A Bot can only be applied for one of the applicant's own teams; admins may
+// pick any team.
+func TestMultiTeamApplyTeam(t *testing.T) {
+	e, token := newAPI(t)
+	ctx := context.Background()
+	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}}
+	multi := testdb.User(t, e.pool, "multi", "sre", nil, scope)
+	if _, err := e.pool.Exec(ctx, `INSERT INTO user_teams(user_id, team) VALUES ($1,'pay')`, multi); err != nil {
+		t.Fatal(err)
+	}
+	testdb.User(t, e.pool, "boss", "", []string{"admin"}, scope)
+	mt, dave, boss := token("multi"), token("dave"), token("boss")
+	type failure struct {
+		Error struct {
+			Code  string `json:"code"`
+			Field string `json:"field"`
+		} `json:"error"`
+	}
+	form := func(name, team string) map[string]any {
+		return map[string]any{"role": "k8s-troubleshooter", "name": name, "team": team, "clusters": []string{"lab"},
+			"namespaces": []string{"order"}, "level": "L1", "justification": "排障"}
+	}
+	check := func(tok, path string, f map[string]any, want int, wantTeam string) {
+		t.Helper()
+		var out struct {
+			failure
+			Draft struct {
+				CharterYAML string `json:"charterYAML"`
+			} `json:"draft"`
+			CharterYAML string `json:"charterYAML"`
+		}
+		code := e.call(t, tok, "POST", path, f, &out)
+		if code != want {
+			t.Fatalf("%s %v: HTTP %d %+v; want %d", path, f["team"], code, out.failure, want)
+		}
+		if want == 400 && out.Error.Field != "team" {
+			t.Fatalf("%s %v: wrong field %+v", path, f["team"], out.failure)
+		}
+		y := out.CharterYAML + out.Draft.CharterYAML
+		if wantTeam != "" && !strings.Contains(y, "team: "+wantTeam) {
+			t.Fatalf("%s: charter team, want %s:\n%s", path, wantTeam, y)
+		}
+	}
+	check(mt, "/api/applications/preview", form("multi-pay", "pay"), 200, "pay")
+	check(mt, "/api/applications/preview", form("multi-def", ""), 200, "sre")
+	check(mt, "/api/applications/preview", form("multi-x", "other"), 400, "")
+	check(mt, "/api/applications", form("multi-x", "other"), 400, "")
+	check(mt, "/api/applications", form("multi-pay", " pay "), 201, "pay")
+	check(dave, "/api/applications/preview", form("dave-pay", "pay"), 400, "")
+	check(boss, "/api/applications/preview", form("boss-pay", "pay"), 200, "pay")
+	// A primary team the user has since left is not a valid default either.
+	if _, err := e.pool.Exec(ctx, `DELETE FROM user_teams WHERE user_id=$1 AND team='sre'`, multi); err != nil {
+		t.Fatal(err)
+	}
+	check(mt, "/api/applications/preview", form("multi-def", ""), 400, "")
+	var n int
+	if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM bot_applications WHERE form->>'team' <> 'pay'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("refused applications stored: %d %v", n, err)
+	}
+}

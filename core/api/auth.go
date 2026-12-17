@@ -15,6 +15,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/sso"
 	"github.com/yangguangdijia/warden/core/users"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
@@ -204,6 +205,11 @@ func CreateToken(ctx context.Context, s *Server, username, name string, days int
 	token := "wdn_" + ids.Secret(32)
 	if days < 1 || days > 365 {
 		return "", errors.New("-days 需在 1–365 之间")
+	}
+	if ok, err := sso.TokenAllowed(ctx, s.pool, username); err != nil {
+		return "", err
+	} else if !ok {
+		return "", errors.New("已启用仅企业账号登录，非应急本地账号不能签发 API 令牌")
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO api_tokens(user_id, name, token_hash, expires_at)
 		SELECT id, $2, $3, now() + make_interval(days => $4) FROM users WHERE lower(username)=lower($1) AND NOT disabled`, username, name, ids.SHA256(token), days)
