@@ -62,7 +62,8 @@ func TestControlStopsNeedsHumanTask(t *testing.T) {
 		return s.controlTask(httptest.NewRecorder(), req.WithContext(ctx), user)
 	}
 	var he *httpx.Error
-	if err := control(&bots.User{ID: other, Username: "nh-other"}, "stop"); !errors.As(err, &he) || he.Status != http.StatusForbidden {
+	// 看不到任务的用户得到 404，与介入接口一致。
+	if err := control(&bots.User{ID: other, Username: "nh-other"}, "stop"); !errors.As(err, &he) || he.Status != http.StatusNotFound {
 		t.Fatalf("stranger stop: %v", err)
 	}
 	if err := control(&bots.User{ID: owner, Username: "nh-owner"}, "pause"); !errors.As(err, &he) || he.Code != "task_action_unavailable" {

@@ -502,10 +502,14 @@ func TestTeamLeadCanControlTask(t *testing.T) {
 		}
 		return status, ctl
 	}
-	for _, user := range []string{"carol", "otto", "eve", "audrey"} {
-		if code, out := control(user, "pause"); code != http.StatusForbidden || errCode(out) != "forbidden" {
+	// 看不到任务的用户得到 404（与介入接口一致）；同团队普通成员看得到但无权控制，得到 403。
+	for _, user := range []string{"otto", "eve", "audrey"} {
+		if code, out := control(user, "pause"); code != http.StatusNotFound {
 			t.Fatalf("%s pause: %d %v", user, code, out)
 		}
+	}
+	if code, out := control("carol", "pause"); code != http.StatusForbidden || errCode(out) != "forbidden" {
+		t.Fatalf("carol pause: %d %v", code, out)
 	}
 	if d := detail("carol"); d["task"].(map[string]any)["can_control"] != false || len(d["actions"].([]any)) != 0 {
 		t.Fatalf("plain member offered control: %v %v", d["task"].(map[string]any)["can_control"], d["actions"])

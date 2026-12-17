@@ -212,6 +212,18 @@ func (service Service) AttachmentContent(ctx context.Context, actorID, planID, s
 	if _, err := readPlan(ctx, service.Pool, actorID, planID, 0); err != nil {
 		return nil, nil, err
 	}
+	// Attachments hold the requester's raw material: only the requester and the reviewers who can act
+	// on the plan read them. The ledger roles that see every plan read-only do not.
+	var actionable bool
+	if err := service.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
+		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
+		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
+		WHERE req.plan_id=$2 AND `+planActionable+`)`, actorID, planID).Scan(&actionable); err != nil {
+		return nil, nil, err
+	}
+	if !actionable {
+		return nil, nil, httpx.Errf(404, "attachment_not_found", "附件不存在")
+	}
 	var a Attachment
 	var data []byte
 	err := service.Pool.QueryRow(ctx, `SELECT name,mime,size,sha256,content FROM plan_attachments WHERE plan_id=$1 AND sha256=$2`, planID, strings.ToLower(sha)).
