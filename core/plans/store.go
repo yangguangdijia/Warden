@@ -55,6 +55,9 @@ func botDraft(ctx context.Context, tx pgx.Tx, userID, botRef string) (Draft, str
 	return draft, team, err
 }
 
+const planVisibility = `((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
+		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team))`
+
 func readPlan(ctx context.Context, query db.Querier, actorID, planID string, revision int) (*Plan, error) {
 	if !planIDFormat.MatchString(planID) {
 		return nil, notFound(pgx.ErrNoRows)
@@ -68,8 +71,7 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
 		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=COALESCE(NULLIF($3::int,0),req.current_revision)
 		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
-		WHERE req.plan_id=$2 AND ((viewer.id=req.requested_by AND ((b.team='' AND b.owner_id=viewer.id) OR (b.team<>'' AND b.team=viewer.team)))
-		OR (viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>'' AND b.team=viewer.team))`, actorID, planID, revision).
+		WHERE req.plan_id=$2 AND `+planVisibility, actorID, planID, revision).
 		Scan(&plan.RequestID, &plan.PlanID, &plan.RequestedBy, &plan.Revision, &plan.Digest, &plan.ExpiresAt, &plan.Draft, &plan.Status, &plan.Review)
 	if err != nil {
 		return nil, notFound(err)
@@ -85,6 +87,41 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 
 func (service Service) Get(ctx context.Context, actor *bots.User, planID string, revision int) (*Plan, error) {
 	return readPlan(ctx, service.Pool, actor.ID, planID, revision)
+}
+
+// ListPending returns at most limit current, unexpired, undecided review plans.
+func (service Service) ListPending(ctx context.Context, actor *bots.User, limit int) ([]Plan, bool, error) {
+	if limit < 1 || limit > 100 {
+		return nil, false, httpx.Errf(400, "invalid_limit", "limit 须为 1 至 100 的整数")
+	}
+	rows, err := service.Pool.Query(ctx, `SELECT req.id, req.plan_id, req.requested_by, rev.revision, rev.digest, rev.expires_at, rev.draft
+		FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
+		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
+		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
+		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
+		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+planVisibility+`
+		ORDER BY rev.created_at DESC, req.plan_id DESC LIMIT $2`, actor.ID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	result := make([]Plan, 0, limit)
+	for rows.Next() {
+		var plan Plan
+		if err := rows.Scan(&plan.RequestID, &plan.PlanID, &plan.RequestedBy, &plan.Revision, &plan.Digest, &plan.ExpiresAt, &plan.Draft); err != nil {
+			return nil, false, err
+		}
+		plan.Status = "pending_review"
+		result = append(result, plan)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	more := len(result) > limit
+	if more {
+		result = result[:limit]
+	}
+	return result, more, nil
 }
 
 func lockedPlan(ctx context.Context, tx pgx.Tx, actor *bots.User, planID string) (*Plan, error) {

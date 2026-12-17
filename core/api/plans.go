@@ -26,6 +26,25 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 		httpx.JSON(response, http.StatusCreated, plan)
 		return nil
 	}))
+	mux.Handle("GET /api/v3/plans", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		limit := 50
+		if request.URL.Query().Has("limit") {
+			values := request.URL.Query()["limit"]
+			if len(values) != 1 {
+				return httpx.Errf(400, "invalid_limit", "limit 须为 1 至 100 的整数")
+			}
+			var err error
+			limit, err = strconv.Atoi(values[0])
+			if err != nil || limit < 1 || limit > 100 {
+				return httpx.Errf(400, "invalid_limit", "limit 须为 1 至 100 的整数")
+			}
+		}
+		items, more, err := service.ListPending(request.Context(), user, limit)
+		if err != nil {
+			return err
+		}
+		return ok(response, map[string]any{"plans": items, "truncated": more})
+	}))
 	mux.Handle("GET /api/v3/plans/{id}", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		revision := 0
 		if request.URL.Query().Has("revision") {

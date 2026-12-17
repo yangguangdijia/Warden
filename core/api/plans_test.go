@@ -124,6 +124,68 @@ func (fixture *planFixture) assertNoExecution(test *testing.T) {
 	}
 }
 
+func TestV3PendingPlanList(test *testing.T) {
+	f := newPlanFixture(test)
+	owner, requester := f.login(test, "owner"), f.login(test, "requester")
+	teammate, admin := f.login(test, "teammate"), f.login(test, "admin")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "list test", Target: "target", Environment: "test"}, IdempotencyKey: "list-one"}
+	first := f.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	input.IdempotencyKey = "list-two"
+	second := f.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
+	list := func(client *http.Client, path string) ([]plans.Plan, bool) {
+		test.Helper()
+		response, err := client.Get(f.server.URL + path)
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer response.Body.Close()
+		var body struct {
+			Plans     []plans.Plan `json:"plans"`
+			Truncated bool         `json:"truncated"`
+		}
+		if response.StatusCode != 200 {
+			test.Fatalf("list status: %d", response.StatusCode)
+		}
+		if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+			test.Fatal(err)
+		}
+		return body.Plans, body.Truncated
+	}
+	f.check(test, http.DefaultClient, "GET", "/api/v3/plans", nil, 401, "unauthenticated")
+	f.check(test, owner, "GET", "/api/v3/plans?limit=101", nil, 400, "invalid_limit")
+	for _, client := range []*http.Client{owner, requester} {
+		items, more := list(client, "/api/v3/plans?limit=1")
+		if len(items) != 1 || !more {
+			test.Fatalf("bounded list: %+v more=%v", items, more)
+		}
+		items, more = list(client, "/api/v3/plans")
+		if len(items) != 2 || more {
+			test.Fatalf("visible list: %+v more=%v", items, more)
+		}
+	}
+	for _, client := range []*http.Client{teammate, admin} {
+		items, _ := list(client, "/api/v3/plans")
+		if len(items) != 0 {
+			test.Fatalf("unauthorized list: %+v", items)
+		}
+	}
+	f.check(test, owner, "POST", "/api/v3/plans/"+first.PlanID+"/decisions", plans.Decision{Expected: plans.Expected{Revision: first.Revision, Digest: first.Digest}, Decision: "reject", Reason: "done", IdempotencyKey: "list-reject"}, 200, "")
+	items, _ := list(requester, "/api/v3/plans")
+	if len(items) != 1 || items[0].PlanID != second.PlanID {
+		test.Fatalf("decided plan leaked: %+v", items)
+	}
+	if _, err := f.pool.Exec(test.Context(), `UPDATE bots SET owner_id=(SELECT id FROM users WHERE username='teammate') WHERE name='plan-demo'`); err != nil {
+		test.Fatal(err)
+	}
+	for _, client := range []*http.Client{owner, teammate} {
+		f.check(test, client, "GET", "/api/v3/plans/"+second.PlanID, nil, 404, "plan_not_found")
+		items, _ := list(client, "/api/v3/plans")
+		if len(items) != 0 {
+			test.Fatalf("ownership change leaked: %+v", items)
+		}
+	}
+}
+
 func TestV3PlanReviewFlow(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")

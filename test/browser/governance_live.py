@@ -29,13 +29,12 @@ def verify(browser):
         page.locator('input[name=u]').fill(user)
         page.locator('input[name=p]').fill(os.environ['WARDEN_CONSOLE_PASSWORD'])
         page.get_by_role('button', name='登录').click()
-        expect(page.get_by_role('heading', name='我的 Bot')).to_be_visible()
+        expect(page.get_by_role('heading', name='整案指挥台')).to_be_visible()
         page.wait_for_load_state('networkidle')
         return page
 
     def open_shadow(page):
-        page.locator('.card').filter(has_text='shadow-qa').get_by_role('link', name='详情').click()
-        page.get_by_role('link', name='影子期').click()
+        page.goto(base + '/#/admin/bots/' + bot_id + '?tab=shadow')
         expect(page.get_by_role('heading', name='提案与人工处置')).to_be_visible()
 
     def observe(page, deployment):
@@ -48,7 +47,11 @@ def verify(browser):
         expect(proposal.get_by_text('匹配', exact=True)).to_be_visible()
 
     owner = login('qa-owner', viewport={'width': 390, 'height': 844})
-    expect(owner.get_by_role('button', name='需关注')).to_have_attribute('aria-pressed', 'true')
+    expect(owner.get_by_role('heading', name='整案指挥台')).to_be_visible()
+    for old in ('/bots', '/chat/c1', '/digest', '/skills?bot=shadow-qa'):
+        owner.goto(base + '/#' + old)
+        expect(owner).to_have_url(base + '/#/console')
+        expect(owner.get_by_text('旧入口已迁移至治理指挥台。')).to_be_visible()
     capture(owner, 'warden-workbench-mobile')
     if screenshots:
         owner.set_viewport_size({'width': 1366, 'height': 900})
@@ -58,7 +61,56 @@ def verify(browser):
         capture(owner, 'warden-quick-jump')
         owner.keyboard.press('Escape')
         owner.set_viewport_size({'width': 390, 'height': 844})
-    owner.get_by_role('link', name='critic-annotated').click()
+    requester = login('qa-security')
+    submitted = requester.request.post(base + '/api/v3/requests', data={
+        'bot': bot_id, 'input': '历史版本原始需求', 'target': '第一版目标',
+        'environment': '隔离测试', 'steps': ['preview.change'], 'idempotencyKey': 'live-revision-regression',
+    })
+    assert submitted.status == 201, submitted.text()
+    first = submitted.json()
+    assert first['revision'] == 1 and first['status'] == 'pending_review'
+    plan_path = '/api/v3/plans/' + first['planId']
+    revised = requester.request.post(base + plan_path + '/revisions', data={
+        'expectedRevision': 1, 'digest': first['digest'], 'input': '当前版本更新需求',
+        'target': '第二版目标', 'environment': '隔离测试', 'steps': ['preview.change'],
+    })
+    assert revised.status == 201, revised.text()
+    second = revised.json()
+    assert second['revision'] == 2 and second['digest'] != first['digest']
+    requester.context.close()
+
+    notifications = owner.request.get(base + '/api/notifications?limit=100').json()['notifications']
+    old_link = plan_path + '?revision=1'
+    assert any(note['link'] == old_link for note in notifications), notifications
+    owner.goto(base + '/#/notifications')
+    old_notice = owner.locator('a[href="#/plans/' + first['planId'] + '?revision=1"]')
+    expect(old_notice).to_have_count(1)
+    old_notice.click()
+    expect(owner).to_have_url(base + '/#/plans/' + first['planId'] + '?revision=1')
+    expect(owner.get_by_text('需求：历史版本原始需求', exact=True)).to_be_visible()
+    expect(owner.locator('#view p').filter(has_text='第一版目标')).to_be_visible()
+    expect(owner.locator('.plan-detail').get_by_text('当前版本更新需求', exact=False)).to_have_count(0)
+    expect(owner.locator('#planQueue').get_by_text('当前版本更新需求', exact=False)).to_be_visible()
+    if screenshots:
+        owner.set_viewport_size({'width': 1440, 'height': 980})
+        capture(owner, 'warden-historical-plan')
+        owner.set_viewport_size({'width': 390, 'height': 844})
+    expect(owner.get_by_text('历史修订仅供查看，请切到当前版本后处理。')).to_be_visible()
+    expect(owner.locator('#planDecision')).to_have_count(0)
+    stale_response = owner.request.post(base + plan_path + '/decisions', data={
+        'expectedRevision': 1, 'digest': first['digest'], 'decision': 'reject',
+        'reason': '过期版本不应被处理', 'idempotencyKey': 'stale-live-revision',
+    })
+    assert stale_response.status == 409
+    assert stale_response.json()['error']['code'] == 'stale_plan'
+    current = owner.request.get(base + plan_path).json()
+    assert current['revision'] == 2 and current['digest'] == second['digest']
+    assert current['status'] == 'pending_review' and not current.get('review')
+    print('Assigned reviewer opened the real revision 1 notification; stale decision was rejected and revision 2 remained pending.')
+
+    tasks = owner.request.get(base + '/api/tasks?mine=1&limit=200').json()['tasks']
+    task_id = next(task['id'] for task in tasks if task['title'] == 'critic-annotated')
+    owner.goto(base + '/#/admin/tasks/' + task_id)
     expect(owner.get_by_role('heading', name='critic-annotated')).to_be_visible()
     expect(owner.get_by_role('button', name='暂停')).to_have_count(0)
     expect(owner.get_by_role('button', name='终止')).to_be_visible()
@@ -77,7 +129,7 @@ def verify(browser):
     assert owner.url == task_url
     capture(owner, 'warden-task-review')
     owner.get_by_role('button', name='菜单', exact=True).click()
-    owner.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot').click()
+    owner.get_by_role('navigation', name='主导航').get_by_role('link', name='整案指挥台').click()
 
     viewer = login('qa-viewer')
     viewer.goto(task_url)
@@ -92,7 +144,7 @@ def verify(browser):
 
     menu = owner.get_by_role('button', name='菜单', exact=True)
     menu.click()
-    expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot')).to_be_visible()
+    expect(owner.get_by_role('navigation', name='主导航').get_by_role('link', name='整案指挥台')).to_be_visible()
     capture(owner, 'warden-mobile-menu')
     owner.keyboard.press('Escape')
     expect(menu).to_be_focused()
@@ -125,7 +177,12 @@ def verify(browser):
     admin.get_by_role('navigation', name='主导航').get_by_role('link', name='总览', exact=True).click()
     expect(admin.get_by_role('heading', name='需要关注')).to_be_visible()
     capture(admin, 'warden-overview')
-    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='我的 Bot').click()
+    admin.get_by_role('navigation', name='主导航').get_by_role('link', name='治理中心').click()
+    admin.get_by_label('选择 Bot').select_option(bot_id)
+    expect(admin.get_by_role('heading', name='当前版本与 Charter')).to_be_visible()
+    admin.get_by_role('button', name='校验哈希链').click()
+    expect(admin.locator('#governanceVerifyResult')).to_contain_text('哈希链完整')
+    capture(admin, 'warden-governance-center')
     open_shadow(admin)
     observe(admin, 'security-task')
     expect(admin.get_by_text('满足放行条件')).to_be_visible()
