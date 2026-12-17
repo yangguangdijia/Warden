@@ -73,6 +73,9 @@ type Plan struct {
 	Steps        []Step        `json:"steps"`
 	Observations []Observation `json:"observations,omitempty"`
 	Summary      Summary       `json:"summary"`
+	// Static is set when the execution switch was off while planning: the plan was produced without
+	// read-only observation or dry-run previews.
+	Static bool `json:"static,omitempty"`
 }
 
 var placeholderRe = regexp.MustCompile(`^\{\{\w+\}\}$`)

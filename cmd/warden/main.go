@@ -184,7 +184,7 @@ func runCore(ctx context.Context) error {
 		go harness.New(pool, models, gw).WithGate(execGate).Run(ctx)
 	}
 	// 先规划后审批：评审前的只读规划（工具调用经网关 /v1/plan-invoke，受规划授权约束）。
-	go harness.NewPlanner(pool, models, gw).Run(ctx)
+	go harness.NewPlanner(pool, models, gw).WithGate(execGate).Run(ctx)
 	go (&missions.Service{Pool: pool}).Run(ctx, 2*time.Second)
 	go (schedules.Service{Pool: pool, Jobs: []func(context.Context) error{
 		func(ctx context.Context) error { _, err := (plans.ReviewSweeper{Pool: pool}).Sweep(ctx); return err },

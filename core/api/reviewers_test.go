@@ -213,7 +213,7 @@ func TestReviewSweepIsIdempotent(test *testing.T) {
 		test.Fatalf("lead not added on escalation: %d", n)
 	}
 	link := "/api/v3/plans/" + submitted.PlanID + "?revision=1"
-	if n := f.count(test, `SELECT count(*) FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.link=$1 AND u.username='owner'`, link); n != 3 {
-		test.Fatalf("owner notices (new, remind, escalate): %d", n)
+	if n := f.count(test, `SELECT count(*) FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.link=$1 AND u.username='owner'`, link); n != 4 {
+		test.Fatalf("owner notices (new, plan ready, remind, escalate): %d", n)
 	}
 }

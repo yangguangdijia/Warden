@@ -9,6 +9,8 @@ import { registerGovernanceCenter } from './governance-center.js';
 import { registerUsers, renderPasswordChange } from './users.js';
 import { registerInbox } from './inbox.js';
 import { registerModels } from './models.js';
+import { registerReviewers } from './reviewers.js';
+import { renderPlanVsActual } from './execution-plan.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -87,7 +89,7 @@ const NAV = [
   ['工作台', [['#/inbox', '我的待办', 'todo'], ['#/admin', '总览'], ['#/notifications', '通知', 'inbox'], ['#/apply', '申请 Bot']]],
   ['执行', [['#/console', '方案审阅'], ['#/admin/tasks', '任务'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/sandboxes', '沙箱']]],
   ['治理', [['#/admin/bots', 'Bot'], ['#/admin/approvals', '审批记录'], ['#/memory', '记忆'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停'],
-    ['#/governance', '治理中心'], ['#/admin/watch', '值守规则']]],
+    ['#/governance', '治理中心'], ['#/admin/watch', '值守规则'], ['#/reviewers', '评审与通知']]],
   ['系统', [['#/admin/models', '模型', 'sec'], ['#/admin/users', '用户', 'admin'], ['#/admin/metrics', '效率度量']]],
 ];
 // 不在侧栏中的页面归属到哪个入口（面包屑与高亮）。
@@ -616,9 +618,11 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
       <div class="panel"><h2>工具调用（全部经工具网关）</h2>${table([['时间', (c) => fmt.time(c.created_at).split(' ')[1]], ['工具', (c) => `<b>${esc(c.tool)}</b> <span class="hint">#${c.id.slice(0, 8)}</span>`], ['风险', (c) => risk(c.risk)], ['策略', (c) => tag(c.decision)], ['结果', (c) => tag(c.status)],
         ['耗时', (c) => c.duration_ms + 'ms'], ['参数 / 预演 / 错误', (c) => `<details><summary class="hint">${esc(JSON.stringify(c.args)).slice(0, 90)}</summary><pre>${esc(JSON.stringify({ args: c.args, dryRun: c.dry_run, result: c.result, error: c.error || undefined }, null, 2))}</pre></details>`]], d.toolCalls)}</div>
       ${grantStepsPanel(d.grantSteps)}
+      <div id="plan-vs-actual"></div>
       ${d.sessions.length ? `<div class="panel"><h2>沙箱会话录像</h2>${table([['时间', (s) => fmt.time(s.created_at).split(' ')[1]], ['命令', (s) => `<code>${esc(s.command).slice(0, 120)}</code>`], ['退出码', (s) => s.exit_code], ['耗时', (s) => s.duration_ms + 'ms'], ['', (s) => `<a data-cast="${s.id}">回放</a>`]], d.sessions)}<div class="term" id="term">选择一条会话回放（输出已脱敏）</div></div>` : ''}
       ${d.sandboxes.length ? `<div class="panel"><h2>沙箱</h2>${table([['ID', (s) => `<span class="hint">${s.id.slice(0, 12)}</span>`], ['级别', (s) => 'S' + s.level], ['镜像', (s) => esc(s.image)], ['状态', (s) => esc(s.status)], ['限制', (s) => `<span class="hint">${esc(JSON.stringify(s.limits))}</span>`], ['销毁', (s) => fmt.time(s.destroyed_at)]], d.sandboxes)}</div>` : ''}
       <div class="panel"><h2>审计记录</h2>${table([['#', (e) => e.seq], ['时间', (e) => fmt.time(e.at)], ['操作者', (e) => `<span title="${esc(e.actor)}">${auditWho(e.actor)}</span>`], ['代表', (e) => e.onBehalfOf ? auditWho(e.onBehalfOf) : '—'], ['批准人', (e) => e.approvedBy ? auditWho(e.approvedBy) : '—'], ['动作', (e) => `<span title="${esc(e.action)}">${AUDIT_ACTION(e.action)}</span>`]], d.audit || [])}</div>`;
+    renderPlanVsActual(v.querySelector('#plan-vs-actual'), d.planVsActual, {esc, fmt, tag});
     v.querySelectorAll('[data-cast]').forEach((a) => (a.onclick = act(async () => { replay($('#term'), await api(`/api/sandbox-sessions/${a.dataset.cast}/cast`)); })));
     return live;
   };
@@ -917,6 +921,7 @@ registerUsers({route, api, esc, tag, table, fmt, toast, act, current, poll, acti
 registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 registerModels({route, api, esc, fmt, toast, current, table, go, user: () => me});
+registerReviewers({route, api, esc, fmt, toast, current, user: () => me});
 const inbox = registerInbox({route, api, esc, fmt, tag, toast, current, approvalBody, render: () => render(), user: () => me});
 countTodo = inbox.count;
 render();

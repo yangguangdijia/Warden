@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/plans/execplan"
@@ -35,7 +36,17 @@ type Planner struct {
 	gw      *httpx.Client
 	worker  string
 	catalog map[string]gateway.ToolInfo
+	gate    *grants.Gate
 }
+
+// WithGate makes planning follow the execution switch: while it is off the planner produces a
+// static plan and makes no read-only observations or dry-run previews through the gateway.
+func (p *Planner) WithGate(gate *grants.Gate) *Planner {
+	p.gate = gate
+	return p
+}
+
+func (p *Planner) static() bool { return p.gate != nil && !p.gate.Enabled() }
 
 // NewPlanner creates a planning worker.
 func NewPlanner(pool *pgxpool.Pool, models *modelgw.Gateway, gw *httpx.Client) *Planner {
@@ -72,6 +83,13 @@ func (p *Planner) loadCatalog(ctx context.Context) (map[string]string, error) {
 		for _, ti := range out.Tools {
 			p.catalog[ti.Name] = ti
 		}
+		var high []string
+		for name, ti := range p.catalog {
+			if ti.Risk == policy.RiskHigh {
+				high = append(high, name)
+			}
+		}
+		plans.SetHighRiskTools(high)
 	}
 	risks := map[string]string{}
 	for name, ti := range p.catalog {
@@ -93,6 +111,9 @@ func (p *Planner) RunOnce(ctx context.Context) (bool, error) {
 	runCtx, cancel := context.WithTimeout(ctx, PlanningTimeout)
 	defer cancel()
 	ep, perr := p.build(runCtx, job)
+	if perr == nil && ep != nil {
+		ep.Static = p.static()
+	}
 	if perr == nil {
 		perr = ep.Validate(job.Constraints())
 	}
@@ -170,6 +191,9 @@ func stepTarget(fixed map[string]any, variable []string, scope charter.Scope) ch
 }
 
 func (p *Planner) observe(ctx context.Context, job *plans.PlanningJob, ep *execplan.Plan, tool string, args map[string]any) string {
+	if p.static() {
+		return ""
+	}
 	res, err := p.invoke(ctx, job, tool, args, false)
 	obs := execplan.Observation{Tool: tool, Args: args}
 	switch {
@@ -310,6 +334,10 @@ func (p *Planner) previewSteps(ctx context.Context, job *plans.PlanningJob, ep *
 	for i := range ep.Steps {
 		s := &ep.Steps[i]
 		if !execplan.IsMutating(job.Tools[s.Tool]) {
+			continue
+		}
+		if p.static() {
+			s.Preview = &execplan.Preview{Status: "unsupported", Error: "执行总开关关闭，规划只生成静态计划，未做预演"}
 			continue
 		}
 		if len(s.Variable) > 0 {
