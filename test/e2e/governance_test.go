@@ -15,6 +15,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/api"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/gateway"
@@ -77,7 +78,7 @@ func TestLocalGovernanceConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gw, err := gateway.New(pool, gateway.Config{})
+	gw, err := gateway.New(pool, gateway.Config{Gate: grants.NewGate(true)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,9 +107,19 @@ func TestLocalGovernanceConsole(t *testing.T) {
 	}
 	invoke := func(bot, user, deployment, expected string) {
 		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		grant := testdb.Grant(t, tx, bot, users[user], []string{"preview.change"}, scope)
 		var task string
-		if err := pool.QueryRow(ctx, `INSERT INTO tasks(bot_id,bot_version,requested_by,source,title,input,status)
-			VALUES ($1,1,$2,'test',$3,'请重启 order-api','running') RETURNING id`, bot, users[user], deployment).Scan(&task); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO tasks(bot_id,bot_version,requested_by,source,title,input,status,grant_id)
+			VALUES ($1,1,$2,'test',$3,'请重启 order-api','running',$4) RETURNING id`, bot, users[user], deployment, grant.ID).Scan(&task); err != nil {
+			t.Fatal(err)
+		}
+		testdb.BindGrant(t, tx, grant, task)
+		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
 		result, err := gw.Invoke(ctx, gateway.InvokeRequest{TaskID: task, Tool: "preview.change",

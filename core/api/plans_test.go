@@ -128,12 +128,12 @@ func TestV3PlanReviewFlow(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
 	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "admin")
-	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核实订单汇总", Target: "一组汇总", Environment: "本地"}, IdempotencyKey: "request-1"}
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核实订单汇总", Target: "一组汇总", Environment: "本地"}, Steps: []string{"k8s.read.pods"}, IdempotencyKey: "request-1"}
 	fixture.check(test, http.DefaultClient, "POST", "/api/v3/requests", input, 401, "unauthenticated")
 	fixture.check(test, outsider, "POST", "/api/v3/requests", input, 404, "bot_not_found")
 	first := fixture.check(test, requester, "POST", "/api/v3/requests", input, 201, "")
 	path := "/api/v3/plans/" + first.PlanID
-	if first.Status != "pending_review" || len(first.Draft.Questions) != 0 || first.Draft.Steps == nil || len(first.Draft.Steps) != 0 ||
+	if first.Status != "pending_review" || len(first.Draft.Questions) != 0 || len(first.Draft.Steps) != 1 || first.Draft.Steps[0] != "k8s.read.pods" ||
 		first.RequestID == "" || first.PlanID == "" || first.Revision != 1 || len(first.Digest) != 64 || first.Draft.BotVersion != 1 {
 		test.Fatalf("initial draft: %+v", first)
 	}
@@ -143,6 +143,9 @@ func TestV3PlanReviewFlow(test *testing.T) {
 	}
 	modified := input
 	modified.Input = "不同需求"
+	fixture.check(test, requester, "POST", "/api/v3/requests", modified, 409, "key_conflict")
+	modified = input
+	modified.Steps = []string{"k8s.read.deployments"}
 	fixture.check(test, requester, "POST", "/api/v3/requests", modified, 409, "key_conflict")
 	fixture.check(test, owner, "GET", path, nil, 200, "")
 	fixture.check(test, teammate, "GET", path, nil, 404, "plan_not_found")
@@ -184,11 +187,11 @@ func TestV3PlanReviewFlow(test *testing.T) {
 	fixture.check(test, owner, "POST", path+"/decisions", changed, 409, "key_conflict")
 	fixture.assertNoExecution(test)
 
-	revision := plans.Revision{Expected: expected, Details: plans.Details{Input: input.Input, Target: "订单汇总", Environment: "隔离演练"}}
+	revision := plans.Revision{Expected: expected, Details: plans.Details{Input: input.Input, Target: "订单汇总", Environment: "隔离演练"}, Steps: []string{"k8s.read.deployments"}}
 	fixture.check(test, owner, "POST", path+"/revisions", revision, 403, "not_requester")
 	second := fixture.check(test, requester, "POST", path+"/revisions", revision, 201, "")
 	if second.Status != "pending_review" || second.Revision != 2 || second.Digest == first.Digest || second.Draft.Target != revision.Target ||
-		second.PlanID != first.PlanID || second.RequestID != first.RequestID || len(second.Draft.Questions) != 0 {
+		second.PlanID != first.PlanID || second.RequestID != first.RequestID || len(second.Draft.Questions) != 0 || len(second.Draft.Steps) != 1 || second.Draft.Steps[0] != "k8s.read.deployments" {
 		test.Fatalf("revised draft: %+v", second)
 	}
 	fixture.check(test, requester, "POST", path+"/revisions", revision, 409, "stale_plan")

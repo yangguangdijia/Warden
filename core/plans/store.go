@@ -2,22 +2,29 @@ package plans
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/yangguangdijia/warden/core/bots"
+	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/inbox"
+	"github.com/yangguangdijia/warden/core/tasks"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/httpx"
 )
 
-type Service struct{ Pool *pgxpool.Pool }
+type Service struct {
+	Pool *pgxpool.Pool
+	Gate *grants.Gate
+}
 
 func notFound(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -54,7 +61,7 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 	}
 	var plan Plan
 	err := query.QueryRow(ctx, `SELECT req.id, req.plan_id, req.requested_by, rev.revision, rev.digest, rev.expires_at, rev.draft,
-		CASE WHEN dec.decision='reject' THEN 'rejected' WHEN dec.decision='return' THEN 'changes_requested'
+		CASE WHEN dec.decision='approve' THEN 'approved' WHEN dec.decision='reject' THEN 'rejected' WHEN dec.decision='return' THEN 'changes_requested'
 		WHEN rev.expires_at<=clock_timestamp() THEN 'expired' ELSE rev.intake_status END,
 		CASE WHEN dec.decision IS NOT NULL THEN jsonb_build_object('decision',dec.decision,'reason',dec.reason,'by',dec.reviewer_id,'at',dec.decided_at) END
 		FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
@@ -66,6 +73,12 @@ func readPlan(ctx context.Context, query db.Querier, actorID, planID string, rev
 		Scan(&plan.RequestID, &plan.PlanID, &plan.RequestedBy, &plan.Revision, &plan.Digest, &plan.ExpiresAt, &plan.Draft, &plan.Status, &plan.Review)
 	if err != nil {
 		return nil, notFound(err)
+	}
+	if plan.Status == "approved" {
+		if grant, gerr := (&grants.PGStore{}).GetByPlanRevision(ctx, query, plan.PlanID, plan.Revision); gerr == nil && grant != nil {
+			plan.Grant = grant
+			plan.TaskID = grant.TaskID
+		}
 	}
 	return &plan, nil
 }
@@ -97,14 +110,22 @@ func record(ctx context.Context, tx pgx.Tx, actor *bots.User, action, recipient,
 			return err
 		}
 	}
-	return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor.Username, Action: action, Target: "plan:" + plan.PlanID,
-		Detail: map[string]any{"requestId": plan.RequestID, "revision": plan.Revision, "digest": plan.Digest, "status": plan.Status}})
+	detail := map[string]any{"requestId": plan.RequestID, "revision": plan.Revision, "digest": plan.Digest, "status": plan.Status}
+	if plan.Grant != nil {
+		detail["grantId"] = plan.Grant.ID
+	}
+	if plan.TaskID != "" {
+		detail["taskId"] = plan.TaskID
+	}
+	return audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor.Username, Action: action, Target: "plan:" + plan.PlanID, Detail: detail})
 }
 
 func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, draft Draft, details Details) error {
 	draft.Details = details
 	draft.Questions = draft.questions()
-	draft.Steps = []string{}
+	if draft.Steps == nil {
+		draft.Steps = []string{}
+	}
 	plan.Status = "pending_review"
 	message := "有新的待审需求方案"
 	if len(draft.Questions) != 0 {
@@ -130,6 +151,13 @@ func addRevision(ctx context.Context, tx pgx.Tx, actor *bots.User, plan *Plan, d
 	return record(ctx, tx, actor, "plan.revision.create", draft.ReviewerID, message, plan)
 }
 
+func submissionDigest(botID string, details Details, steps []string, scope *charter.Scope) (string, error) {
+	if len(steps) == 0 && scope == nil {
+		return digestOf(botID, details)
+	}
+	return digestOf(botID, details, steps, scope)
+}
+
 func (service Service) Submit(ctx context.Context, actor *bots.User, input Submission) (*Plan, error) {
 	if err := input.Details.normalize(); err != nil {
 		return nil, err
@@ -151,7 +179,7 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 			if err != nil {
 				return err
 			}
-			signature, err := digestOf(original.Draft.BotID, input.Details)
+			signature, err := submissionDigest(original.Draft.BotID, input.Details, input.Steps, input.TargetScope)
 			if err != nil {
 				return err
 			}
@@ -168,7 +196,7 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 		if err != nil {
 			return err
 		}
-		signature, err := digestOf(draft.BotID, input.Details)
+		signature, err := submissionDigest(draft.BotID, input.Details, input.Steps, input.TargetScope)
 		if err != nil {
 			return err
 		}
@@ -177,6 +205,7 @@ func (service Service) Submit(ctx context.Context, actor *bots.User, input Submi
 			actor.ID, draft.BotID, team, input.IdempotencyKey, signature).Scan(&plan.RequestID, &plan.PlanID); err != nil {
 			return err
 		}
+		draft.Steps, draft.TargetScope = input.Steps, input.TargetScope
 		return addRevision(ctx, tx, actor, plan, draft, input.Details)
 	})
 	return plan, err
@@ -198,8 +227,8 @@ func (service Service) Revise(ctx context.Context, actor *bots.User, planID stri
 		if err := input.Expected.check(current); err != nil {
 			return err
 		}
-		if current.Status == "rejected" {
-			return httpx.Errf(409, "plan_closed", "已拒绝的需求不能重新开启")
+		if current.Status == "rejected" || current.Status == "approved" {
+			return httpx.Errf(409, "plan_closed", "已终结的需求不能重新开启")
 		}
 		draft, _, err := botDraft(ctx, tx, actor.ID, current.Draft.BotID)
 		if err != nil {
@@ -209,73 +238,132 @@ func (service Service) Revise(ctx context.Context, actor *bots.User, planID stri
 		if _, err := tx.Exec(ctx, `UPDATE plan_requests SET current_revision=$2 WHERE plan_id=$1`, planID, plan.Revision); err != nil {
 			return err
 		}
+		draft.Steps, draft.TargetScope = input.Steps, input.TargetScope
 		return addRevision(ctx, tx, actor, plan, draft, input.Details)
 	})
 	return plan, err
 }
 
-func (service Service) Decide(ctx context.Context, actor *bots.User, planID string, input Decision) (*Plan, error) {
-	if err := checkKey(input.IdempotencyKey); err != nil {
+type pgApprovalTx struct {
+	tx     pgx.Tx
+	grants *grants.PGStore
+	actor  *bots.User
+}
+
+func (p *pgApprovalTx) LoadForApproval(ctx context.Context, actor *bots.User, planID string) (*ApprovalContext, error) {
+	plan, err := lockedPlan(ctx, p.tx, actor, planID)
+	if err != nil {
 		return nil, err
 	}
-	input.Reason = strings.TrimSpace(input.Reason)
-	switch input.Decision {
-	case "return", "reject":
-		if input.Reason == "" || utf8.RuneCountInString(input.Reason) > 1000 || strings.ContainsRune(input.Reason, 0) {
-			return nil, httpx.Errf(400, "invalid_reason", "请填写 1–1000 字的处理原因")
-		}
-	case "approve":
-	default:
-		return nil, httpx.Errf(400, "invalid_decision", "决策须为 return、reject 或 approve")
+	var currentOwner, team, yaml string
+	var currentVersion int
+	var botRunning bool
+	var ownerScopes, reqScopes []byte
+	var now time.Time
+	err = p.tx.QueryRow(ctx, `SELECT b.owner_id::text, b.team, b.current_version,
+		b.status='running' AND (b.expires_at IS NULL OR b.expires_at>clock_timestamp()) AND ver.status='active',
+		c.yaml, o.scopes, r.scopes, clock_timestamp()
+		FROM bots b
+		JOIN bot_versions ver ON ver.bot_id=b.id AND ver.version=b.current_version
+		JOIN charters c ON c.id=ver.charter_id
+		JOIN users o ON o.id=b.owner_id
+		JOIN users r ON r.id=$2
+		WHERE b.id=$1`, plan.Draft.BotID, plan.RequestedBy).
+		Scan(&currentOwner, &team, &currentVersion, &botRunning, &yaml, &ownerScopes, &reqScopes, &now)
+	if err != nil {
+		return nil, err
 	}
-	var result *Plan
-	err := db.Tx(ctx, service.Pool, func(tx pgx.Tx) error {
-		plan, err := lockedPlan(ctx, tx, actor, planID)
-		if err != nil {
-			return err
-		}
-		if actor.ID == plan.RequestedBy || actor.ID != plan.Draft.ReviewerID {
-			return httpx.Errf(403, "not_reviewer", "只有指派且当前有权的 Bot 负责人能处理方案")
-		}
-		if err := input.Expected.check(plan); err != nil {
-			return err
-		}
-		var currentOwner string
-		if err := tx.QueryRow(ctx, `SELECT owner_id FROM bots WHERE id=$1`, plan.Draft.BotID).Scan(&currentOwner); err != nil {
-			return err
-		}
-		if actor.ID != currentOwner {
-			return httpx.Errf(403, "not_reviewer", "Bot 负责人已变更")
-		}
-		var decision, reason string
-		var revision int
-		err = tx.QueryRow(ctx, `SELECT revision,decision,reason FROM plan_decisions WHERE plan_id=$1 AND reviewer_id=$2 AND idempotency_key=$3`,
-			planID, actor.ID, input.IdempotencyKey).Scan(&revision, &decision, &reason)
-		if err == nil {
-			if revision != input.Revision || decision != input.Decision || reason != input.Reason {
-				return httpx.Errf(409, "key_conflict", "幂等键已用于不同决策")
-			}
-			result = plan
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if plan.Review != nil || plan.Status == "expired" {
-			return httpx.Errf(409, "plan_closed", "本版本已处理或已过期")
-		}
-		if input.Decision == "approve" {
-			return httpx.Errf(409, "execution_grant_unavailable", "此预览不签发逐步骤执行授权，未批准、未派工")
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason)
-			VALUES ($1,$2,$3,$4,$5,$6)`, planID, plan.Revision, actor.ID, input.IdempotencyKey, input.Decision, input.Reason); err != nil {
-			return err
-		}
-		result, err = readPlan(ctx, tx, actor.ID, planID, 0)
-		if err != nil {
-			return err
-		}
-		return record(ctx, tx, actor, "plan."+input.Decision, plan.RequestedBy, "你的需求方案已有处理结果", result)
+	parsedCharter, err := charter.Parse(yaml)
+	if err != nil {
+		return nil, err
+	}
+	var oScope, rScope charter.Scope
+	_ = json.Unmarshal(ownerScopes, &oScope)
+	_ = json.Unmarshal(reqScopes, &rScope)
+	stop, err := grants.ActiveEStop(ctx, p.tx, plan.Draft.BotID, team)
+	if err != nil {
+		return nil, err
+	}
+	return &ApprovalContext{
+		Plan:           plan,
+		BotTeam:        team,
+		BotRunning:     botRunning,
+		BotOwnerID:     currentOwner,
+		CurrentVersion: currentVersion,
+		Charter:        parsedCharter,
+		OwnerScope:     oScope,
+		RequesterScope: rScope,
+		ActiveEStop:    stop,
+		Now:            now.UTC(),
+	}, nil
+}
+
+func (p *pgApprovalTx) FindDecisionByKey(ctx context.Context, planID, reviewerID, key string) (*Plan, int, string, string, bool, error) {
+	var revision int
+	var decision, reason string
+	err := p.tx.QueryRow(ctx, `SELECT revision,decision,reason FROM plan_decisions WHERE plan_id=$1 AND reviewer_id=$2 AND idempotency_key=$3`,
+		planID, reviewerID, key).Scan(&revision, &decision, &reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, "", "", false, nil
+	}
+	if err != nil {
+		return nil, 0, "", "", false, err
+	}
+	existing, err := readPlan(ctx, p.tx, p.actor.ID, planID, revision)
+	if err != nil {
+		return nil, 0, "", "", false, err
+	}
+	return existing, revision, decision, reason, true, nil
+}
+
+func (p *pgApprovalTx) RecordDecision(ctx context.Context, planID string, revision int, reviewerID, key, decision, reason string) error {
+	_, err := p.tx.Exec(ctx, `INSERT INTO plan_decisions(plan_id,revision,reviewer_id,idempotency_key,decision,reason)
+		VALUES ($1,$2,$3,$4,$5,$6)`, planID, revision, reviewerID, key, decision, reason)
+	return err
+}
+
+func (p *pgApprovalTx) IssueGrant(ctx context.Context, team string, req grants.IssueRequest) (*grants.ExecutionGrant, error) {
+	return p.grants.IssueTx(ctx, p.tx, team, req)
+}
+
+func (p *pgApprovalTx) EnqueueTask(ctx context.Context, plan *Plan, grant *grants.ExecutionGrant, actor *bots.User) (string, error) {
+	scope := grant.TargetScope
+	return tasks.Insert(ctx, p.tx, tasks.Spec{
+		BotID:       plan.Draft.BotID,
+		BotVersion:  plan.Draft.BotVersion,
+		RequestedBy: plan.RequestedBy,
+		Source:      "plan",
+		Input:       plan.Draft.Input,
+		GrantID:     grant.ID,
+		ScopeCap:    &scope,
+		Actor:       "user:" + actor.Username,
 	})
-	return result, err
+}
+
+func (p *pgApprovalTx) BindGrantTask(ctx context.Context, grant *grants.ExecutionGrant, taskID string) error {
+	return p.grants.BindTaskTx(ctx, p.tx, grant, taskID)
+}
+
+func (p *pgApprovalTx) RecordAuditAndNotice(ctx context.Context, actor *bots.User, action, recipient, message string, plan *Plan) error {
+	return record(ctx, p.tx, actor, action, recipient, message, plan)
+}
+
+func (p *pgApprovalTx) ReloadPlan(ctx context.Context, actor *bots.User, planID string) (*Plan, error) {
+	return readPlan(ctx, p.tx, actor.ID, planID, 0)
+}
+
+func (service Service) Decide(ctx context.Context, actor *bots.User, planID string, input Decision) (*Plan, error) {
+	coord := ApproveCoordinator{
+		Gate: service.Gate,
+		Run: func(ctx context.Context, fn func(tx ApprovalTx) error) error {
+			return db.Tx(ctx, service.Pool, func(tx pgx.Tx) error {
+				return fn(&pgApprovalTx{
+					tx:     tx,
+					grants: &grants.PGStore{Pool: service.Pool, Gate: service.Gate},
+					actor:  actor,
+				})
+			})
+		},
+	}
+	return coord.Decide(ctx, actor, planID, input)
 }

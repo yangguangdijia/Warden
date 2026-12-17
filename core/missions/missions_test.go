@@ -3,6 +3,8 @@ package missions_test
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/missions"
 	"github.com/yangguangdijia/warden/core/tasks"
+	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/testdb"
 )
 
@@ -35,9 +38,30 @@ func newEnv(t *testing.T) *env {
 
 func (e *env) create(t *testing.T, req missions.Request) *missions.Created {
 	t.Helper()
-	m, err := e.svc.Create(e.ctx, e.user, req, "web")
-	if err != nil {
+	// Existing mission fixtures exercise lifecycle behavior independently of blocked creation.
+	m := &missions.Created{Status: "running"}
+	if err := e.svc.Pool.QueryRow(e.ctx, `INSERT INTO missions(title,input,requested_by,source) VALUES ('fixture',$1,$2,'web') RETURNING id::text`, req.Input, e.userID).Scan(&m.ID); err != nil {
 		t.Fatal(err)
+	}
+	for i, item := range req.Tasks {
+		var bot, id string
+		if err := e.svc.Pool.QueryRow(e.ctx, `SELECT id::text FROM bots WHERE name=$1`, item.Bot).Scan(&bot); err != nil {
+			t.Fatal(err)
+		}
+		status := "queued"
+		deps := []string{}
+		if req.Relay && i > 0 {
+			status = "blocked"
+			deps = append(deps, m.Tasks[i-1].ID)
+		}
+		input := item.Input
+		if input == "" {
+			input = req.Input
+		}
+		if err := e.svc.Pool.QueryRow(e.ctx, `INSERT INTO tasks(bot_id,bot_version,requested_by,source,title,input,status,mission_id,depends_on) VALUES ($1,1,$2,'mission','fixture',$3,$4,$5,$6::uuid[]) RETURNING id::text`, bot, e.userID, input, status, m.ID, deps).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		m.Tasks = append(m.Tasks, missions.CreatedTask{ID: id, Bot: item.Bot, Status: status, DependsOn: deps})
 	}
 	return m
 }
@@ -60,33 +84,18 @@ func (e *env) finish(t *testing.T, id, status, conclusion string) {
 	}
 }
 
-func TestCreateValidatesAndRelays(t *testing.T) {
+func TestCreateDirectDispatchBlocked(t *testing.T) {
 	e := newEnv(t)
-	m := e.create(t, missions.Request{Input: "order-api 一直重启，排查后评审修复 PR", Relay: true,
-		Tasks: []missions.Item{{Bot: "order-sre"}, {Bot: "app-review", Input: "评审 org/app 的修复"}}})
-	if m.Status != "running" || len(m.Tasks) != 2 || m.Tasks[0].Status != "queued" || m.Tasks[1].Status != "blocked" ||
-		len(m.Tasks[1].DependsOn) != 1 || m.Tasks[1].DependsOn[0] != m.Tasks[0].ID {
-		t.Fatalf("relay: %+v", m)
-	}
-	var input, source string
-	if err := e.svc.Pool.QueryRow(e.ctx, `SELECT input, source FROM tasks WHERE id=$1`, m.Tasks[1].ID).Scan(&input, &source); err != nil || input != "评审 org/app 的修复" || source != "mission" {
-		t.Fatalf("item input: %q %q %v", input, source, err)
-	}
-	for name, req := range map[string]missions.Request{
-		"empty":        {Input: " "},
-		"forward dep":  {Input: "x", Tasks: []missions.Item{{Bot: "order-sre", DependsOn: []int{0}}}},
-		"repeated dep": {Input: "x", Tasks: []missions.Item{{Bot: "order-sre"}, {Bot: "order-sre", DependsOn: []int{0, 0}}}},
-		"nine":         {Input: "x", Tasks: []missions.Item{{Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}, {Bot: "order-sre"}}},
-		"invisible":    {Input: "x", Tasks: []missions.Item{{Bot: "nobody-bot"}}},
-	} {
-		if _, err := e.svc.Create(e.ctx, e.user, req, "web"); err == nil {
-			t.Errorf("%s: expected error", name)
+	for _, req := range []missions.Request{{Input: "x", Tasks: []missions.Item{{Bot: "order-sre"}}}, {}} {
+		got, err := e.svc.Create(e.ctx, e.user, req, "web")
+		var he *httpx.Error
+		if got != nil || !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "direct_dispatch_blocked" {
+			t.Fatalf("create: %+v %v", got, err)
 		}
 	}
-	var missionsCount int
-	_ = e.svc.Pool.QueryRow(e.ctx, `SELECT count(*) FROM missions`).Scan(&missionsCount)
-	if missionsCount != 1 {
-		t.Fatalf("failed creations must roll back: %d missions", missionsCount)
+	var missionCount, taskCount int
+	if err := e.svc.Pool.QueryRow(e.ctx, `SELECT (SELECT count(*) FROM missions),(SELECT count(*) FROM tasks)`).Scan(&missionCount, &taskCount); err != nil || missionCount != 0 || taskCount != 0 {
+		t.Fatalf("blocked create wrote rows: %d %d %v", missionCount, taskCount, err)
 	}
 }
 
@@ -102,8 +111,8 @@ func TestMatchIsDeterministicAndScoped(t *testing.T) {
 	if list, err = e.svc.Match(e.ctx, e.user, "请评审 org/app 的 PR #3"); err != nil || len(list) != 1 || list[0].Name != "app-review" {
 		t.Fatalf("repo match: %+v %v", list, err)
 	}
-	if _, err = e.svc.Create(e.ctx, e.user, missions.Request{Input: "今天天气不错"}, "web"); err == nil || !strings.Contains(err.Error(), "没有匹配的 Bot") {
-		t.Fatalf("no candidates: %v", err)
+	if list, err = e.svc.Match(e.ctx, e.user, "今天天气不错"); err != nil || len(list) != 0 {
+		t.Fatalf("no candidates: %+v %v", list, err)
 	}
 	bob := &bots.User{ID: testdb.User(t, e.svc.Pool, "bob", "other", nil, charter.Scope{Clusters: []string{"*"}, Namespaces: []string{"*"}}), Username: "bob", Team: "other"}
 	if list, _ = e.svc.Match(e.ctx, bob, "order 命名空间的 Pod 重启"); len(list) != 0 {

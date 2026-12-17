@@ -121,7 +121,11 @@ func TestModelProposeOnlyAndBusyQueue(t *testing.T) {
 	var id string
 	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		var err error
-		id, err = tasks.Insert(ctx, tx, tasks.Spec{BotID: bot, RequestedBy: user, Source: "test", Input: "看看Pod"})
+		grant := testdb.Grant(t, tx, bot, user, []string{"k8s.restart", "bot.delegate"}, scope)
+		id, err = tasks.Insert(ctx, tx, tasks.Spec{GrantID: grant.ID, BotID: bot, RequestedBy: user, Source: "test", Input: "看看Pod"})
+		if err == nil {
+			testdb.BindGrant(t, tx, grant, id)
+		}
 		return err
 	}); err != nil {
 		t.Fatal(err)
