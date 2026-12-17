@@ -176,6 +176,18 @@ func TestV3RequestOptionsAndPreview(test *testing.T) {
 	if len(options.Tools) == 0 || options.Scope == nil || !slices.Contains(options.Scope.Clusters, "lab") {
 		test.Fatalf("bot options: %+v", options)
 	}
+	// Connections show only name and kind; address, config and secret stay on the server.
+	if _, err := f.pool.Exec(test.Context(), `INSERT INTO connections(name, kind, endpoint, config, secret)
+		VALUES ('order-db', 'postgres', 'postgres://10.0.0.8:5432/orders', '{"env":"prod","user":"svc"}', 'fake-secret')`); err != nil {
+		test.Fatal(err)
+	}
+	var raw struct {
+		Connections []map[string]any `json:"connections"`
+	}
+	f.getJSON(test, requester, "/api/v3/requests/options", 200, &raw)
+	if len(raw.Connections) != 1 || len(raw.Connections[0]) != 2 || raw.Connections[0]["name"] != "order-db" || raw.Connections[0]["kind"] != "postgres" {
+		test.Fatalf("connections expose more than name and kind: %+v", raw.Connections)
+	}
 	var adminOptions plans.FormOptions
 	f.getJSON(test, admin, "/api/v3/requests/options", 200, &adminOptions)
 	if len(adminOptions.Bots) != 0 {

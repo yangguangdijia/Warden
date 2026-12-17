@@ -26,6 +26,7 @@ type ruleCtx struct {
 	action, template                            string
 	match                                       Match
 	maxLevel, dedup, maxPerHour                 int
+	preset                                      *plans.Preset
 }
 
 type existing struct {
@@ -42,7 +43,7 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		// Reload the rule under its lock: an update or rotation must take effect before dispatch.
 		rc := ruleCtx{watchID: id}
-		err := tx.QueryRow(ctx, `SELECT w.owner_id::text,b.id::text,b.name,b.status,w.action,w.template,w.match,w.max_level,w.dedup_seconds,w.max_per_hour FROM watches w JOIN bots b ON b.id=w.bot_id WHERE w.id=$1 AND w.enabled AND w.token_hash=$2 AND w.source=$3 FOR UPDATE OF w`, id, tokenHash, source).Scan(&rc.ownerID, &rc.botID, &rc.botName, &rc.botStatus, &rc.action, &rc.template, &rc.match, &rc.maxLevel, &rc.dedup, &rc.maxPerHour)
+		err := tx.QueryRow(ctx, `SELECT w.owner_id::text,b.id::text,b.name,b.status,w.action,w.template,w.match,w.max_level,w.dedup_seconds,w.max_per_hour,w.preset FROM watches w JOIN bots b ON b.id=w.bot_id WHERE w.id=$1 AND w.enabled AND w.token_hash=$2 AND w.source=$3 FOR UPDATE OF w`, id, tokenHash, source).Scan(&rc.ownerID, &rc.botID, &rc.botName, &rc.botStatus, &rc.action, &rc.template, &rc.match, &rc.maxLevel, &rc.dedup, &rc.maxPerHour, &rc.preset)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return unauthorized()
 		}
@@ -119,7 +120,11 @@ func (s *Service) process(ctx context.Context, id, tokenHash, source string, p p
 				return audit.Append(ctx, tx, audit.Entry{Actor: "system:watch", Action: "signal.request.failed", Target: "signal:" + prev.id,
 					Detail: map[string]any{"watch": rc.watchID, "bot": rc.botName, "reason": reason}})
 			}
-			if err := set("requested", "已生成需求，等待评审", ""); err != nil {
+			reason := "已生成需求，等待补全后评审"
+			if plan.Status != "needs_clarification" {
+				reason = "已按预设生成需求，等待评审"
+			}
+			if err := set("requested", reason, ""); err != nil {
 				return err
 			}
 			out.PlanID = plan.PlanID
@@ -164,18 +169,25 @@ func (s *Service) generateRequest(ctx context.Context, tx pgx.Tx, rc ruleCtx, si
 		return nil, err
 	}
 	defer sp.Rollback(ctx)
-	plan, err := plans.SubmitTx(ctx, sp, &bots.User{ID: rc.ownerID, Username: username}, plans.Submission{
+	submission := plans.Submission{
 		Details:        plans.Details{Input: input},
 		Bot:            rc.botID,
 		IdempotencyKey: "signal:" + signalID,
 		Source:         &plans.Source{Kind: "watch", Ref: rc.watchID, Label: "值守规则"},
 		IntentInput:    intent,
-	})
+	}
+	// The preset comes from the rule owner, never from the signal: label values cannot widen it.
+	rc.preset.Apply(&submission)
+	plan, err := plans.SubmitTx(ctx, sp, &bots.User{ID: rc.ownerID, Username: username}, submission)
 	if err != nil {
 		return nil, err
 	}
 	link := fmt.Sprintf("/api/v3/plans/%s?revision=%d", plan.PlanID, plan.Revision)
-	if err := inbox.Add(ctx, sp, rc.ownerID, "plan", "值守告警已生成需求，请补全后提交评审", tasks.Clip(p.title, 120), link); err != nil {
+	title := "值守告警已生成需求，请补全后提交评审"
+	if plan.Status != "needs_clarification" {
+		title = "值守告警已按预设生成需求，等待评审"
+	}
+	if err := inbox.Add(ctx, sp, rc.ownerID, "plan", title, tasks.Clip(p.title, 120), link); err != nil {
 		return nil, err
 	}
 	return plan, sp.Commit(ctx)

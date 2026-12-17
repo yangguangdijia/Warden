@@ -91,11 +91,11 @@ type BotOption struct {
 	HasReviewer bool   `json:"hasReviewer"`
 }
 
-// Connection is a registered connection's public part (no endpoint, no secret).
+// Connection is what the form may show about a registered connection: its name and kind only.
+// Endpoint, config (environment, address, account) and secret never leave the server here.
 type Connection struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
-	Env  string `json:"env,omitempty"`
 }
 
 // FormOptions lists usable Bots, and for one Bot its Charter tools and scope; plus registered connections.
@@ -150,14 +150,14 @@ func (service Service) Options(ctx context.Context, actor *bots.User, botRef str
 		scope := parsed.Spec.Scope
 		out.Scope = &scope
 	}
-	crow, err := service.Pool.Query(ctx, `SELECT name, kind, coalesce(config->>'env','') FROM connections ORDER BY name LIMIT 500`)
+	crow, err := service.Pool.Query(ctx, `SELECT name, kind FROM connections ORDER BY name LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
 	defer crow.Close()
 	for crow.Next() {
 		var c Connection
-		if err := crow.Scan(&c.Name, &c.Kind, &c.Env); err != nil {
+		if err := crow.Scan(&c.Name, &c.Kind); err != nil {
 			return nil, err
 		}
 		out.Connections = append(out.Connections, c)

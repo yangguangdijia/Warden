@@ -11,6 +11,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/plans"
 	"github.com/yangguangdijia/warden/core/watch"
 	"github.com/yangguangdijia/warden/internal/testdb"
 )
@@ -179,5 +180,48 @@ func TestDisabledRuleRejects(t *testing.T) {
 	}
 	if _, err := e.svc.Hook(context.Background(), e.watchID, []byte(`{"id":"x"}`), e.token, ""); err == nil {
 		t.Fatal("disabled rule must reject like a wrong token")
+	}
+}
+
+// A task rule with preset tools and targets generates requirements that go straight to review;
+// the preset belongs to the rule owner and is kept only for action=task.
+func TestTaskRulePresetGoesToReview(t *testing.T) {
+	scope := charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"order"}}
+	preset := &plans.Preset{Steps: []string{"k8s.read.pods"}, TargetScope: &scope, Environment: "测试", Target: "order-api"}
+	e := newEnv(t, watch.RuleInput{Source: "alertmanager", Action: "task", Template: "处理告警 {{alertname}}", Preset: preset})
+	ctx := context.Background()
+	rule, err := e.svc.Get(ctx, e.owner, e.watchID)
+	if err != nil || rule.Preset == nil || rule.Preset.Target != "order-api" {
+		t.Fatalf("rule: %+v %v", rule, err)
+	}
+	res := e.hook(t, map[string]any{"alerts": []any{alert("fp-1", "critical", "order", "OrderApiDown", "firing")}})
+	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "requested" || res.Outcomes[0].PlanID == "" {
+		t.Fatalf("hook: %+v", res)
+	}
+	var status, steps, target, env string
+	var tasks int
+	if err := e.pool.QueryRow(ctx, `SELECT rev.intake_status, rev.draft->>'steps', rev.draft->>'target', rev.draft->>'environment', (SELECT count(*) FROM tasks)
+		FROM plan_revisions rev WHERE rev.plan_id=$1`, res.Outcomes[0].PlanID).Scan(&status, &steps, &target, &env, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	// The owner is also the Bot owner here, so the requirement waits for a reviewer to be assigned
+	// rather than for the owner to fill in tools and targets.
+	if status == "needs_clarification" || steps != `["k8s.read.pods"]` || target != "order-api" || env != "测试" || tasks != 0 {
+		t.Fatalf("request: status=%s steps=%s target=%q env=%q tasks=%d", status, steps, target, env, tasks)
+	}
+	// Tools outside the Charter are rejected; a non-task rule drops the preset.
+	bad := watch.RuleInput{Name: "bad-preset", Bot: "order-sre", Source: "webhook", Action: "task", Template: "x",
+		Preset: &plans.Preset{Steps: []string{"k8s.delete"}, TargetScope: &scope, Environment: "测试"}}
+	if _, _, err := e.svc.Create(ctx, e.owner, bad); err == nil {
+		t.Fatal("tool outside charter accepted")
+	}
+	notify, _, err := e.svc.Create(ctx, e.owner, watch.RuleInput{Name: "notify-only", Bot: "order-sre", Source: "webhook", Action: "notify", Preset: preset})
+	if err != nil || notify.Preset != nil {
+		t.Fatalf("notify rule: %+v %v", notify, err)
+	}
+	// Updating without a preset clears it.
+	updated, err := e.svc.Update(ctx, e.owner, e.watchID, watch.RuleInput{Bot: "order-sre", Source: "alertmanager", Action: "task", Template: "处理告警 {{alertname}}"})
+	if err != nil || updated.Preset != nil {
+		t.Fatalf("update: %+v %v", updated, err)
 	}
 }
