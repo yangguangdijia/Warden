@@ -6,3 +6,18 @@
 node_modules/
 test/browser/.runtime/
 **/__pycache__/
+*.log
+coverage.out
+*.coverprofile
+# 本地编辑器与开发辅助工具的配置
+.claude/
+CLAUDE.md
+AGENTS.md
+.cursor/
+.cursorrules
+.aider*
+.codex/
+.devin/
+.factory/
+.superpowers/
+.github/copilot-instructions.md

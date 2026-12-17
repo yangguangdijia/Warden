@@ -4,6 +4,8 @@
 **/.env
 **/.env.*
 !**/.env.example
-.superpowers
+.claude/
+.cursor/
+.aider*
 test/browser/.runtime/
 **/__pycache__/

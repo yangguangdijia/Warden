@@ -1,4 +1,4 @@
-# P1 运行与验收
+# 运行与运维
 
 ## 启动与升级
 
@@ -42,7 +42,7 @@ python -m unittest discover -s test/browser -v
 
 浏览器用例需要 Python Playwright 和 Chromium；可设置 `WARDEN_CHROMIUM` 指定浏览器。CI 的数据库用例连接真正的 PostgreSQL，控制台用例则使用模拟 API，检查实际页面操作。
 
-## 独立 HTTP 验收
+## HTTP 端到端检查
 
 只在本机专用环境运行，端口通过 `WARDEN_E2E_CORE=http://127.0.0.1:8080` 指定。准备两个不同的有效账号，申请人范围至少包括 `lab` 集群和 `order` 命名空间，另一个账号具有 `admin` 角色。在环境中设置 `WARDEN_E2E_APPLICANT_USER`、`WARDEN_E2E_APPLICANT_PASSWORD`、`WARDEN_E2E_ADMIN_USER`、`WARDEN_E2E_ADMIN_PASSWORD`。密码不写入配置或仓库。
 
@@ -50,4 +50,4 @@ python -m unittest discover -s test/browser -v
 go test -tags e2e ./test/e2e -count=1 -v
 ```
 
-该测试勿对生产执行，会创建唯一命名的 Bot、任务网络和值守规则。它走 HTTP 验证解析、申请、独立审批、并行/接力入队、信号重投、去重、派工限流、晨报和度量。不把“任务已入队”当作外部执行成功。沙箱、真实生产连接、TLS 和备份恢复仍需独立部署验收。演示只接 `lab` 模拟环境。阶段范围以 `docs/design/warden-design-v2.md` 第 19 节为准，P2–P5 不属于 P1 上线承诺。
+该测试勿对生产执行，会创建唯一命名的 Bot、任务网络和值守规则。它走 HTTP 验证解析、申请、独立审批、并行/接力入队、信号重投、去重、派工限流、晨报和度量。不把“任务已入队”当作外部执行成功。沙箱、真实生产连接、TLS 和备份恢复需在部署环境中另行检查。演示只接 `lab` 模拟环境。
