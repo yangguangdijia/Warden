@@ -363,3 +363,25 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--text-2)
 .plan-entry h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 18px 0 2px; padding-top: 14px; border-top: 1px solid var(--line); }
 .plan-entry h3 + .hint { margin: 0 0 4px; }
 @media (max-width: 720px) { .plan-open { grid-template-columns: 1fr; } }
+/* ---------- 身份接入（企业账号登录、身份接入页、多团队编辑） ---------- */
+.sso-entry { margin: 4px 0 8px; }
+a.sso-button { display: block; text-align: center; padding: 9px 14px; border-radius: var(--radius); background: var(--brand); border: 1px solid var(--brand); color: #fff; font-weight: 600; }
+a.sso-button:hover { background: var(--brand-hover); border-color: var(--brand-hover); color: #fff; }
+a.sso-button:focus-visible { outline: none; box-shadow: var(--focus); }
+.sso-or { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; color: var(--text-3); font-size: 12px; }
+.sso-or::before, .sso-or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.sso-local { margin-top: 10px; }
+.sso-local > summary { cursor: pointer; color: var(--text-2); font-size: 13px; }
+.sso-form h3 { font-size: 13px; color: var(--text-2); font-weight: 600; margin: 18px 0 4px; padding-top: 14px; border-top: 1px solid var(--line); }
+.sso-form code { overflow-wrap: anywhere; }
+.sso-form .form-actions { align-items: center; flex-wrap: wrap; }
+.sso-claims { margin-top: 12px; }
+.sso-claims > summary { cursor: pointer; color: var(--text-2); }
+.sso-map-form { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.sso-sync-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 12px; }
+.sso-sync-bar label { margin: 0; }
+.sso-sync-bar input { width: 100px; }
+.team-options { border: 0; padding: 0; margin: 12px 0 0; }
+.team-options legend { font-size: 13px; color: var(--text-2); margin-bottom: 6px; }
+.team-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
+.team-row input[name=teamName] { flex: 1; min-width: 140px; }

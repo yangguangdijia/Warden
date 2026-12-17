@@ -96,8 +96,12 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
   const roleTags = (roles) => roles?.length ?
     roles.map(role => `<span class="tag ${ROLE_TONE[role] ?? ''}">${esc(ROLE_LABEL[role] || role)}</span>`).join(' ') :
     '<span class="tag">普通成员</span>';
-  const statusTag = (u) => u.disabled ? '<span class="tag bad">已禁用</span>' :
+  const statusTag = (u) => u.departedAt ? '<span class="tag bad">已离职</span>' : u.disabled ? '<span class="tag bad">已禁用</span>' :
     u.mustChangePassword ? '<span class="tag warn">待改密</span>' : '<span class="tag ok">正常</span>';
+  const teamCell = (u) => {
+    const ms = u.teams?.length ? u.teams : u.team ? [{team: u.team, lead: (u.roles || []).includes('lead')}] : [];
+    return ms.length ? ms.map(m => esc(m.team) + (m.lead ? ' <span class="tag ok">负责人</span>' : '') + (m.source === 'sso' ? ' <span class="hint">（企业同步）</span>' : '')).join('<br>') : '—';
+  };
   const scopeHint = (scopes) => {
     const parts = [['集群', scopes?.clusters], ['命名空间', scopes?.namespaces]].filter(([, v]) => v?.length)
       .map(([k, v]) => `${k}：${v.map(esc).join('、')}`);
@@ -139,23 +143,38 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
     field.focus();
   }
 
+  const PICKABLE = ROLES.filter(([key]) => key !== 'lead'); // 团队负责人按团队勾选
+  const teamRow = (m, i) => `<div class="team-row" data-row>
+      <input name="teamName" aria-label="团队名称" value="${esc(m.team || '')}" placeholder="例如 订单组">
+      <label class="check"><input type="checkbox" name="teamLead"${m.lead ? ' checked' : ''}> 负责人</label>
+      <label class="check" title="申请 Bot 时默认归属的团队"><input type="radio" name="primaryTeam" value="${i}"${m.primary ? ' checked' : ''}> 主团队</label>
+      ${m.source === 'sso' ? '<span class="tag info" title="由企业账号组映射同步，下次企业账号登录时会按组重新计算">企业同步</span>' : ''}
+      <button type="button" data-remove aria-label="移除该团队">移除</button></div>`;
+
   function editDialog(existing, self, onSaved) {
     const editing = Boolean(existing);
     const roles = new Set(existing?.roles || []);
     const lockAdmin = editing && self && roles.has('admin');
     const scopes = existing?.scopes || {};
+    const teams = (existing?.teams?.length ? existing.teams : existing?.team ? [{team: existing.team, lead: roles.has('lead')}] : [])
+      .map(m => ({...m, primary: m.team === existing?.team}));
+    const sso = existing?.authSource === 'sso';
     const dialog = openDialog(`<form method="dialog" novalidate>
       <div class="jump-heading"><h2>${editing ? '编辑用户' : '新建用户'}</h2><button type="button" data-close>取消</button></div>
       <label for="uName">用户名</label>
-      ${editing ? `<input id="uName" value="${esc(existing.username)}" disabled><p class="hint">用户名创建后不能修改。</p>` :
+      ${editing ? `<input id="uName" value="${esc(existing.username)}" disabled><p class="hint">用户名创建后不能修改。${sso ? '该账号通过企业账号登录。' : ''}</p>` :
         '<input id="uName" name="username" autocomplete="off" required placeholder="例如 zhangsan">'}
-      <div class="grid2"><div><label for="uDisplay">显示名</label><input id="uDisplay" name="displayName" value="${esc(existing?.displayName || '')}" placeholder="例如 张三"></div>
-        <div><label for="uTeam">团队</label><input id="uTeam" name="team" value="${esc(existing?.team || '')}" placeholder="例如 订单组"></div></div>
-      <fieldset class="role-options"><legend>角色（可多选，都不选即为普通成员）</legend>
-        ${ROLES.map(([key, label]) => `<label><input type="checkbox" name="role" value="${key}"${roles.has(key) ? ' checked' : ''}${key === 'admin' && lockAdmin ? ' disabled' : ''}> ${label}</label>`).join('')}
+      <label for="uDisplay">显示名</label><input id="uDisplay" name="displayName" value="${esc(existing?.displayName || '')}" placeholder="例如 张三">
+      <fieldset class="team-options"><legend>所属团队（可多个）</legend>
+        <div data-teams>${teams.map(teamRow).join('')}</div>
+        <button type="button" data-add-team>添加团队</button>
+        <p class="hint">成员可以查看所属各团队的 Bot、任务与方案；团队负责人只对勾选了「负责人」的团队生效。</p>
       </fieldset>
-      <p class="hint" data-lead-hint hidden>团队负责人只对所属团队生效（可审核本团队记忆、查看本团队全部 Bot 与任务），请先填写团队。</p>
+      <fieldset class="role-options"><legend>平台角色（可多选，都不选即为普通成员）</legend>
+        ${PICKABLE.map(([key, label]) => `<label><input type="checkbox" name="role" value="${key}"${roles.has(key) ? ' checked' : ''}${key === 'admin' && lockAdmin ? ' disabled' : ''}> ${label}</label>`).join('')}
+      </fieldset>
       ${lockAdmin ? '<p class="hint">不能去掉自己的管理员角色。</p>' : ''}
+      ${sso ? '<p class="hint">由企业账号组映射授予的团队和角色，会在对方下次企业账号登录时按组重新计算。</p>' : ''}
       <label for="uClusters">可访问的集群</label>
       <input id="uClusters" name="clusters" value="${esc((scopes.clusters || []).join(', '))}" placeholder="多个用逗号分隔；* 表示全部，留空表示无权限">
       <label for="uNamespaces">可访问的命名空间</label>
@@ -164,28 +183,38 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
       <div class="row dialog-actions"><button class="primary" type="submit">${editing ? '保存' : '创建'}</button></div>
     </form>`, editing ? '编辑用户' : '新建用户');
     const form = dialog.querySelector('form'), error = form.querySelector('.err'), submit = form.querySelector('[type=submit]');
+    const box = form.querySelector('[data-teams]');
+    let seq = teams.length;
+    const bindRow = (row) => { row.querySelector('[data-remove]').onclick = () => row.remove(); };
+    box.querySelectorAll('[data-row]').forEach(bindRow);
+    form.querySelector('[data-add-team]').onclick = () => {
+      box.insertAdjacentHTML('beforeend', teamRow({primary: !box.querySelector('[data-row]')}, seq++));
+      const row = box.lastElementChild;
+      bindRow(row);
+      row.querySelector('input[name=teamName]').focus();
+    };
     (form.elements.username || form.elements.displayName).focus();
-    const leadBox = form.querySelector('input[name=role][value=lead]'), leadHint = form.querySelector('[data-lead-hint]');
-    const syncLeadHint = () => { leadHint.hidden = !(leadBox?.checked && !form.elements.team.value.trim()); };
-    leadBox?.addEventListener('change', syncLeadHint);
-    form.elements.team.addEventListener('input', syncLeadHint);
-    syncLeadHint();
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (submit.disabled) return;
-      const chosen = Array.from(form.querySelectorAll('input[name=role]')).filter(box => box.checked).map(box => box.value);
+      const chosen = Array.from(form.querySelectorAll('input[name=role]')).filter(b => b.checked).map(b => b.value);
       if (lockAdmin && !chosen.includes('admin')) chosen.unshift('admin');
+      const rows = Array.from(box.querySelectorAll('[data-row]')).map(row => ({
+        team: row.querySelector('input[name=teamName]').value.trim(),
+        lead: row.querySelector('input[name=teamLead]').checked,
+        primary: row.querySelector('input[name=primaryTeam]').checked,
+      }));
+      if (rows.some(r => !r.team && r.lead)) { error.textContent = '勾选负责人的团队必须填写名称。'; return; }
+      const filled = rows.filter(r => r.team);
+      const names = filled.map(r => r.team);
+      if (new Set(names).size !== names.length) { error.textContent = '同一个团队不能重复添加。'; return; }
       const body = {
         displayName: form.elements.displayName.value.trim(),
-        team: form.elements.team.value.trim(),
+        teams: filled.map(({team, lead}) => ({team, lead})),
+        team: (filled.find(r => r.primary) || filled[0])?.team || '',
         roles: chosen,
         scopes: {...scopes, clusters: list(form.elements.clusters.value), namespaces: list(form.elements.namespaces.value)},
       };
-      if (chosen.includes('lead') && !body.team) {
-        error.textContent = '团队负责人必须填写所属团队。';
-        form.elements.team.focus();
-        return;
-      }
       if (!editing) {
         body.username = form.elements.username.value.trim();
         if (!body.username) { error.textContent = '请填写用户名。'; form.elements.username.focus(); return; }
@@ -216,19 +245,39 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
       const isSelf = (u) => (myId != null && u.id === myId) || u.username === user()?.username;
       view.innerHTML = `<div class="panel"><p class="hint user-table-note">新建用户或重置密码后会生成临时密码，用户首次登录时需要设置自己的新密码。</p>
         ${table([
-          ['用户名', u => `<b class="user-name">${esc(u.username)}</b>${isSelf(u) ? ' <span class="tag info">我</span>' : ''}`],
+          ['用户名', u => `<b class="user-name">${esc(u.username)}</b>${isSelf(u) ? ' <span class="tag info">我</span>' : ''}${u.authSource === 'sso' ? ' <span class="tag">企业账号</span>' : ''}`],
           ['显示名', u => esc(u.displayName || '—')],
-          ['团队', u => esc(u.team || '—') + scopeHint(u.scopes)],
+          ['团队', u => teamCell(u) + scopeHint(u.scopes)],
           ['角色', u => roleTags(u.roles)],
           ['状态', statusTag],
           ['创建时间', u => `<span class="nowrap">${esc(fmt.time(u.createdAt))}</span>`],
           ['操作', u => `<div class="row user-actions">
             <button type="button" data-edit="${esc(u.id)}">编辑</button>
-            <button type="button" data-reset="${esc(u.id)}">重置密码</button>
+            ${u.authSource === 'sso' ? '' : `<button type="button" data-reset="${esc(u.id)}">重置密码</button>`}
             ${u.disabled ? `<button type="button" data-enable="${esc(u.id)}">启用</button>` :
-              `<button type="button" class="danger" data-disable="${esc(u.id)}"${isSelf(u) ? ' disabled title="不能禁用自己的账号"' : ''}>禁用</button>`}</div>`],
+              `<button type="button" class="danger" data-disable="${esc(u.id)}"${isSelf(u) ? ' disabled title="不能禁用自己的账号"' : ''}>禁用</button>`}
+            ${u.departedAt ? `<button type="button" data-undepart="${esc(u.id)}">取消离职</button>` :
+              `<button type="button" class="danger" data-depart="${esc(u.id)}"${isSelf(u) ? ' disabled title="不能将自己标记为离职"' : ''}>标记离职</button>`}</div>`],
         ], rows)}</div>`;
       const find = (id) => rows.find(u => String(u.id) === id);
+      view.querySelectorAll('[data-depart]').forEach(button => {
+        const u = find(button.dataset.depart);
+        button.onclick = act(async () => {
+          if (isSelf(u)) return;
+          if (!confirm(`确认将 ${u.username} 标记为离职？账号会立即停用，会话、访问令牌和其申请的执行授权一并收回。`)) return;
+          button.disabled = true;
+          try { await api(path(u, '/departed'), {body: {departed: true}}); toast('已标记离职并停用'); } finally { button.disabled = false; }
+          if (current(view)) await draw();
+        });
+      });
+      view.querySelectorAll('[data-undepart]').forEach(button => {
+        const u = find(button.dataset.undepart);
+        button.onclick = act(async () => {
+          button.disabled = true;
+          try { await api(path(u, '/departed'), {body: {departed: false}}); toast('已取消离职标记，如需恢复登录请再启用账号'); } finally { button.disabled = false; }
+          if (current(view)) await draw();
+        });
+      });
       const path = (u, suffix) => '/api/admin/users/' + encodeURIComponent(u.id) + suffix;
       view.querySelectorAll('[data-edit]').forEach(button => {
         const u = find(button.dataset.edit);
@@ -268,5 +317,5 @@ export function registerUsers({route, api, esc, table, fmt, toast, act, current,
     actions('<button type="button" class="primary" id="newUser">新建用户</button>');
     document.getElementById('newUser').onclick = () => editDialog(null, false, act(async () => { if (current(view)) await draw(); }));
     await draw();
-  }, {description: '创建账号、分配角色与可访问范围，重置密码或停用账号。'});
+  }, {description: '创建账号、分配团队与角色、可访问范围，重置密码、停用或标记离职。'});
 }

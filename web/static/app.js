@@ -9,6 +9,7 @@ import { registerGovernanceCenter } from './governance-center.js';
 import { registerUsers, renderPasswordChange } from './users.js';
 import { registerInbox } from './inbox.js';
 import { registerModels } from './models.js';
+import { registerSso } from './sso.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -88,7 +89,7 @@ const NAV = [
   ['执行', [['#/console', '方案审阅'], ['#/admin/tasks', '任务'], ['#/missions', '任务网络'], ['#/schedules', '周期任务'], ['#/admin/sandboxes', '沙箱']]],
   ['治理', [['#/admin/bots', 'Bot'], ['#/admin/approvals', '审批记录'], ['#/memory', '记忆'], ['#/admin/audit', '审计', 'sec'], ['#/admin/estop', '急停'],
     ['#/governance', '治理中心'], ['#/admin/watch', '值守规则']]],
-  ['系统', [['#/admin/models', '模型', 'sec'], ['#/admin/users', '用户', 'admin'], ['#/admin/metrics', '效率度量']]],
+  ['系统', [['#/admin/models', '模型', 'sec'], ['#/admin/users', '用户', 'admin'], ['#/admin/sso', '身份接入', 'admin'], ['#/admin/metrics', '效率度量']]],
 ];
 // 不在侧栏中的页面归属到哪个入口（面包屑与高亮）。
 const PARENT = { '/plans/:id': '#/console', '/admin/tasks/:id': '#/admin/tasks', '/board': '#/admin/tasks', '/admin/bots/:id': '#/admin/bots',
@@ -226,6 +227,14 @@ function poll(v, draw, delay) {
   }, delay);
 }
 
+const SSO_ERRORS = {
+  bad_state: '登录请求已失效或已使用，请重新点击企业账号登录。', idp_error: '企业身份服务没有完成登录（可能已取消），请重试。',
+  no_code: '企业身份服务没有完成登录，请重试。', idp_unavailable: '暂时无法连接企业身份服务，请稍后重试或联系管理员。',
+  sso_disabled: '企业账号登录未启用。', sso_misconfigured: '企业账号登录配置有误，请联系管理员。',
+  token_failed: '企业身份服务拒绝了这次登录，请重试。', bad_token: '登录凭证校验失败，请重试。', userinfo_failed: '读取企业账号信息失败，请重试。',
+  domain_not_allowed: '该企业账号的邮箱不在允许范围内，请联系管理员。', not_in_required_group: '你的企业账号未被授权使用本系统，请联系管理员。',
+  no_account: '尚未为你开通账号，请联系管理员。', account_disabled: '账号已停用，请联系管理员。', server_error: '登录失败，请稍后重试。',
+};
 function renderLogin(moveFocus) {
   app.innerHTML = `<main class="sign-in">
     <div class="sign-in-entry">
@@ -247,6 +256,29 @@ function renderLogin(moveFocus) {
   const form = $('.login'), submit = $('.sign-in-submit', form), error = $('#err', form);
   const password = form.elements.p, toggle = $('#passwordToggle', form);
   if (moveFocus) form.elements.u.focus();
+  // 企业账号登录：回调失败时带 ?sso_error= 回到首页，显示原因后从地址栏去掉。
+  const ssoError = new URLSearchParams(location.search).get('sso_error');
+  if (ssoError) {
+    error.textContent = SSO_ERRORS[ssoError] || SSO_ERRORS.server_error;
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+  fetch('/api/sso/status', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null).catch(() => null).then((st) => {
+    if (!st?.enabled || !form.isConnected) return;
+    const next = '/' + (location.hash || '');
+    const box = document.createElement('div');
+    box.className = 'sso-entry';
+    box.innerHTML = `<a class="primary sso-button" href="/auth/sso/login?next=${encodeURIComponent(next)}">使用${esc(st.displayName || '企业账号')}登录</a>
+      ${st.ssoOnly ? '<p class="hint">本系统已启用仅企业账号登录，密码登录仅供管理员应急使用。</p>' : '<div class="sso-or" aria-hidden="true"><span>或使用平台账号</span></div>'}`;
+    $('h1', form).nextElementSibling.after(box);
+    if (st.ssoOnly) {
+      const local = Array.from(form.children).filter(el => !el.matches('.login-brand, h1, p, .sso-entry, .err'));
+      const fold = document.createElement('details');
+      fold.className = 'sso-local';
+      fold.innerHTML = '<summary>管理员应急登录</summary>';
+      local.forEach(el => fold.append(el));
+      form.append(fold);
+    }
+  });
   toggle.onclick = () => {
     const reveal = password.type === 'password';
     password.type = reveal ? 'text' : 'password';
@@ -304,6 +336,7 @@ route('/apply', '申请 Bot', async (v) => {
     <label>角色模板</label><select name="role">${roles.map((r) => `<option value="${esc(r.name)}">${esc(r.title)}（${esc(r.name)}）</option>`).join('')}</select><div class="hint" id="roleDesc"></div>
     <div class="grid2"><div><label>名称（英文标识）</label><input name="name" placeholder="order-sre" required></div><div><label>显示名</label><input name="displayName" placeholder="订单排障员"></div></div>
     <label>用途说明</label><input name="description" placeholder="负责订单服务的值班排障">
+    ${(me.teams || []).length > 1 ? `<label for="applyTeam">归属团队</label><select id="applyTeam" name="team">${me.teams.map((t) => `<option value="${esc(t)}"${t === me.team ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select><div class="hint">只能选择自己所属的团队。</div>` : ''}
     <div id="scopeFields"></div>
     <label>协作 Bot（可选）</label><input name="delegateTo" placeholder="多个名称用逗号分隔">
     <label>沙箱预算（小时）</label><input name="sandboxHours" type="number" min="0" step="any" placeholder="按模板默认">
@@ -329,7 +362,7 @@ route('/apply', '申请 Bot', async (v) => {
   f.role.onchange = syncRole; syncRole();
   const form = () => ({ role: f.role.value, name: f.name.value.trim(), displayName: f.displayName.value, description: f.description.value, level: f.level.value,
     clusters: list(f.clusters?.value), namespaces: list(f.namespaces?.value), repos: list(f.repos?.value), disableTools: list(f.disableTools?.value),
-    delegateTo: list(f.delegateTo.value), sandboxHours: Number(f.sandboxHours.value), prodChangeWindow: f.prodChangeWindow.value, monthlyTokensCNY: Number(f.monthlyTokensCNY.value) || 0, expiresDays: Number(f.expiresDays.value) || 0, justification: f.justification.value, team: me.team });
+    delegateTo: list(f.delegateTo.value), sandboxHours: Number(f.sandboxHours.value), prodChangeWindow: f.prodChangeWindow.value, monthlyTokensCNY: Number(f.monthlyTokensCNY.value) || 0, expiresDays: Number(f.expiresDays.value) || 0, justification: f.justification.value, team: f.team?.value || me.team });
   const showDraft = (d) => {
     if (!current(v)) return;
     if (!d) { $('#draft').innerHTML = '<h2>系统生成的草案</h2><p>请补充字段后预览。</p>'; return; }
@@ -678,9 +711,12 @@ const AUDIT_ACTIONS = {
   'schedule.create': '创建周期任务', 'schedule.suspend': '暂停周期任务', 'watch.create': '创建值守规则', 'watch.update': '修改值守规则', 'watch.rotate': '轮换值守令牌',
   'shadow.start': '开始影子期', 'shadow.observe': '记录影子观察', 'shadow.propose': '提出转正建议', 'shadow.promote': '影子期转正', 'mission.stop': '终止任务网络', 'mission.finish': '任务网络完成',
   'connection.put': '更新外部连接', 'signal.notified': '告警已通知', 'backup.drill': '备份演练',
+  'sso.login': '企业账号登录', 'sso.login_denied': '企业账号登录被拒', 'sso.user_provision': '企业账号开通', 'sso.user_link': '关联企业账号',
+  'sso.groups_sync': '按组同步团队与角色', 'sso.config_update': '修改身份接入配置', 'sso.test': '测试身份服务连接', 'sso.mapping_save': '保存组映射',
+  'sso.mapping_delete': '删除组映射', 'sso.sync': '停用离职与长期未登录账号', 'user.departed': '标记离职', 'user.departed_clear': '取消离职标记',
 };
 const AUDIT_ACTION = (a) => esc(AUDIT_ACTIONS[a] || a);
-const AUDIT_TARGET = { task: '任务', bot: 'Bot', user: '用户', memory: '记忆', plan: '方案', team: '团队', approval: '审批', grant: '执行授权', sandbox: '沙箱', container: '容器', mission: '任务网络', watch: '值守规则', schedule: '周期任务', model: '模型', system: '系统' };
+const AUDIT_TARGET = { task: '任务', bot: 'Bot', user: '用户', memory: '记忆', plan: '方案', team: '团队', approval: '审批', grant: '执行授权', sandbox: '沙箱', container: '容器', mission: '任务网络', watch: '值守规则', schedule: '周期任务', model: '模型', system: '系统', sso: '身份接入', sso_mapping: '组映射' };
 // 审计主体的显示名：优先用户名 / Bot 名，取不到就显示类型加截短的 ID。
 const auditNames = new Map();
 async function loadAuditNames() {
@@ -917,6 +953,7 @@ registerUsers({route, api, esc, tag, table, fmt, toast, act, current, poll, acti
 registerSkills({route, api, esc, tag, act, current, render, user: () => me});
 registerWorkbench({route, api, esc, fmt, tag, actions, current, taskHref, botHref, poll, toast, go});
 registerModels({route, api, esc, fmt, toast, current, table, go, user: () => me});
+registerSso({route, api, esc, table, fmt, toast, act, current, user: () => me});
 const inbox = registerInbox({route, api, esc, fmt, tag, toast, current, approvalBody, render: () => render(), user: () => me});
 countTodo = inbox.count;
 render();
