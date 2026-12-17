@@ -157,12 +157,13 @@ func TestIMConfig(t *testing.T) {
 }
 
 func TestReceiptSinksAddFeishuOnlyWhenEnabled(t *testing.T) {
-	if got := receiptSinks(imConfig{}); len(got) != 1 {
-		t.Fatalf("disabled IM sinks = %d, want notification only", len(got))
+	// 站内通知与外部通知渠道始终在；飞书只在启用 IM 时加入。
+	if got := receiptSinks(imConfig{}); len(got) != 2 {
+		t.Fatalf("disabled IM sinks = %d, want in-app and notify channels", len(got))
 	}
 	got := receiptSinks(imConfig{enabled: true, tenant: "t", origin: "https://warden.example"})
-	if len(got) != 2 {
-		t.Fatalf("enabled IM sinks = %d, want 2", len(got))
+	if len(got) != 3 {
+		t.Fatalf("enabled IM sinks = %d, want 3", len(got))
 	}
 }
 

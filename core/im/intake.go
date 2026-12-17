@@ -73,11 +73,11 @@ func (i Intake) PollOne(ctx context.Context) (bool, error) {
 	err = tx.QueryRow(ctx, `SELECT d.tenant_id,d.chat_id,d.open_id,d.user_id::text,d.generation::text,b.generation::text,p.plan_id::text,r.revision,bot.name,r.bot_version,r.intake_status,note.id::text
  FROM im_destinations d JOIN im_bindings b ON b.tenant_id=d.tenant_id AND b.open_id=d.open_id AND b.user_id=d.user_id AND b.revoked_at IS NULL
  JOIN users u ON u.id=d.user_id AND NOT u.disabled
- JOIN plan_revisions r ON r.reviewer_id=d.user_id AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp()
+ JOIN plan_revisions r ON (r.reviewer_id=d.user_id OR EXISTS (SELECT 1 FROM plan_review_assignments ra WHERE ra.plan_id=r.plan_id AND ra.revision=r.revision AND ra.reviewer_id=d.user_id AND ra.revoked_at IS NULL)) AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp() AND (NOT r.planning_required OR (SELECT pr.status FROM plan_planning_runs pr WHERE pr.plan_id=r.plan_id AND pr.revision=r.revision ORDER BY pr.attempt DESC LIMIT 1)='ready')
  JOIN plan_requests p ON p.plan_id=r.plan_id AND p.current_revision=r.revision
- JOIN bots bot ON bot.id=r.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
+ JOIN bots bot ON bot.id=r.bot_id AND bot.team=p.team AND bot.team<>'' AND (u.team=bot.team OR 'admin'=ANY(u.roles)) AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
  JOIN users requester ON requester.id=p.requested_by AND NOT requester.disabled AND requester.team=bot.team
- JOIN notifications note ON note.user_id=r.reviewer_id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
+ JOIN notifications note ON note.user_id=u.id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
  WHERE d.tenant_id=$1 AND d.enabled AND NOT EXISTS (SELECT 1 FROM plan_decisions x WHERE x.plan_id=r.plan_id AND x.revision=r.revision)
  AND NOT EXISTS (SELECT 1 FROM im_notification_intake n WHERE n.destination_generation=d.generation AND n.plan_id=r.plan_id AND n.revision=r.revision)
  ORDER BY note.created_at,note.id,d.chat_id,d.open_id
@@ -142,10 +142,10 @@ func (i Intake) DispatchOne(ctx context.Context) (bool, error) {
 	authorizationSQL := `SELECT true FROM im_notification_intake n JOIN im_destinations d ON d.generation=n.destination_generation AND d.enabled JOIN im_outbox o ON o.id=n.outbox_id AND o.tenant_id=d.tenant_id AND o.chat_id=d.chat_id AND o.state='uncertain'
  JOIN im_bindings b ON b.tenant_id=d.tenant_id AND b.open_id=d.open_id AND b.user_id=d.user_id AND b.generation=n.binding_generation AND b.revoked_at IS NULL
  JOIN users u ON u.id=d.user_id AND NOT u.disabled JOIN plan_requests p ON p.plan_id=n.plan_id AND p.current_revision=n.revision
- JOIN plan_revisions r ON r.plan_id=n.plan_id AND r.revision=n.revision AND r.reviewer_id=d.user_id AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp()
- JOIN bots bot ON bot.id=p.bot_id AND bot.owner_id=u.id AND bot.team=p.team AND bot.team<>'' AND u.team=bot.team AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
+ JOIN plan_revisions r ON r.plan_id=n.plan_id AND r.revision=n.revision AND (r.reviewer_id=d.user_id OR EXISTS (SELECT 1 FROM plan_review_assignments ra WHERE ra.plan_id=r.plan_id AND ra.revision=r.revision AND ra.reviewer_id=d.user_id AND ra.revoked_at IS NULL)) AND r.intake_status='pending_review' AND r.expires_at>clock_timestamp() AND (NOT r.planning_required OR (SELECT pr.status FROM plan_planning_runs pr WHERE pr.plan_id=r.plan_id AND pr.revision=r.revision ORDER BY pr.attempt DESC LIMIT 1)='ready')
+ JOIN bots bot ON bot.id=p.bot_id AND bot.team=p.team AND bot.team<>'' AND (u.team=bot.team OR 'admin'=ANY(u.roles)) AND bot.status='running' AND (bot.expires_at IS NULL OR bot.expires_at>clock_timestamp())
  JOIN users requester ON requester.id=p.requested_by AND NOT requester.disabled AND requester.team=bot.team
- JOIN notifications note ON note.id=n.notification_id AND note.user_id=r.reviewer_id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
+ JOIN notifications note ON note.id=n.notification_id AND note.user_id=u.id AND note.kind='plan' AND note.link='/api/v3/plans/'||p.plan_id::text||'?revision='||r.revision::text
  WHERE n.outbox_id=$1 AND d.tenant_id=$2 AND NOT EXISTS(SELECT 1 FROM plan_decisions x WHERE x.plan_id=n.plan_id AND x.revision=n.revision)`
 	err = tx.QueryRow(ctx, authorizationSQL+` FOR SHARE OF d,b,u,p,r,bot,requester,note,o`, m.ID, i.Tenant).Scan(&approved)
 	if errors.Is(err, pgx.ErrNoRows) {

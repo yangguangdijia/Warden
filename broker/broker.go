@@ -154,17 +154,22 @@ func (b *Broker) connection(ctx context.Context, name string) (*Connection, erro
 }
 
 type leaseReq struct {
-	TaskID     string `json:"taskId"`
-	BotID      string `json:"botId"`
-	Connection string `json:"connection"`
-	Scope      Scope  `json:"scope"`
-	TTLSeconds int    `json:"ttlSeconds"`
+	TaskID string `json:"taskId"`
+	// PlanningRunID requests a GET-only lease for a read-only planning run instead of a task.
+	PlanningRunID string `json:"planningRunId,omitempty"`
+	BotID         string `json:"botId"`
+	Connection    string `json:"connection"`
+	Scope         Scope  `json:"scope"`
+	TTLSeconds    int    `json:"ttlSeconds"`
 }
 
 func (b *Broker) issue(w http.ResponseWriter, r *http.Request) error {
 	var req leaseReq
 	if err := httpx.Decode(r, 1<<16, &req); err != nil {
 		return err
+	}
+	if req.PlanningRunID != "" && req.TaskID == "" {
+		return b.issuePlanning(w, r, req)
 	}
 	if req.TaskID == "" || req.BotID == "" {
 		return httpx.Errf(http.StatusBadRequest, "bad_request", "taskId 与 botId 必填")
@@ -333,8 +338,12 @@ func (b *Broker) lease(ctx context.Context, id string) (*lease, error) {
 	var l lease
 	var scope []byte
 	var revoked *time.Time
-	err := b.pool.QueryRow(ctx, `SELECT id, task_id, bot_id, connection, scope, expires_at, revoked_at FROM credential_leases WHERE id=$1`, id).
-		Scan(&l.ID, &l.TaskID, &l.BotID, &l.Connection, &scope, &l.ExpiresAt, &revoked)
+	var taskID, planningRun *string
+	err := b.pool.QueryRow(ctx, `SELECT id, task_id::text, planning_run_id::text, bot_id, connection, scope, expires_at, revoked_at FROM credential_leases WHERE id=$1`, id).
+		Scan(&l.ID, &taskID, &planningRun, &l.BotID, &l.Connection, &scope, &l.ExpiresAt, &revoked)
+	if err == nil && taskID != nil {
+		l.TaskID = *taskID
+	}
 	if err != nil {
 		return nil, httpx.Errf(http.StatusForbidden, "lease_invalid", "凭据租约无效")
 	}
@@ -343,6 +352,9 @@ func (b *Broker) lease(ctx context.Context, id string) (*lease, error) {
 	}
 	if revoked != nil || time.Now().After(l.ExpiresAt) {
 		return nil, httpx.Errf(http.StatusForbidden, "lease_expired", "凭据租约已过期或被吊销")
+	}
+	if planningRun != nil {
+		return b.planningLease(ctx, &l, *planningRun)
 	}
 	// Re-validate the task/grant/E-Stop state on every use (fail closed), joined from the lease row.
 	authz, err := b.taskAuthz(ctx, b.pool, `(SELECT cl.task_id, cl.bot_id FROM credential_leases cl WHERE cl.id=$1 AND cl.revoked_at IS NULL AND cl.expires_at > clock_timestamp())`, id)

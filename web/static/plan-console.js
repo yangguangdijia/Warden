@@ -1,5 +1,8 @@
 // Plan intake and review use the authenticated session and the server's authorization rules.
-export function registerPlanConsole({route, api, esc, fmt, current, user}) {
+import { executionPlanPanel, bindExecutionPlan } from './execution-plan.js';
+import { reviewStatePanel } from './reviewers.js';
+
+export function registerPlanConsole({route, api, esc, fmt, toast, current, user}) {
   const planLink = (id, revision) => '#/plans/' + encodeURIComponent(id) + (revision == null ? '' : '?revision=' + encodeURIComponent(revision));
   const noteLink = link => {
     const match = /^\/api\/v3\/plans\/([\w-]+)\?revision=([1-9][0-9]*)(?![\s\S])/.exec(link || '');
@@ -21,7 +24,7 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
     }
     const historical = !latestError && latest.revision !== plan.revision;
     const draft = plan.draft || {};
-    const reviewer = user()?.id === draft.reviewerId && user()?.id !== plan.requestedBy;
+    const reviewer = plan.reviewState ? Boolean(plan.reviewState.canDecide) : user()?.id === draft.reviewerId && user()?.id !== plan.requestedBy;
     v.innerHTML = `<div class="plan-layout"><aside id="planQueue" aria-label="待处理事项"><p>正在加载…</p></aside><article class="plan-detail" aria-label="方案审阅详情"><p><a href="#/console">返回方案列表</a> · <a href="` + esc(planLink(id)) + `">查看当前版本</a></p>` +
       panel('方案与版本', `<p>方案 ID：<code>` + esc(plan.planId) + `</code> · 修订 ` + esc(plan.revision) + ` · 状态：` + esc(plan.status) + `</p>
       <p>摘要：<code>` + esc(plan.digest) + `</code></p><p>到期：` + esc(fmt.time(plan.expiresAt)) + `</p>
@@ -30,12 +33,14 @@ export function registerPlanConsole({route, api, esc, fmt, current, user}) {
       <p>待澄清：` + esc((draft.questions || []).join('；') || '无') + `</p>
       <details><summary>目标范围与完整方案</summary><pre>` + json(draft) + `</pre></details>`) +
       panel('已审查步骤与版本差异', '<ol>' + (draft.steps || []).map(s => '<li>' + esc(s) + '</li>').join('') + '</ol><button type="button" id="comparePlan">与当前版本比较</button><div id="planDiff" aria-live="polite"></div>') +
+      executionPlanPanel(plan, {esc, fmt, userId: user()?.id, historical}) + reviewStatePanel(plan, {esc, fmt}) +
       panel('ExecutionGrant 授权边界', '<p>高风险操作须由受派评审人通过 Web 人工会话签发；硬红线不因批准而放开。授权范围以已审查步骤与目标及服务端校验为准。</p><p>凭据通过短租约访问，沙箱隔离以实际执行配置为准。IM 审批需实名绑定及一次性防重放，当前接入尚待后续切片。</p>' + (plan.grant ? `<pre>` + json(plan.grant) + `</pre>` : '<p>此版本没有可用的授权记录。</p>')) +
       (reviewer && !historical && !latestError && plan.status === 'pending_review' && !plan.review ? panel('审阅决策', `<p>批准将尝试签发执行授权并创建任务；服务端仍会检查负责人、版本、策略和急停。</p>
         <form id="planDecision"><label for="planReason">处理原因（退回或拒绝时必填）</label><textarea id="planReason" maxlength="1000"></textarea>
         <div class="row"><button type="submit" name="decision" value="approve" class="primary">批准并签发</button><button type="submit" name="decision" value="return">退回</button><button type="submit" name="decision" value="reject">拒绝</button></div><p class="err" role="alert" hidden></p></form>`) : panel('审阅决策', (latestError ? '<p>无法确认当前版本，决策已停用。请重试。</p>' : historical ? '<p>历史修订仅供查看，请切到当前版本后处理。</p>' : '<p>当前账户或版本不可提交决策。</p>') + (plan.review ? '<h3>处理记录</h3><pre>' + json(plan.review) + '</pre>' : '<p>此版本尚无处理记录。</p>'))) +
       panel('沙箱、回放与审计', plan.taskId ? '<div id="planTaskSummary" aria-live="polite">正在加载关联任务摘要…</div><p><a href="#/admin/tasks/' + encodeURIComponent(plan.taskId) + '">查看关联任务、沙箱和任务审计</a></p>' : '<p>此版本没有关联任务，无法提供沙箱、回放或任务审计摘要。</p>') + '</article></div>';
     loadReviewContext(v, plan);
+    bindExecutionPlan(v, plan, {api, toast: toast || (() => {}), current, reload: () => showPlan(v, id, params)});
     v.querySelector('#comparePlan').onclick = async () => {
       const out = v.querySelector('#planDiff');
       out.textContent = '正在加载当前版本…';

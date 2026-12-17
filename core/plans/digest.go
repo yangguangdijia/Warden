@@ -32,6 +32,8 @@ type DecisionRecord struct {
 	// OptionsDigest is the canonical digest of the grant options sent with the decision.
 	// nil means the decision predates migration 016 (legacy row).
 	OptionsDigest *string
+	// OnBehalfOf is the assigned reviewer a delegate decided for ("代 X 审批"); empty otherwise.
+	OnBehalfOf string
 }
 
 func digestOf(parts ...any) (string, error) {

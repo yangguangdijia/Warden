@@ -17,9 +17,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/yangguangdijia/warden/core/api"
+	"github.com/yangguangdijia/warden/core/bots"
 	"github.com/yangguangdijia/warden/core/charter"
+	"github.com/yangguangdijia/warden/core/grants"
 	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/core/plans"
+	"github.com/yangguangdijia/warden/core/plans/execplan"
+	"github.com/yangguangdijia/warden/core/policy"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
@@ -49,6 +53,7 @@ func newPlanFixture(test *testing.T) *planFixture {
 	testdb.User(test, fixture.pool, "requester", "orders", nil, scope)
 	testdb.User(test, fixture.pool, "teammate", "orders", nil, scope)
 	testdb.User(test, fixture.pool, "admin", "other", []string{"admin"}, scope)
+	testdb.User(test, fixture.pool, "stranger", "other", nil, scope)
 	hash, err := bcrypt.GenerateFromPassword([]byte("synthetic-test-only"), bcrypt.MinCost)
 	if err != nil {
 		test.Fatal(err)
@@ -98,7 +103,54 @@ func (fixture *planFixture) check(test *testing.T, client *http.Client, method, 
 	if err != nil || actual != status || (code != "" && (result.Error == nil || result.Error.Code != code)) {
 		test.Fatalf("%s %s: HTTP %d, error %+v (%v); want %d %s", method, path, actual, result.Error, err, status, code)
 	}
+	if method == "POST" && actual < 300 && result.Plan.Status == plans.StatusPlanning && result.Plan.PlanID != "" {
+		// 先规划后审批：提交/修订后同步跑完只读规划，再按评审视角重新读取。
+		fixture.finishPlanning(test)
+		return fixture.check(test, client, "GET", "/api/v3/plans/"+result.Plan.PlanID, nil, 200, "")
+	}
 	return result.Plan
+}
+
+// testCatalog is the gateway tool catalog the synchronous test planner sees.
+var testCatalog = map[string]string{"k8s.read.pods": policy.RiskRead, "k8s.read.deployments": policy.RiskRead,
+	"k8s.restart.deployment": policy.RiskChange, "k8s.scale.deployment": policy.RiskChange}
+
+// finishPlanning claims every pending planning attempt and finishes it with a simple plan:
+// one step per planned tool, no fixed parameters, any argument variable.
+func (fixture *planFixture) finishPlanning(test *testing.T) {
+	test.Helper()
+	for {
+		job, err := plans.ClaimPlanning(test.Context(), fixture.pool, "test-planner", testCatalog)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if job == nil {
+			var pending int
+			if err := fixture.pool.QueryRow(test.Context(), `SELECT count(*) FROM plan_planning_runs WHERE status='pending'`).Scan(&pending); err != nil {
+				test.Fatal(err)
+			}
+			if pending == 0 {
+				return
+			}
+			continue
+		}
+		ep := simplePlan(job)
+		if err := ep.Validate(job.Constraints()); err != nil {
+			test.Fatal(err)
+		}
+		if err := plans.FinishPlanning(test.Context(), fixture.pool, job.RunID, "test-planner", ep, ""); err != nil {
+			test.Fatal(err)
+		}
+	}
+}
+
+func simplePlan(job *plans.PlanningJob) *execplan.Plan {
+	ep := &execplan.Plan{Version: execplan.Version, Source: "playbook"}
+	for _, name := range append(append([]string{}, job.ReadTools...), job.PreviewTools...) {
+		ep.Steps = append(ep.Steps, execplan.Step{Title: "执行 " + name, Tool: name, Fixed: map[string]any{},
+			Variable: []string{"namespace", "name", "cluster", "selector", "replicas"}, Effect: "按需求执行", Rollback: "无需回滚", Verification: "检查结果"})
+	}
+	return ep
 }
 
 func (fixture *planFixture) login(test *testing.T, username string) *http.Client {
@@ -190,7 +242,7 @@ func TestV3PendingPlanList(test *testing.T) {
 func TestV3PlanReviewFlow(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
-	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "admin")
+	teammate, outsider := fixture.login(test, "teammate"), fixture.login(test, "stranger")
 	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核实订单汇总", Target: "一组汇总", Environment: "本地"}, Steps: []string{"k8s.read.pods"}, IdempotencyKey: "request-1"}
 	fixture.check(test, http.DefaultClient, "POST", "/api/v3/requests", input, 401, "unauthenticated")
 	fixture.check(test, outsider, "POST", "/api/v3/requests", input, 404, "bot_not_found")
@@ -292,7 +344,8 @@ func TestV3PlanReviewFlow(test *testing.T) {
 		(SELECT count(*) FROM plan_decisions),(SELECT count(*) FROM notifications WHERE kind='plan'),
 		(SELECT count(*) FROM audit_log WHERE target=$1),(SELECT count(*) FROM audit_log WHERE detail::text LIKE '%订单汇总%')`, "plan:"+first.PlanID).
 		Scan(&requests, &revisions, &decisions, &notes, &entries, &leaks); err != nil ||
-		requests != 1 || revisions != 2 || decisions != 2 || notes != 4 || entries != 4 || leaks != 0 {
+		// 每个修订另有「规划开始/规划就绪」两条审计和一条「执行计划已生成」站内通知。
+		requests != 1 || revisions != 2 || decisions != 2 || notes != 6 || entries != 8 || leaks != 0 {
 		test.Fatalf("persisted request/revisions/decisions/notifications/audits/leaks: %d/%d/%d/%d/%d/%d, %v", requests, revisions, decisions, notes, entries, leaks, err)
 	}
 	verified, err := audit.Verify(test.Context(), fixture.pool)
@@ -390,30 +443,52 @@ func TestV3PlanExpiryAndRestart(test *testing.T) {
 func TestV3PlanUnassignedReviewers(test *testing.T) {
 	fixture := newPlanFixture(test)
 	owner, requester := fixture.login(test, "owner"), fixture.login(test, "requester")
-	outsider := fixture.login(test, "admin")
+	outsider := fixture.login(test, "stranger")
+	var adminID string
+	if err := fixture.pool.QueryRow(test.Context(), `SELECT id::text FROM users WHERE username='admin'`).Scan(&adminID); err != nil {
+		test.Fatal(err)
+	}
 	makeInput := func(key, target, environment string) plans.Submission {
 		return plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "合成值班摘要", Target: target, Environment: environment}, IdempotencyKey: key}
 	}
-	assertHeld := func(client *http.Client, plan plans.Plan, status string) {
+	refuse := func(client *http.Client, plan plans.Plan) {
 		test.Helper()
-		if plan.Status != status || plan.Draft.ReviewerID != "" {
-			test.Errorf("expected unassigned %s, got %s, reviewer %q", status, plan.Status, plan.Draft.ReviewerID)
-		}
 		path := "/api/v3/plans/" + plan.PlanID
 		fixture.check(test, client, "GET", path, nil, 200, "")
 		for _, decision := range []string{"reject", "return", "approve"} {
 			fixture.check(test, client, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: 1, Digest: plan.Digest},
 				Decision: decision, Reason: "本人代批不生效", IdempotencyKey: decision}, 403, "not_reviewer")
 		}
+	}
+	// 团队内无人可审（Bot 负责人自己发起，或负责人不在 Bot 所属团队）：转给管理员并通知。
+	toAdmin := func(client *http.Client, plan plans.Plan) {
+		test.Helper()
+		plan = fixture.check(test, client, "GET", "/api/v3/plans/"+plan.PlanID, nil, 200, "")
+		if plan.Status != "pending_review" || plan.Draft.ReviewerID != adminID || plan.ReviewState == nil || plan.ReviewState.Fallback != plans.SourceAdmin {
+			test.Errorf("expected admin fallback, got %s, reviewer %q, %+v", plan.Status, plan.Draft.ReviewerID, plan.ReviewState)
+		}
+		refuse(client, plan)
+		var notes int
+		if err := fixture.pool.QueryRow(test.Context(), `SELECT count(*) FROM notifications WHERE link=$1 AND user_id=$2`,
+			"/api/v3/plans/"+plan.PlanID+"?revision=1", adminID).Scan(&notes); err != nil || notes != 1 {
+			test.Errorf("admin notice: %d %v", notes, err)
+		}
+	}
+	assertHeld := func(client *http.Client, plan plans.Plan, status string) {
+		test.Helper()
+		if plan.Status != status || plan.Draft.ReviewerID != "" {
+			test.Errorf("expected unassigned %s, got %s, reviewer %q", status, plan.Status, plan.Draft.ReviewerID)
+		}
+		refuse(client, plan)
 		var notes, reviewers, audits int
 		if err := fixture.pool.QueryRow(test.Context(), `SELECT (SELECT count(*) FROM notifications WHERE link=$1),
 			(SELECT count(reviewer_id) FROM plan_revisions WHERE plan_id=$2),(SELECT count(*) FROM audit_log WHERE target=$3)`,
-			path+"?revision=1", plan.PlanID, "plan:"+plan.PlanID).Scan(&notes, &reviewers, &audits); err != nil || notes != 0 || reviewers != 0 || audits != 1 {
+			"/api/v3/plans/"+plan.PlanID+"?revision=1", plan.PlanID, "plan:"+plan.PlanID).Scan(&notes, &reviewers, &audits); err != nil || notes != 0 || reviewers != 0 || audits != 1 {
 			test.Errorf("unassigned notes/reviewers/audits: %d/%d/%d, %v", notes, reviewers, audits, err)
 		}
 	}
 	ownPlan := fixture.check(test, owner, "POST", "/api/v3/requests", makeInput("self", "示例", "测试"), 201, "")
-	assertHeld(owner, ownPlan, "awaiting_reviewer")
+	toAdmin(owner, ownPlan)
 	ambiguous := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("unclear", "", ""), 201, "")
 	assertHeld(requester, ambiguous, "needs_clarification")
 	if len(ambiguous.Draft.Questions) != 2 {
@@ -429,10 +504,16 @@ func TestV3PlanUnassignedReviewers(test *testing.T) {
 		test.Fatal(err)
 	}
 	crossTeam := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross", "示例", "本地"), 201, "")
-	assertHeld(requester, crossTeam, "awaiting_reviewer")
+	toAdmin(requester, crossTeam)
 	unfinished := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("cross-unknown", "", "本地"), 201, "")
 	assertHeld(requester, unfinished, "needs_clarification")
-	for _, plan := range []plans.Plan{crossTeam, unfinished, resolved} {
+	// 连管理员也没有：停在待指派，不通知任何人。
+	if _, err := fixture.pool.Exec(test.Context(), `UPDATE users SET disabled=true WHERE username='admin'`); err != nil {
+		test.Fatal(err)
+	}
+	nobody := fixture.check(test, requester, "POST", "/api/v3/requests", makeInput("nobody", "示例", "本地"), 201, "")
+	assertHeld(requester, nobody, "awaiting_reviewer")
+	for _, plan := range []plans.Plan{crossTeam, unfinished, resolved, nobody} {
 		fixture.check(test, outsider, "GET", "/api/v3/plans/"+plan.PlanID, nil, 404, "plan_not_found")
 	}
 	fixture.assertNoExecution(test)
@@ -492,4 +573,83 @@ func TestV3PlanIntakeReplayAfterBotChange(test *testing.T) {
 		test.Fatalf("expected one request, revision, notice and audit entry: %d %v", count, err)
 	}
 	fixture.assertNoExecution(test)
+}
+
+func TestV3PlanPlanningGateAndReplan(test *testing.T) {
+	f := newPlanFixture(test)
+	owner, requester, teammate := f.login(test, "owner"), f.login(test, "requester"), f.login(test, "teammate")
+	input := plans.Submission{Bot: "plan-demo", Details: plans.Details{Input: "核对 pods", Target: "demo", Environment: "测试"}, Steps: []string{"k8s.read.pods"}, IdempotencyKey: "replan-1"}
+	status, raw, err := f.call(requester, "POST", "/api/v3/requests", "", input)
+	if err != nil || status != 201 || raw.Status != plans.StatusPlanning || raw.Planning == nil || raw.Planning.Attempt != 1 {
+		test.Fatalf("submission should start planning: %d %+v %v", status, raw.Plan, err)
+	}
+	path := "/api/v3/plans/" + raw.PlanID
+	approve := func(p plans.Plan, key string) (int, planResponse) {
+		test.Helper()
+		code, body, err := f.call(owner, "POST", path+"/decisions", "", plans.Decision{Expected: plans.Expected{Revision: p.Revision, Digest: p.Digest}, Decision: "approve", IdempotencyKey: key})
+		if err != nil {
+			test.Fatal(err)
+		}
+		return code, body
+	}
+	if code, _ := approve(raw.Plan, "too-early"); code < 400 {
+		test.Fatalf("approval before the execution plan is ready: %d", code)
+	}
+	// 规划失败：方案显示 planning_failed，仍不能批准；受派评审人或发起人可以要求重新规划。
+	job, err := plans.ClaimPlanning(test.Context(), f.pool, "test-planner", testCatalog)
+	if err != nil || job == nil || job.PlanID != raw.PlanID || len(job.PreviewTools) != 0 || len(job.ReadTools) != 1 {
+		test.Fatalf("claim: %+v %v", job, err)
+	}
+	if err := plans.FinishPlanning(test.Context(), f.pool, job.RunID, "test-planner", nil, "模型超时"); err != nil {
+		test.Fatal(err)
+	}
+	failed := f.check(test, requester, "GET", path, nil, 200, "")
+	if failed.Status != plans.StatusPlanningFailed || failed.Planning.Error != "模型超时" || failed.ExecutionPlan != nil {
+		test.Fatalf("failed planning: %+v", failed)
+	}
+	if code, _ := approve(failed, "after-failure"); code < 400 {
+		test.Fatalf("approval after failed planning: %d", code)
+	}
+	expected := plans.Expected{Revision: failed.Revision, Digest: failed.Digest}
+	f.check(test, teammate, "POST", path+"/replan", expected, 404, "plan_not_found")
+	f.check(test, requester, "POST", path+"/replan", plans.Expected{Revision: failed.Revision, Digest: "00"}, 409, "")
+	replanned := f.check(test, requester, "POST", path+"/replan", expected, 200, "")
+	if replanned.Status != "pending_review" || replanned.Planning.Attempt != 2 || replanned.ExecutionPlan == nil {
+		test.Fatalf("replan (finished synchronously by the fixture): %+v", replanned)
+	}
+	if replanned.Digest == failed.Digest || replanned.Planning.PlanDigest == "" {
+		test.Fatalf("reviewable digest must bind the execution plan: %s vs %s", replanned.Digest, failed.Digest)
+	}
+	// 评审人对已就绪计划再要求重规划：旧摘要作废，必须按新计划审批。
+	again := f.check(test, owner, "POST", path+"/replan", plans.Expected{Revision: replanned.Revision, Digest: replanned.Digest}, 200, "")
+	if again.Planning.Attempt != 3 || again.Status != "pending_review" {
+		test.Fatalf("second replan: %+v", again)
+	}
+	f.check(test, owner, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: replanned.Revision, Digest: replanned.Digest},
+		Decision: "approve", IdempotencyKey: "stale-plan"}, 409, "stale_plan")
+	// 本夹具的执行授权门禁关闭：摘要校验通过后才会被门禁拦下，说明新摘要已被接受。
+	f.check(test, owner, "POST", path+"/decisions", plans.Decision{Expected: plans.Expected{Revision: again.Revision, Digest: again.Digest},
+		Decision: "approve", IdempotencyKey: "gate-closed"}, 409, "execution_grant_unavailable")
+	var ownerUser bots.User
+	if err := f.pool.QueryRow(test.Context(), `SELECT id::text, username, team FROM users WHERE username='owner'`).Scan(&ownerUser.ID, &ownerUser.Username, &ownerUser.Team); err != nil {
+		test.Fatal(err)
+	}
+	service := plans.Service{Pool: f.pool, Gate: grants.NewGate(true)}
+	approved, err := service.Decide(test.Context(), &ownerUser, raw.PlanID, plans.Decision{Expected: plans.Expected{Revision: again.Revision, Digest: again.Digest},
+		Decision: "approve", IdempotencyKey: "final"})
+	if err != nil || approved.Status != "approved" || approved.Grant == nil || approved.Grant.Digest != again.Digest {
+		test.Fatalf("grant must carry the plan-bound digest: %+v %v", approved, err)
+	}
+	bound, err := plans.BoundPlan(test.Context(), f.pool, approved.Grant.ID)
+	if err != nil || bound == nil || len(bound.Steps) == 0 {
+		test.Fatalf("grant must resolve to its execution plan: %+v %v", bound, err)
+	}
+	var replans int
+	if err := f.pool.QueryRow(test.Context(), `SELECT count(*) FROM audit_log WHERE action='plan.replan' AND target=$1`, "plan:"+raw.PlanID).Scan(&replans); err != nil || replans != 2 {
+		test.Fatalf("replan audit: %d %v", replans, err)
+	}
+	verified, err := audit.Verify(test.Context(), f.pool)
+	if err != nil || !verified.OK {
+		test.Fatalf("audit chain: %+v %v", verified, err)
+	}
 }

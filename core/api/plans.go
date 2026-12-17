@@ -72,6 +72,20 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 		httpx.JSON(response, http.StatusCreated, plan)
 		return nil
 	}))
+	mux.Handle("POST /api/v3/plans/{id}/replan", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
+		if request.Header.Get("Authorization") != "" {
+			return httpx.Errf(403, "human_session_required", "请使用本人登录会话要求重新规划")
+		}
+		var input plans.Expected
+		if err := httpx.Decode(request, 1<<12, &input); err != nil {
+			return err
+		}
+		plan, err := service.Replan(request.Context(), user, request.PathValue("id"), input)
+		if err != nil {
+			return err
+		}
+		return ok(response, plan)
+	}))
 	mux.Handle("POST /api/v3/plans/{id}/decisions", h(func(response http.ResponseWriter, request *http.Request, user *bots.User) error {
 		if request.Header.Get("Authorization") != "" {
 			return httpx.Errf(403, "human_session_required", "请使用本人登录会话处理方案，API 令牌不能代表人决定")

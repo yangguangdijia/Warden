@@ -3,6 +3,7 @@ package plans
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,6 +26,15 @@ type ApprovalContext struct {
 	RequesterScope charter.Scope
 	ActiveEStop    string
 	Now            time.Time
+	// Eligibility is the reviewer-policy view of the actor (022). nil keeps the legacy single-owner rule.
+	Eligibility *Eligibility
+}
+
+// VoteTx is implemented by transactions that support multi-reviewer approval (four-eyes). Approvals are
+// recorded as votes; the final decision, grant and task are written only once the policy is satisfied.
+type VoteTx interface {
+	FindVoteByKey(ctx context.Context, planID, reviewerID, key string) (revision int, reason string, found bool, err error)
+	RecordVote(ctx context.Context, plan *Plan, actor *bots.User, el *Eligibility, key, reason string) error
 }
 
 // ApprovalTx abstracts the atomic transaction steps for Approve -> IssueGrant -> Enqueue -> Bind -> Audit/Notify.
@@ -80,14 +90,37 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 			return err
 		}
 		plan := ac.Plan
-		if actor.ID == plan.RequestedBy || actor.ID != plan.Draft.ReviewerID {
-			return httpx.Errf(http.StatusForbidden, "not_reviewer", "只有指派且当前有权的 Bot 负责人能处理方案")
+		el := ac.Eligibility
+		if el == nil {
+			if actor.ID == plan.RequestedBy || actor.ID != plan.Draft.ReviewerID {
+				return httpx.Errf(http.StatusForbidden, "not_reviewer", "只有指派且当前有权的 Bot 负责人能处理方案")
+			}
+		} else if actor.ID == plan.RequestedBy {
+			return httpx.Errf(http.StatusForbidden, "not_reviewer", "发起人不能审批自己的需求")
 		}
 		if err := input.Expected.check(plan); err != nil {
 			return err
 		}
-		if actor.ID != ac.BotOwnerID {
+		if el == nil && actor.ID != ac.BotOwnerID {
 			return httpx.Errf(http.StatusForbidden, "not_reviewer", "Bot 负责人已变更")
+		}
+		votes, _ := tx.(VoteTx)
+		voted := false
+		if el != nil && votes != nil && input.Decision == "approve" {
+			revision, reason, found, err := votes.FindVoteByKey(ctx, planID, actor.ID, input.IdempotencyKey)
+			if err != nil {
+				return err
+			}
+			if found {
+				if revision != input.Revision || reason != input.Reason {
+					return httpx.Errf(http.StatusConflict, "key_conflict", "幂等键已用于不同决策")
+				}
+				voted = true
+				if plan.Review == nil {
+					result = plan
+					return nil
+				}
+			}
 		}
 		existing, prev, found, err := tx.FindDecisionByKey(ctx, planID, actor.ID, input.IdempotencyKey)
 		if err != nil {
@@ -107,9 +140,30 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 			result = existing
 			return nil
 		}
+		if voted {
+			result = plan
+			return nil
+		}
+		if el != nil && votes != nil && input.Decision == "approve" && slices.ContainsFunc(el.Votes, func(v Vote) bool { return v.ReviewerID == actor.ID }) {
+			// 同一评审人对同一修订只计一票：换了幂等键的重复批准不再记票，返回当前结果。
+			result, err = tx.ReloadPlan(ctx, actor, planID)
+			return err
+		}
+		if el != nil && !el.CanAct {
+			reason := el.Reason
+			if reason == "" {
+				reason = "你不是本方案当前有效的评审人"
+			}
+			return httpx.Errf(http.StatusForbidden, "not_reviewer", "%s", reason)
+		}
 		record := DecisionRecord{PlanID: planID, Revision: plan.Revision, ReviewerID: actor.ID, Key: input.IdempotencyKey,
 			Decision: input.Decision, Reason: input.Reason, OptionsDigest: &optionsDigest}
-		if plan.Review != nil || plan.Status != "pending_review" {
+		if el != nil {
+			record.OnBehalfOf = el.OnBehalfOf
+		}
+		// A revision whose read-only planning failed can still be returned or rejected.
+		planningFailedClose := plan.Status == StatusPlanningFailed && input.Decision != "approve"
+		if plan.Review != nil || (plan.Status != "pending_review" && !planningFailedClose) {
 			return httpx.Errf(http.StatusConflict, "plan_closed", "本版本已处理、未待审或已过期")
 		}
 		if input.Decision == "approve" {
@@ -128,6 +182,19 @@ func (c ApproveCoordinator) Decide(ctx context.Context, actor *bots.User, planID
 				return err
 			}
 			issueReq.OptionsDigest = optionsDigest
+			if el != nil && votes != nil {
+				if err := votes.RecordVote(ctx, plan, actor, el, input.IdempotencyKey, input.Reason); err != nil {
+					return err
+				}
+				all := append(slices.Clone(el.Votes), Vote{ReviewerID: actor.ID, OnBehalfOf: el.OnBehalfOf, AsSecurity: el.AsSecurity})
+				if !Satisfied(all, el.Required, el.SecurityRequired) {
+					result, err = tx.ReloadPlan(ctx, actor, planID)
+					if err != nil {
+						return err
+					}
+					return tx.RecordAuditAndNotice(ctx, actor, "plan.approve.vote", "", "", result)
+				}
+			}
 			if err := tx.RecordDecision(ctx, record); err != nil {
 				return err
 			}
