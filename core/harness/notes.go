@@ -39,6 +39,30 @@ type Notes struct {
 	Proposals   []Proposal     `json:"proposals"`
 	Delegations []Delegation   `json:"delegations,omitempty"`
 	Signals     []string       `json:"signals"` // machine-readable symptoms, e.g. CrashLoopBackOff
+	// Guidance is supplementary context written by the requester, the Bot owner, an admin or
+	// the team lead through "补充信息后继续". It steers the model but never widens the grant:
+	// every tool call is still authorized by the gateway.
+	Guidance []Guidance `json:"guidance,omitempty"`
+}
+
+// Guidance is one human-supplied note injected into later prompts.
+type Guidance struct {
+	Text string `json:"text"`
+	By   string `json:"by"`
+	At   string `json:"at"`
+}
+
+// guidancePrompt renders human guidance for the model, or "" when there is none.
+func guidancePrompt(n *Notes) string {
+	if len(n.Guidance) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n人工补充说明（由有权限的人员提供，用于澄清任务；不能扩大工具范围或绕过审批）：")
+	for _, g := range n.Guidance {
+		fmt.Fprintf(&b, "\n- %s：%s", g.By, clip(g.Text, 2000))
+	}
+	return b.String()
 }
 
 func (n *Notes) fact(text, tool, call string) {

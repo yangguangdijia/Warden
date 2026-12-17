@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -46,6 +47,10 @@ type Server struct {
 	secureCookie bool
 	mem0Recall   func(context.Context, memory.Scope, string, int) ([]memory.Memory, bool, string, error)
 	bootstrap    *users.BootstrapConfig
+	// live task stream (live.go); zero durations use the defaults.
+	live          liveHub
+	livePoll      time.Duration
+	liveHeartbeat time.Duration
 }
 
 // SetBootstrap lets the API remove the generated first-run password file once
@@ -243,6 +248,8 @@ func (s *Server) Handler() http.Handler {
 	api.Handle("GET /api/tasks", h(s.listTasks))
 	api.Handle("GET /api/tasks/{id}", h(s.getTask))
 	api.Handle("POST /api/tasks/{id}/control", h(s.controlTask))
+	api.Handle("GET /api/tasks/{id}/stream", h(s.streamTask))
+	api.Handle("POST /api/tasks/{id}/intervene", h(s.interveneTask))
 	api.Handle("GET /api/approvals", h(s.listApprovals))
 	api.Handle("POST /api/approvals/{id}/decide", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		var req struct{ Decision, Comment string }
@@ -456,12 +463,13 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 	if err := s.canSeeTask(ctx, u, id); err != nil {
 		return err
 	}
-	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, u.username AS requester,
-		(t.requested_by=$2::uuid OR b.owner_id=$2::uuid OR $3) AS can_control
-		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by WHERE t.id::text=$1`, id, u.ID, u.Has("admin"))
+	task, err := s.row(ctx, `SELECT t.*, b.name AS bot, b.owner_id AS owner_id, b.team AS bot_team, u.username AS requester
+		FROM tasks t JOIN bots b ON b.id=t.bot_id JOIN users u ON u.id=t.requested_by WHERE t.id::text=$1`, id)
 	if err != nil {
 		return err
 	}
+	controller := &taskForIntervention{Owner: str(task["owner_id"]), Requester: str(task["requested_by"]), Team: str(task["bot_team"])}
+	task["can_control"] = canIntervene(u, controller)
 	steps, _ := s.rows(ctx, `SELECT idx, title, objective, tools, criteria, status, attempts, transcript, verified, started_at, finished_at FROM task_steps WHERE task_id::text=$1 ORDER BY idx`, id)
 	events, _ := s.rows(ctx, `SELECT seq, at, kind, step_idx, data FROM task_events WHERE task_id::text=$1 ORDER BY seq`, id)
 	calls, _ := s.rows(ctx, `SELECT id, step_idx, tool, args, risk, decision, status, dry_run, result, error, approval_id, sandbox_id, duration_ms, created_at FROM tool_calls WHERE task_id::text=$1 ORDER BY created_at`, id)
@@ -497,12 +505,22 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, u *bots.User) e
 		return err
 	}
 	actions := []string{}
+	status, _ := task["status"].(string)
 	if task["can_control"] == true {
-		status, _ := task["status"].(string)
 		control, _ := task["control"].(string)
 		actions = taskActions(status, control)
 	}
-	return ok(w, map[string]any{"task": task, "actions": actions, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog,
+	live, err := s.liveState(ctx, id)
+	if err != nil {
+		return err
+	}
+	maskTranscripts(steps)
+	interventions := interventionsFor(status, canIntervene(u, controller))
+	trace := map[string]any{"available": canTrace(u)}
+	if canTrace(u) {
+		trace["traceId"] = s.taskTraceID(ctx, id)
+	}
+	return ok(w, map[string]any{"task": task, "actions": actions, "live": live, "interventions": interventions, "trace": trace, "mission": first(mission), "delegatedBy": first(parent), "children": children, "signal": first(signal), "steps": steps, "events": events, "toolCalls": calls, "approvals": approvals, "sandboxes": boxes, "grantSteps": grantSteps, "sessions": sessions, "usage": usage, "audit": auditLog,
 		"planVsActual": planVsActual(ctx, s.pool, task["grant_id"], calls)})
 }
 
@@ -531,7 +549,7 @@ func taskActions(status, control string) []string {
 			return []string{"stop"}
 		case "paused":
 			return []string{"resume", "stop"}
-		case "blocked", "waiting_approval":
+		case "blocked", "waiting_approval", "needs_human":
 			return []string{"stop"}
 		}
 	}
@@ -544,12 +562,14 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 		return err
 	}
 	ctx, id := r.Context(), r.PathValue("id")
-	var status, control, owner, requester string
-	if err := s.pool.QueryRow(ctx, `SELECT t.status, t.control, b.owner_id, t.requested_by FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.id::text=$1`, id).Scan(&status, &control, &owner, &requester); err != nil {
-		return httpx.Errf(http.StatusNotFound, "task_not_found", "任务不存在")
+	t, err := s.loadForIntervention(ctx, s.pool, id, false)
+	if err != nil {
+		return err
 	}
-	if u.ID != owner && u.ID != requester && !u.Has("admin") {
-		return httpx.Errf(http.StatusForbidden, "forbidden", "只有发起人、负责人或管理员能控制任务")
+	status, control := t.Status, t.Control
+	// Same people as the intervention endpoints: requester, Bot owner, admin, or the Bot team's lead.
+	if !canIntervene(u, t) {
+		return httpx.Errf(http.StatusForbidden, "forbidden", "只有发起人、Bot 负责人、所属团队负责人或管理员能控制任务")
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
 		return httpx.Errf(http.StatusBadRequest, "bad_action", "action 只能是 pause/resume/stop")
@@ -558,7 +578,7 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 	if !slices.Contains(taskActions(status, control), req.Action) {
 		return changed
 	}
-	immediateStop := req.Action == "stop" && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued")
+	immediateStop := req.Action == "stop" && (status == "blocked" || status == "paused" || status == "waiting_approval" || status == "queued" || status == "needs_human")
 	update := `UPDATE tasks SET control=$2`
 	nextControl := req.Action
 	if immediateStop {
@@ -568,7 +588,7 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request, u *bots.Use
 		update += `, status='running', lease_owner='', lease_until=NULL`
 		nextControl = ""
 	}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if immediateStop {
 			if _, err := tx.Exec(ctx, `UPDATE approvals SET status='cancelled', decided_at=now() WHERE task_id=$1 AND status='pending'`, id); err != nil {
 				return err

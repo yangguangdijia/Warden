@@ -12,6 +12,7 @@ import { registerModels } from './models.js';
 import { registerReviewers } from './reviewers.js';
 import { renderPlanVsActual } from './execution-plan.js';
 import { registerIntake } from './intake.js';
+import { mountLive } from './live.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -566,14 +567,17 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
   await loadAuditNames();
   let sig = '', revision = 0, controlling = false;
   const actionLabels = {pause: '暂停', resume: '继续', stop: '终止'};
+  // 实时进展面板常驻，详情重绘后放回顶部；任务状态变化时刷新详情。
+  const live = mountLive({id, api, esc, fmt, toast, alive: () => current(v), onStatus: () => { sig = ''; draw().catch(() => {}); }});
   const draw = async () => {
     const request = ++revision;
     const d = await api('/api/tasks/' + id);
     if (!current(v)) return false;
     if (request !== revision) return;
-    const t = d.task, live = ['blocked', 'queued', 'planning', 'running', 'waiting_approval', 'paused'].includes(t.status);
+    const t = d.task, running = ['blocked', 'queued', 'planning', 'running', 'waiting_approval', 'paused'].includes(t.status);
+    live.update(d);
     const s2 = JSON.stringify(d);
-    if (s2 === sig) return live; sig = s2;
+    if (s2 === sig) return running; sig = s2;
     $('#title').textContent = t.title;
     actions((d.actions || []).filter(action => Object.hasOwn(actionLabels, action)).map(action =>
       `<button type="button" data-task-action="${action}"${action === 'stop' ? ' class="danger"' : ''}${controlling ? ' disabled' : ''}>${actionLabels[action]}</button>`).join(''));
@@ -598,8 +602,8 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
     }));
     const res = t.result || {};
     const approvalList = d.approvals || [];
-    const requestStatus = live && t.control === 'stop' ? '已请求终止，等待执行器确认。' :
-      live && t.status !== 'paused' && t.control === 'pause' ? '已请求暂停，等待执行器确认。' : '';
+    const requestStatus = running && t.control === 'stop' ? '已请求终止，等待执行器确认。' :
+      running && t.status !== 'paused' && t.control === 'pause' ? '已请求暂停，等待执行器确认。' : '';
     v.innerHTML = `<section class="task-brief" aria-label="任务状态">
       <div>${tag(t.status)}${requestStatus ? `<p role="status">${requestStatus}</p>` : ''}</div>
       <dl><div><dt>执行 Bot</dt><dd>${esc(t.bot || '—')}${t.bot_version ? ` / v${esc(t.bot_version)}` : ''}</dd></div>
@@ -624,10 +628,14 @@ route('/admin/tasks/:id', '任务详情', async (v, id) => {
       ${d.sandboxes.length ? `<div class="panel"><h2>沙箱</h2>${table([['ID', (s) => `<span class="hint">${s.id.slice(0, 12)}</span>`], ['级别', (s) => 'S' + s.level], ['镜像', (s) => esc(s.image)], ['状态', (s) => esc(s.status)], ['限制', (s) => `<span class="hint">${esc(JSON.stringify(s.limits))}</span>`], ['销毁', (s) => fmt.time(s.destroyed_at)]], d.sandboxes)}</div>` : ''}
       <div class="panel"><h2>审计记录</h2>${table([['#', (e) => e.seq], ['时间', (e) => fmt.time(e.at)], ['操作者', (e) => `<span title="${esc(e.actor)}">${auditWho(e.actor)}</span>`], ['代表', (e) => e.onBehalfOf ? auditWho(e.onBehalfOf) : '—'], ['批准人', (e) => e.approvedBy ? auditWho(e.approvedBy) : '—'], ['动作', (e) => `<span title="${esc(e.action)}">${AUDIT_ACTION(e.action)}</span>`]], d.audit || [])}</div>`;
     renderPlanVsActual(v.querySelector('#plan-vs-actual'), d.planVsActual, {esc, fmt, tag});
+    v.querySelector('.task-brief')?.after(live.el);
     v.querySelectorAll('[data-cast]').forEach((a) => (a.onclick = act(async () => { replay($('#term'), await api(`/api/sandbox-sessions/${a.dataset.cast}/cast`)); })));
-    return live;
+    return running;
   };
-  if (await draw()) poll(v, draw, 2000);
+  const again = await draw();
+  live.start();
+  // 有实时推送时详情只需低频刷新；推送断开时实时面板自行轮询。
+  if (again) poll(v, draw, 10000);
 });
 
 route('/admin/sandboxes', '沙箱', async (v) => {

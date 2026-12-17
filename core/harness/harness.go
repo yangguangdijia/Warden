@@ -90,7 +90,7 @@ type Step struct {
 
 // Entry is one transcript item of a step.
 type Entry struct {
-	Kind      string         `json:"kind"` // call | feedback | model | pending
+	Kind      string         `json:"kind"` // call | feedback | model | pending | human
 	Tool      string         `json:"tool,omitempty"`
 	Args      map[string]any `json:"args,omitempty"`
 	Status    string         `json:"status,omitempty"`
@@ -98,6 +98,9 @@ type Entry struct {
 	ToolCall  string         `json:"toolCall,omitempty"`
 	Approval  string         `json:"approvalId,omitempty"`
 	Text      string         `json:"text,omitempty"`
+	Input     string         `json:"input,omitempty"`  // model entries: redacted input summary
+	Output    string         `json:"output,omitempty"` // model entries: redacted output summary
+	By        string         `json:"by,omitempty"`     // human entries: who intervened
 	Result    any            `json:"-"`
 }
 
@@ -289,7 +292,9 @@ func (h *Harness) setStatus(ctx context.Context, t *task, status, errMsg string)
 		return
 	}
 	if changed && final {
-		if h.grants != nil {
+		// needs_human pauses for a person: the grant stays open (until its TTL or a stop) so
+		// "补充信息后继续" / 单步重试 can continue under the very same authorization.
+		if h.grants != nil && status != "needs_human" {
 			if err := h.grants.CompleteTaskGrant(ctx, t.ID, "system:harness", status); err != nil {
 				slog.Warn("收口任务执行授权失败", "task", t.ID, "err", err)
 			}
