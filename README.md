@@ -23,6 +23,12 @@
 
 Warden 适合有重复巡检、排障交接或变更审批的团队。可以先用单个只读场景起步，再使用「周期任务」「值守规则」或「任务网络」。值守建议先只入晨报，确认去重和限流符合预期后再启用派工。
 
+## 飞书通知（未发布）
+
+飞书通知默认关闭，使用官方 Go SDK v3.14.0（MIT）。启用时要求 `WARDEN_IM_ENABLED=true`，并配置 `WARDEN_IM_APP_ID`、`WARDEN_IM_APP_SECRET`、`WARDEN_IM_TENANT` 和可信 HTTPS `WARDEN_IM_ORIGIN`。不要把凭据发到聊天或提交到仓库。通知仅发送给受信任管理流程明确批准的群，卡片不含方案正文、目标或凭据。精确修订链接仍需本人 Web 会话鉴权和决策。
+
+本切片未提供生产实名核验或绑定入驻流程，个人身份相关回调一律拒绝。发送结果不确定时不会自动重发，须人工核对；不保证外部 exactly-once。真实飞书连接和卡片展示未验证，详见 [未发布说明](docs/releases/unreleased-p1-feishu-im.md)。
+
 ## 本地试用
 
 用内置 `lab` 模拟 Kubernetes 和 Prometheus。**不需要模型 API Key，也不会连接真实集群。** 以下命令在 Bash 中执行，需要 Git 和带 `--wait` 支持的 Docker Compose v2。Windows 可在启用了 Docker 集成的 WSL 中执行。
