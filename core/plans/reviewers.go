@@ -381,6 +381,12 @@ const delegateQualifies = `(EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id
 		JOIN approval_groups g ON g.id=m.group_id WHERE m.user_id=me.id AND g.team=b.team))) OR 'admin'=ANY(me.roles) OR
 		(a.source='security' AND 'security'=ANY(me.roles))`
 
+// Shared by the inbox and the decision-time check, including the extra role
+// requirements on delegated security and admin assignments.
+const validDelegate = `d.revoked_at IS NULL AND clock_timestamp()>=d.starts_at AND clock_timestamp()<d.ends_at
+		AND NOT me.disabled AND (` + delegateQualifies + `)
+		AND (a.source<>'security' OR me.roles && ARRAY['security','admin']::text[]) AND (a.source<>'admin' OR 'admin'=ANY(me.roles))`
+
 // eligibilityFor evaluates the actor against the active assignments of the locked revision.
 // It re-checks every condition at decision time: an account disabled, moved team, lost its role or left
 // the group since assignment can no longer decide, and a delegate must still be inside the window.
@@ -414,10 +420,8 @@ func eligibilityFor(ctx context.Context, q db.Querier, actorID string, plan *Pla
 		// Delegation: the actor stands in for an assigned reviewer who delegated inside the window.
 		err = q.QueryRow(ctx, `SELECT a.reviewer_id::text, u.username, a.source='security' FROM plan_review_assignments a
 			JOIN users u ON u.id=a.reviewer_id JOIN bots b ON b.id=$4
-			JOIN review_delegations d ON d.user_id=a.reviewer_id AND d.delegate_id=$3 AND d.revoked_at IS NULL
-				AND clock_timestamp()>=d.starts_at AND clock_timestamp()<d.ends_at
-			JOIN users me ON me.id=$3 AND NOT me.disabled AND (`+delegateQualifies+`)
-				AND (a.source<>'security' OR me.roles && ARRAY['security','admin']::text[]) AND (a.source<>'admin' OR 'admin'=ANY(me.roles))
+			JOIN review_delegations d ON d.user_id=a.reviewer_id AND d.delegate_id=$3
+			JOIN users me ON me.id=$3 AND `+validDelegate+`
 			WHERE a.plan_id=$1 AND a.revision=$2 AND a.reviewer_id<>$5 AND `+validAssignment+`
 			AND NOT EXISTS (SELECT 1 FROM plan_approvals v WHERE v.plan_id=a.plan_id AND v.revision=a.revision AND v.digest=$6 AND (v.reviewer_id=a.reviewer_id OR v.on_behalf_of=a.reviewer_id))
 			ORDER BY a.source='security', u.username LIMIT 1`,

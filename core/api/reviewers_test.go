@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -41,6 +42,65 @@ func (fixture *planFixture) count(test *testing.T, sql string, args ...any) int 
 
 func reviewScope() charter.Scope {
 	return charter.Scope{Clusters: []string{"lab"}, Namespaces: []string{"demo"}}
+}
+
+func TestReviewInbox(test *testing.T) {
+	f := newPlanFixture(test)
+	testdb.User(test, f.pool, "lead", "orders", []string{"lead"}, reviewScope())
+	testdb.User(test, f.pool, "deputy", "orders", []string{"admin"}, reviewScope())
+	f.exec(test, `UPDATE users SET password_hash=(SELECT password_hash FROM users WHERE username='owner') WHERE username IN ('lead','deputy')`)
+	f.exec(test, `INSERT INTO bot_review_policies(bot_id,reviewer_source,required_approvals) SELECT id,'owner',2 FROM bots WHERE name='plan-demo'`)
+	f.exec(test, `INSERT INTO review_delegations(user_id,delegate_id,starts_at,ends_at)
+		SELECT o.id,d.id,now()-interval '1 minute',now()+interval '1 hour' FROM users o, users d
+		WHERE o.username='owner' AND d.username IN ('deputy','teammate')`)
+	owner, lead, deputy := f.login(test, "owner"), f.login(test, "lead"), f.login(test, "deputy")
+	requester, teammate := f.login(test, "requester"), f.login(test, "teammate")
+	f.check(test, owner, "GET", "/api/v3/plans?inbox=true&inbox=false", nil, 400, "invalid_inbox")
+	check := func(client *http.Client, want string, more bool) {
+		test.Helper()
+		resp, err := client.Get(f.server.URL + "/api/v3/plans?limit=1&inbox=true")
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Plans     []plans.Plan `json:"plans"`
+			Truncated bool         `json:"truncated"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != 200 {
+			test.Fatalf("inbox HTTP %d: %v", resp.StatusCode, err)
+		}
+		if body.Truncated != more || (want == "" && len(body.Plans) != 0) ||
+			(want != "" && (len(body.Plans) != 1 || body.Plans[0].PlanID != want || body.Plans[0].Status != "pending_review")) {
+			test.Fatalf("want plan %q truncated=%v, got %+v", want, more, body)
+		}
+	}
+	older := f.submitPlanning(test, "inbox-older")
+	check(owner, "", false) // Planning has not yet finished.
+	f.finishPlanning(test)
+	for _, client := range []*http.Client{owner, lead, deputy} {
+		check(client, older.PlanID, false)
+	}
+	check(requester, "", false)
+	check(teammate, "", false) // Delegation alone does not establish standing.
+	newer := f.submitPlanning(test, "inbox-newer")
+	f.finishPlanning(test)
+	check(owner, newer.PlanID, true)
+	vote := f.decideAs(test, f.reviewUser(test, "deputy"), newer.PlanID, "delegate-vote")
+	// A vote on behalf of the owner removes the plan for both, before LIMIT.
+	check(owner, older.PlanID, false)
+	check(deputy, older.PlanID, false)
+	check(lead, newer.PlanID, true)
+	f.check(test, requester, "POST", "/api/v3/plans/"+newer.PlanID+"/replan",
+		plans.Expected{Revision: vote.Revision, Digest: vote.Digest}, 200, "")
+	check(owner, newer.PlanID, true)
+	f.decideAs(test, f.reviewUser(test, "lead"), newer.PlanID, "lead-vote")
+	check(lead, older.PlanID, false)
+	check(owner, newer.PlanID, true)
+	f.decideAs(test, f.reviewUser(test, "owner"), newer.PlanID, "owner-vote")
+	check(owner, older.PlanID, false)
+	f.exec(test, `UPDATE review_delegations SET revoked_at=now() WHERE delegate_id=(SELECT id FROM users WHERE username='deputy')`)
+	check(deputy, "", false)
 }
 
 func TestReviewFourEyesAndVoteIdempotency(test *testing.T) {

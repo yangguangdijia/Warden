@@ -292,6 +292,53 @@ func TestEnvMapIntegration(t *testing.T) {
 	}
 }
 
+func TestPartialScanPreservesMapUntilComplete(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	mustExec(t, pool, `INSERT INTO connections(name,kind,endpoint) VALUES ('xs','xingshu','https://xs.example'), ('prod-a','k8s','https://k8s.example')`)
+	fb := &fakeBroker{results: map[string]envdisc.Result{"xs": xsResult("orders:1", true), "prod-a": k8sResult()}}
+	s := &Service{Pool: pool, Broker: fb}
+	scan := func(conn string) Stats {
+		t.Helper()
+		_, st, err := s.Scan(ctx, "user:root", conn, "manual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	scan("xs")
+	scan("prod-a")
+	mustExec(t, pool, `UPDATE resources SET status='confirmed',owner_team='ops' WHERE type='host'`)
+	mustExec(t, pool, `UPDATE resource_changes SET status='accepted' WHERE resource_id IN (SELECT id FROM resources WHERE type='host')`)
+	fb.results["xs"] = envdisc.Result{Kind: "xingshu", Errors: []string{"hosts HTTP 503"}}
+	if st := scan("xs"); !st.Partial || st.Removed != 0 {
+		t.Fatalf("partial stats: %+v", st)
+	}
+	check := func(query string, want int) {
+		t.Helper()
+		if n := count(t, pool, query); n != want {
+			t.Fatalf("%s: got %d, want %d", query, n, want)
+		}
+	}
+	check(`SELECT count(*) FROM resources WHERE status='draft' AND sources ? 'xs'`, 4)
+	check(`SELECT count(*) FROM resources WHERE sources ? 'xs' AND sources ? 'prod-a'`, 3)
+	check(`SELECT count(*) FROM resources WHERE status='confirmed' AND type='host' AND owner_team='ops'`, 1)
+	check(`SELECT count(*) FROM resource_changes WHERE connection='xs' AND status='pending' AND kind='added'`, 4)
+	check(`SELECT count(*) FROM resource_changes WHERE kind='removed'`, 0)
+	check(`SELECT count(*) FROM resource_relations WHERE connection='xs'`, 3)
+	check(`SELECT count(*) FROM discovery_runs WHERE stats->>'partial'='true' AND errors->>0='hosts HTTP 503'`, 1)
+
+	fb.results["xs"] = envdisc.Result{Kind: "xingshu"}
+	if st := scan("xs"); st.Partial || st.Removed != 2 {
+		t.Fatalf("complete stats: %+v", st)
+	}
+	check(`SELECT count(*) FROM resources WHERE type='service' AND status='retired'`, 1)
+	check(`SELECT count(*) FROM resources WHERE sources ? 'xs' AND sources ? 'prod-a'`, 0)
+	check(`SELECT count(*) FROM resource_changes WHERE kind='removed' AND status='pending'`, 1)
+	check(`SELECT count(*) FROM resource_relations WHERE connection='xs'`, 0)
+	check(`SELECT count(*) FROM resource_relations WHERE connection='prod-a'`, 1)
+}
+
 func TestScheduleTick(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()

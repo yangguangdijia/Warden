@@ -86,6 +86,29 @@ func TestMergedAttributesAndLink(t *testing.T) {
 	}
 }
 
+func TestPartialScanKeepsExistingResources(t *testing.T) {
+	existing := []Existing{
+		{ID: "draft", MergeKey: "host|192.0.2.1", Status: "draft", Pending: "added", Sources: map[string]SourceEntry{"xs": {}}},
+		{ID: "single", MergeKey: "host|192.0.2.2", Status: "confirmed", Sources: map[string]SourceEntry{"xs": {}}},
+		{ID: "shared", MergeKey: "host|192.0.2.3", Status: "confirmed", Sources: map[string]SourceEntry{"xs": {}, "other": {}}},
+		{ID: "fallback", MergeKey: "host|192.0.2.4", Status: "confirmed", Pending: "modified", Sources: map[string]SourceEntry{"xs": {ExternalID: "host/4"}}},
+	}
+	observed := []envdisc.Resource{
+		{Type: "host", ExternalID: "bastion/asset/11", Attributes: map[string]any{"ip": "192.0.2.4"}},
+		{Type: "host", ExternalID: "bastion/asset/12", Attributes: map[string]any{"ip": "192.0.2.5"}},
+	}
+	partial := diffResources("xs", observed, existing, false)
+	if len(partial) != 2 || partial[0].Kind != OpSkip || partial[0].Existing.ID != "fallback" || partial[1].Kind != OpInsert {
+		t.Fatalf("partial scan must only add the new draft: %+v", partial)
+	}
+	full := opsByKind(Diff("xs", observed, existing))
+	for _, kind := range []string{OpRetireDraft, OpRemoved, OpDropSource, OpModified, OpInsert} {
+		if len(full[kind]) != 1 {
+			t.Fatalf("complete scan must resume %s: %+v", kind, full)
+		}
+	}
+}
+
 func TestTargetOfAndVisible(t *testing.T) {
 	kinds := map[string]string{"prod-a": "k8s", "xs": "xingshu", "gh": "git", "prod-a-prometheus": "prometheus"}
 	r := Resource{Type: "workload", Name: "orders", Namespace: "shop", Cluster: "prod-a", Connection: "xs",
