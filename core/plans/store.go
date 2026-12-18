@@ -108,15 +108,51 @@ func (service Service) Get(ctx context.Context, actor *bots.User, planID string,
 
 // ListPending returns at most limit current, unexpired, undecided review plans.
 func (service Service) ListPending(ctx context.Context, actor *bots.User, limit int) ([]Plan, bool, error) {
+	return service.listPending(ctx, actor, limit, false)
+}
+
+// ListReviewInbox limits the queue to decisions the viewer can still make.
+// Filter before LIMIT: a requester's own plans and votes already cast must not
+// displace reviews further down the queue. Decide still rechecks under lock.
+func (service Service) ListReviewInbox(ctx context.Context, actor *bots.User, limit int) ([]Plan, bool, error) {
+	return service.listPending(ctx, actor, limit, true)
+}
+
+// Use the latest attempt's digest, as in attachPlanning: a replan invalidates
+// earlier votes even when the revision number does not change.
+const inboxJoins = `LEFT JOIN plan_review_meta meta ON meta.plan_id=rev.plan_id AND meta.revision=rev.revision
+		LEFT JOIN LATERAL (SELECT r.status, r.combined_digest FROM plan_planning_runs r
+			WHERE r.plan_id=rev.plan_id AND r.revision=rev.revision ORDER BY r.attempt DESC LIMIT 1) run ON rev.planning_required`
+
+const inboxScope = `viewer.id<>req.requested_by AND (NOT rev.planning_required OR run.status='ready') AND (
+		(meta.plan_id IS NULL AND viewer.id=rev.reviewer_id AND viewer.id=b.owner_id AND b.team<>''
+			AND EXISTS (SELECT 1 FROM user_teams ut WHERE ut.user_id=viewer.id AND ut.team=b.team))
+		OR (meta.plan_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM plan_review_assignments a JOIN users u ON u.id=a.reviewer_id
+			WHERE a.plan_id=rev.plan_id AND a.revision=rev.revision AND ` + validAssignment + `
+			AND (a.reviewer_id=viewer.id OR (a.reviewer_id<>req.requested_by AND EXISTS (
+				SELECT 1 FROM review_delegations d JOIN users me ON me.id=d.delegate_id
+				WHERE d.user_id=a.reviewer_id AND d.delegate_id=viewer.id AND ` + validDelegate + `)))
+			AND NOT EXISTS (SELECT 1 FROM plan_approvals v WHERE v.plan_id=rev.plan_id AND v.revision=rev.revision
+				AND v.digest=COALESCE(run.combined_digest,rev.digest)
+				AND (v.reviewer_id IN (viewer.id,a.reviewer_id) OR v.on_behalf_of IN (viewer.id,a.reviewer_id)))
+		)))`
+
+func (service Service) listPending(ctx context.Context, actor *bots.User, limit int, inbox bool) ([]Plan, bool, error) {
 	if limit < 1 || limit > 100 {
 		return nil, false, httpx.Errf(400, "invalid_limit", "limit 须为 1 至 100 的整数")
+	}
+	joins, scope := "", planActionable
+	if inbox {
+		joins, scope = inboxJoins, inboxScope
 	}
 	rows, err := service.Pool.Query(ctx, `SELECT req.id, req.plan_id, req.requested_by, rev.revision, rev.digest, rev.expires_at, rev.draft
 		FROM plan_requests req JOIN bots b ON b.id=req.bot_id AND b.team=req.team
 		JOIN users viewer ON viewer.id=$1 AND NOT viewer.disabled
 		JOIN plan_revisions rev ON rev.plan_id=req.plan_id AND rev.revision=req.current_revision
 		LEFT JOIN plan_decisions dec ON dec.plan_id=rev.plan_id AND dec.revision=rev.revision
-		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+planActionable+`
+		`+joins+`
+		WHERE rev.intake_status='pending_review' AND rev.expires_at>clock_timestamp() AND dec.decision IS NULL AND `+scope+`
 		ORDER BY `+PriorityOrderSQL+`, req.due_at ASC NULLS LAST, rev.created_at DESC, req.plan_id DESC LIMIT $2`, actor.ID, limit+1)
 	if err != nil {
 		return nil, false, err

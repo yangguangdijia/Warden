@@ -61,11 +61,13 @@ func xsGet(ctx context.Context, f Fetcher, path string, q url.Values, v any) err
 
 // xsList pages through a list endpoint ({items,total} or a bare array).
 func xsList[T any](ctx context.Context, f Fetcher, path string, q url.Values, sizeParam string) ([]T, error) {
+	const maxPages = 50
 	if q == nil {
 		q = url.Values{}
 	}
 	var all []T
-	for page := 1; page <= 50; page++ {
+	var total int
+	for page := 1; page <= maxPages; page++ {
 		q.Set("page", strconv.Itoa(page))
 		q.Set(sizeParam, "200")
 		var raw json.RawMessage
@@ -73,22 +75,36 @@ func xsList[T any](ctx context.Context, f Fetcher, path string, q url.Values, si
 			return all, err
 		}
 		var arr []T
-		if json.Unmarshal(raw, &arr) == nil {
-			return append(all, arr...), nil
+		if page == 1 && json.Unmarshal(raw, &arr) == nil && arr != nil {
+			return arr, nil
 		}
 		var pg struct {
-			Items []T `json:"items"`
-			Total int `json:"total"`
+			Items []T  `json:"items"`
+			Total *int `json:"total"`
+			Page  *int `json:"page"`
 		}
 		if err := json.Unmarshal(raw, &pg); err != nil {
-			return all, err
+			return all, fmt.Errorf("星枢 %s 第 %d 页解析失败：%w", path, page, err)
+		}
+		if pg.Items == nil || pg.Total == nil || *pg.Total < 0 || (pg.Page != nil && *pg.Page != page) {
+			return all, fmt.Errorf("星枢 %s 第 %d 页分页数据无效", path, page)
+		}
+		if page == 1 {
+			total = *pg.Total
+		}
+		if *pg.Total != total || len(all)+len(pg.Items) > total {
+			return all, fmt.Errorf("星枢 %s 第 %d 页返回的总数不一致", path, page)
 		}
 		all = append(all, pg.Items...)
-		if len(pg.Items) < 200 || (pg.Total > 0 && len(all) >= pg.Total) {
-			break
+		// The server can cap page size below 200. A short page alone never proves EOF.
+		if len(all) == total {
+			return all, nil
+		}
+		if len(pg.Items) == 0 {
+			return all, fmt.Errorf("星枢 %s 第 %d 页提前返回空页（已读取 %d/%d 条）", path, page, len(all), total)
 		}
 	}
-	return all, nil
+	return all, fmt.Errorf("星枢 %s 达到 %d 页上限（已读取 %d/%d 条）", path, maxPages, len(all), total)
 }
 
 // envFromName maps 星枢 env labels and common tree-node names to Warden environments.
@@ -255,7 +271,14 @@ func discoverXSHosts(ctx context.Context, f Fetcher, res *Result) map[string]int
 		res.errf("%v", err)
 	}
 	byIP := map[string]int{}
+	seenIDs := map[int64]bool{}
 	for _, h := range hosts {
+		// Without a page number, overlapping pages can still appear to reach total.
+		if h.ID <= 0 || seenIDs[h.ID] {
+			res.errf("星枢 /api/v1/hosts 返回无效或重复的主机 ID：%d", h.ID)
+			continue
+		}
+		seenIDs[h.ID] = true
 		hints := map[string]string{}
 		if e := envFromName(h.Env); e != "" {
 			hints["env"] = e

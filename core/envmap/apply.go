@@ -64,7 +64,7 @@ const (
 	OpDropSource   = "drop_source"   // this source no longer sees it, others still do (or it is a draft)
 	OpRemoved      = "removed"       // confirmed and its only source lost it: pending "removed"
 	OpRetireDraft  = "retire_draft"  // draft lost by its only source: retired, pending changes superseded
-	OpSkip         = "skip"          // retired + previously rejected with identical attributes
+	OpSkip         = "skip"          // keep an existing row unchanged, but resolve its references
 )
 
 // Op is one planned write.
@@ -76,17 +76,23 @@ type Op struct {
 	Hash     string
 }
 
-// Diff plans the writes for one scan of connection conn. existing holds every stored
+// Diff plans the writes for one complete scan of connection conn. existing holds every stored
 // resource whose merge key is among the discovered ones or that conn is a source of.
 // It is pure so the rules can be tested without a database.
 func Diff(conn string, discovered []envdisc.Resource, existing []Existing) []Op {
+	return diffResources(conn, Dedup(conn, discovered), existing, true)
+}
+
+// diffResources takes deduplicated observations. Partial scans may introduce new drafts,
+// but even a matching key may be missing data (e.g. only the bastion half of a host).
+func diffResources(conn string, resources []envdisc.Resource, existing []Existing, complete bool) []Op {
 	byKey := map[string]*Existing{}
 	for i := range existing {
 		byKey[existing[i].MergeKey] = &existing[i]
 	}
 	var ops []Op
 	seen := map[string]bool{}
-	for _, r := range Dedup(conn, discovered) {
+	for _, r := range resources {
 		key := envdisc.MergeKey(conn, r)
 		seen[key] = true
 		h := stableHash(r.Attributes)
@@ -95,6 +101,8 @@ func Diff(conn string, discovered []envdisc.Resource, existing []Existing) []Op 
 		switch {
 		case ex == nil:
 			op.Kind = OpInsert
+		case !complete:
+			op.Kind = OpSkip
 		case ex.Status == "retired":
 			if ex.IgnoredHash == h {
 				op.Kind = OpSkip
@@ -112,6 +120,9 @@ func Diff(conn string, discovered []envdisc.Resource, existing []Existing) []Op 
 			}
 		}
 		ops = append(ops, op)
+	}
+	if !complete {
+		return ops
 	}
 	keys := make([]string, 0, len(byKey))
 	for k := range byKey {

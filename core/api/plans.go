@@ -98,7 +98,16 @@ func (server *Server) planRoutes(mux *http.ServeMux) {
 				return httpx.Errf(400, "invalid_limit", "limit 须为 1 至 100 的整数")
 			}
 		}
-		items, more, err := service.ListPending(request.Context(), user, limit)
+		list := service.ListPending
+		if values, present := request.URL.Query()["inbox"]; present {
+			if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+				return httpx.Errf(400, "invalid_inbox", "inbox 须为 true 或 false")
+			}
+			if values[0] == "true" {
+				list = service.ListReviewInbox
+			}
+		}
+		items, more, err := list(request.Context(), user, limit)
 		if err != nil {
 			return err
 		}

@@ -38,16 +38,17 @@ func (s *Service) broker() (Broker, error) {
 
 // Stats summarises one scan.
 type Stats struct {
-	Discovered int `json:"discovered"`
-	Added      int `json:"added"`
-	Updated    int `json:"updatedDrafts"`
-	Unchanged  int `json:"unchanged"`
-	Modified   int `json:"modified"`
-	Removed    int `json:"removed"`
-	Reappeared int `json:"reappeared"`
-	Merged     int `json:"merged"`
-	Relations  int `json:"relations"`
-	Unresolved int `json:"unresolvedRelations"`
+	Partial    bool `json:"partial,omitempty"`
+	Discovered int  `json:"discovered"`
+	Added      int  `json:"added"`
+	Updated    int  `json:"updatedDrafts"`
+	Unchanged  int  `json:"unchanged"`
+	Modified   int  `json:"modified"`
+	Removed    int  `json:"removed"`
+	Reappeared int  `json:"reappeared"`
+	Merged     int  `json:"merged"`
+	Relations  int  `json:"relations"`
+	Unresolved int  `json:"unresolvedRelations"`
 }
 
 // Scan runs discovery for one connection through the broker and records the outcome.
@@ -112,7 +113,7 @@ func (s *Service) finish(ctx context.Context, runID, actor, conn, status string,
 
 // Apply writes one discovery result for conn inside tx. Exposed for tests.
 func Apply(ctx context.Context, tx pgx.Tx, conn, runID string, res envdisc.Result) (Stats, error) {
-	var stats Stats
+	stats := Stats{Partial: len(res.Errors) > 0}
 	resources := Dedup(conn, res.Resources)
 	stats.Discovered = len(resources)
 	keys := make([]string, 0, len(resources))
@@ -129,7 +130,7 @@ func Apply(ctx context.Context, tx pgx.Tx, conn, runID string, res envdisc.Resul
 	if runID != "" {
 		run = runID
 	}
-	for _, op := range Diff(conn, resources, existing) {
+	for _, op := range diffResources(conn, resources, existing, !stats.Partial) {
 		entry := SourceEntry{ExternalID: op.Res.ExternalID, Link: op.Res.Link, Attributes: op.Res.Attributes, Hash: op.Hash, SeenAt: now}
 		switch op.Kind {
 		case OpInsert:
@@ -154,7 +155,9 @@ func Apply(ctx context.Context, tx pgx.Tx, conn, runID string, res envdisc.Resul
 			}
 			stats.Reappeared++
 		case OpSkip:
-			idByExt[op.Res.ExternalID] = op.Existing.ID
+			if op.Existing.Status != "retired" {
+				idByExt[op.Res.ExternalID] = op.Existing.ID
+			}
 		case OpRefreshDraft:
 			ex := op.Existing
 			idByExt[op.Res.ExternalID] = ex.ID
@@ -234,7 +237,7 @@ func Apply(ctx context.Context, tx pgx.Tx, conn, runID string, res envdisc.Resul
 			stats.Removed++
 		}
 	}
-	n, unresolved, err := replaceRelations(ctx, tx, conn, res.Relations, idByExt)
+	n, unresolved, err := applyRelations(ctx, tx, conn, res.Relations, idByExt, !stats.Partial)
 	if err != nil {
 		return stats, err
 	}
@@ -329,10 +332,12 @@ func pendingChange(ctx context.Context, tx pgx.Tx, id, conn string, run any, kin
 	return err
 }
 
-// replaceRelations swaps this connection's discovered edges for the new set.
-func replaceRelations(ctx context.Context, tx pgx.Tx, conn string, rels []envdisc.Relation, idByExt map[string]string) (int, int, error) {
-	if _, err := tx.Exec(ctx, `DELETE FROM resource_relations WHERE connection=$1`, conn); err != nil {
-		return 0, 0, err
+// Only a complete scan can establish that an existing edge disappeared.
+func applyRelations(ctx context.Context, tx pgx.Tx, conn string, rels []envdisc.Relation, idByExt map[string]string, complete bool) (int, int, error) {
+	if complete {
+		if _, err := tx.Exec(ctx, `DELETE FROM resource_relations WHERE connection=$1`, conn); err != nil {
+			return 0, 0, err
+		}
 	}
 	n, unresolved := 0, 0
 	cache := map[envdisc.Ref]string{}
