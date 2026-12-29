@@ -224,6 +224,10 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 拓扑页点选节点查看详情、关系和变化记录，可调整邻居层数，按名称高亮，滚轮缩放、拖动平移。
 
+## 版本启用门禁
+
+新模板、Bot 的 Charter 与提示词版本，以及模型路由配置变更，启用前需要匹配的合成评测记录。门禁只读取由运维方配置的 `WARDEN_RELEASE_EVIDENCE_FILE`，不运行评测、不调用模型，也不代替现有的人审和执行授权。`warden release-evidence inspect` 只解释已有记录，不激活候选版本。详见[合成评测与启用契约](docs/release-evidence.md)。
+
 ## 文档
 
 [架构](docs/architecture.md) · [安全边界](docs/security.md) · [影子期与审批前检查](docs/shadow-critic.md) · [技能](docs/skills.md) · [运行与运维](docs/operations.md) · [运行手册](deploy/RUNBOOK.md) · [设计文档](docs/design/warden-design-v2.md) · [更新日志](CHANGELOG.md)

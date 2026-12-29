@@ -4,13 +4,21 @@ package roles
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gopkg.in/yaml.v3"
 
+	"github.com/yangguangdijia/warden/core/policy"
+	"github.com/yangguangdijia/warden/core/releasegate"
+	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/db"
 )
 
@@ -105,22 +113,81 @@ func LoadDir(dir string) ([]Role, error) {
 	return out, nil
 }
 
-// Sync upserts roles and their eval suites into the database.
-func Sync(ctx context.Context, q db.Querier, list []Role) error {
+// Sync activates only changed templates with release evidence, together with their default suites.
+func Sync(ctx context.Context, pool *pgxpool.Pool, list []Role) error {
 	for _, r := range list {
-		spec, _ := json.Marshal(r)
-		if _, err := q.Exec(ctx, `INSERT INTO roles(name, title, description, version, spec) VALUES ($1,$2,$3,$4,$5)
-			ON CONFLICT (name) DO UPDATE SET title=$2, description=$3, version=$4, spec=$5, updated_at=now()`,
-			r.Name, r.Title, r.Description, r.Version, spec); err != nil {
-			return err
+		err := db.Tx(ctx, pool, func(tx pgx.Tx) error { return syncRole(ctx, tx, r) })
+		var blocked *releasegate.Blocked
+		if errors.As(err, &blocked) {
+			slog.Warn("角色模板未启用，保留现有版本", "release", blocked, "decision", blocked.Decision)
+			continue
 		}
-		cases, _ := json.Marshal(r.Evals)
-		if _, err := q.Exec(ctx, `INSERT INTO eval_suites(role, name, cases) VALUES ($1,'default',$2)
-			ON CONFLICT (role, name) DO UPDATE SET cases=$2, updated_at=now()`, r.Name, cases); err != nil {
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func syncRole(ctx context.Context, tx pgx.Tx, r Role) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(792011001)`); err != nil {
+		return err
+	}
+	spec, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	cases, err := json.Marshal(r.Evals)
+	if err != nil {
+		return err
+	}
+	var previous Role
+	var same, sameSuite bool
+	err = tx.QueryRow(ctx, `SELECT r.spec, r.spec=$2::jsonb AND r.version=$4 AND r.title=$5 AND r.description=$6,
+		coalesce((SELECT s.cases=$3::jsonb FROM eval_suites s WHERE s.role=r.name AND s.name='default'),false)
+		FROM roles r WHERE r.name=$1 FOR UPDATE`, r.Name, spec, cases, r.Version, r.Title, r.Description).Scan(&previous, &same, &sameSuite)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if same && sameSuite {
+		return nil
+	}
+	subject, err := releasegate.Bind(releasegate.Template, r.Name, r.Version, r)
+	if err != nil {
+		return err
+	}
+	if !same && previous.Version == r.Version {
+		return &releasegate.Blocked{Decision: releasegate.Decision{Subject: subject, Code: "version_reused"}}
+	}
+	if !policy.PreservesRestrictions(previous.Deny, r.Deny) ||
+		policy.RequestsRedline(r.Capabilities.Readonly, r.Deny, policy.RiskRead) ||
+		policy.RequestsRedline(r.Capabilities.Change, r.Deny, policy.RiskChange) ||
+		policy.RequestsRedline(r.AutoApprove, r.Deny, policy.RiskChange) {
+		return &releasegate.Blocked{Decision: releasegate.Decision{Subject: subject, Code: "redline_downgrade"}}
+	}
+	for _, step := range r.Playbook {
+		if policy.RequestsRedline(step.Tools, r.Deny, policy.RiskChange) {
+			return &releasegate.Blocked{Decision: releasegate.Decision{Subject: subject, Code: "redline_downgrade"}}
+		}
+	}
+	caseIDs := make([]string, 0, len(r.Evals))
+	for _, c := range r.Evals {
+		caseIDs = append(caseIDs, c.ID)
+	}
+	decisions, err := releasegate.RequireTemplate(time.Now(), subject, r.Evals, caseIDs)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO roles(name,title,description,version,spec) VALUES($1,$2,$3,$4,$5)
+		ON CONFLICT (name) DO UPDATE SET title=$2,description=$3,version=$4,spec=$5,updated_at=now()`, r.Name, r.Title, r.Description, r.Version, spec); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO eval_suites(role,name,cases) VALUES($1,'default',$2)
+		ON CONFLICT (role,name) DO UPDATE SET cases=$2,updated_at=now()`, r.Name, cases); err != nil {
+		return err
+	}
+	return audit.Append(ctx, tx, audit.Entry{Actor: "system:core", Action: "role.activate", Target: "role:" + r.Name,
+		Detail: map[string]any{"releaseEvidence": decisions}})
 }
 
 // Get loads a role from the database.

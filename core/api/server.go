@@ -112,7 +112,16 @@ func (s *Server) row(ctx context.Context, sql string, args ...any) (map[string]a
 }
 
 func h(fn func(w http.ResponseWriter, r *http.Request, u *bots.User) error) http.Handler {
-	return httpx.Handler(func(w http.ResponseWriter, r *http.Request) error { return fn(w, r, userFrom(r.Context())) })
+	return httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		err := fn(w, r, userFrom(r.Context()))
+		if blocked := releaseDenial(err); blocked != nil {
+			httpx.JSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+				"code": "release_blocked", "message": blocked.Error(), "release": blocked.Decision,
+			}})
+			return nil
+		}
+		return err
+	})
 }
 
 func ok(w http.ResponseWriter, v any) error { httpx.JSON(w, http.StatusOK, v); return nil }

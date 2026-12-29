@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/yangguangdijia/warden/core/releasegate"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/ids"
 )
@@ -191,7 +193,17 @@ func (g *Gateway) LoadActiveConfig(ctx context.Context) error {
 	var version int64
 	err := g.pool.QueryRow(ctx, `SELECT version, providers_json FROM model_configs ORDER BY version DESC LIMIT 1`).Scan(&version, &b)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		g.configMu.RLock()
+		defer g.configMu.RUnlock()
+		if _, active := dbVersion(g.version); active || len(g.providers) == 0 {
+			return nil
+		}
+		subject, err := routeSubject("bootstrap", g.providers)
+		if err != nil {
+			return err
+		}
+		_, err = releasegate.RequireAll(time.Now(), subject)
+		return err
 	}
 	if err != nil {
 		return err
@@ -282,6 +294,15 @@ func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, keep [
 			}
 		}
 	}
+	parent := fmt.Sprintf("db-%d", oldVersion)
+	subject, e := routeSubject(parent, providers)
+	if e != nil {
+		return "", e
+	}
+	decisions, e := releasegate.RequireAll(time.Now(), subject)
+	if e != nil {
+		return "", e
+	}
 	var version int64
 	if e = tx.QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('model_configs','version'))`).Scan(&version); e != nil {
 		return "", e
@@ -294,10 +315,12 @@ func (g *Gateway) updateConfig(ctx context.Context, providers []Provider, keep [
 	if _, e = tx.Exec(ctx, `INSERT INTO model_configs(version, providers_json) VALUES($1,$2::jsonb)`, version, b); e != nil {
 		return "", e
 	}
+	auditActor := "system:core"
 	if actor != "" {
-		if e = audit.Append(ctx, tx, audit.Entry{Actor: "user:" + actor, Action: "model.config.update", Target: "model:config", Detail: map[string]any{"version": s.Version}}); e != nil {
-			return "", e
-		}
+		auditActor = "user:" + actor
+	}
+	if e = audit.Append(ctx, tx, audit.Entry{Actor: auditActor, Action: "model.config.update", Target: "model:config", Detail: map[string]any{"version": s.Version, "releaseEvidence": decisions}}); e != nil {
+		return "", e
 	}
 	if e = tx.Commit(ctx); e != nil {
 		return "", e
