@@ -152,6 +152,7 @@ type Decision struct {
 	Subject       Subject `json:"subject"`
 	Code          string  `json:"code"`
 	Suite         *Suite  `json:"suite,omitempty"`
+	ExpectedSuite *Suite  `json:"expectedSuite,omitempty"`
 	Source        *Source `json:"source,omitempty"`
 	Passed        int     `json:"passed"`
 	Total         int     `json:"total"`
@@ -217,24 +218,67 @@ func (e *Blocked) Error() string {
 
 // RequireAll reads one evidence snapshot for all subjects in a single activation.
 func RequireAll(now time.Time, subjects ...Subject) ([]Decision, error) {
+	return requireAll(now, nil, nil, subjects...)
+}
+
+// RequireTemplate binds the supplied result to the exact suite released with the template.
+func RequireTemplate(now time.Time, subject Subject, cases any, caseIDs []string) ([]Decision, error) {
+	b, err := json.Marshal(cases)
+	if err != nil {
+		return nil, err
+	}
+	suite := Suite{ID: subject.Scope, Version: subject.Version, Digest: fmt.Sprintf("%x", sha256.Sum256(b))}
+	return requireAll(now, &suite, caseIDs, subject)
+}
+
+func requireAll(now time.Time, suite *Suite, caseIDs []string, subjects ...Subject) ([]Decision, error) {
 	if len(subjects) == 0 {
 		return nil, nil
 	}
 	path := os.Getenv(EvidenceFileEnv)
 	if path == "" {
-		return nil, &Blocked{Decision: Decision{Subject: subjects[0], Code: "evidence_missing"}}
+		return nil, &Blocked{Decision: Decision{Subject: subjects[0], Code: "evidence_missing", ExpectedSuite: suite}}
 	}
 	b, err := Load(path)
 	if err != nil {
-		return nil, &Blocked{Decision: Decision{Subject: subjects[0], Code: "evidence_unavailable"}}
+		return nil, &Blocked{Decision: Decision{Subject: subjects[0], Code: "evidence_unavailable", ExpectedSuite: suite}}
 	}
 	out := make([]Decision, 0, len(subjects))
 	for _, s := range subjects {
 		d := b.Decide(s, now)
+		d.ExpectedSuite = suite
+		if d.Allowed() && suite != nil {
+			if d.Suite == nil || *d.Suite != *suite {
+				d.Code = "suite_mismatch"
+			} else {
+				for _, result := range b.Results {
+					if result.Subject == s && !matchesCases(result.Cases, caseIDs) {
+						d.Code = "suite_mismatch"
+					}
+				}
+			}
+		}
 		if !d.Allowed() {
 			return nil, &Blocked{Decision: d}
 		}
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+func matchesCases(results []Case, expected []string) bool {
+	if len(results) != len(expected) {
+		return false
+	}
+	ids := make(map[string]bool, len(results))
+	for _, result := range results {
+		ids[result.ID] = true
+	}
+	for _, id := range expected {
+		if !ids[id] {
+			return false
+		}
+		delete(ids, id)
+	}
+	return len(ids) == 0
 }

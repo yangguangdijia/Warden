@@ -58,6 +58,7 @@ const usage = `用法: warden <命令> [参数]
   user disable|enable -username u  禁用/启用账号（禁用同时吊销会话、令牌与其发起的执行授权）
   token -username u [-name n] [-days 90]     为 MCP/自动化客户端签发 API 令牌
   model-config reencrypt           用 WARDEN_MODEL_CONFIG_KEY 加密数据库中明文保存的模型 API Key
+  release-evidence inspect         只读解释已提供的合成评测结果，不启用版本
   connection add -name n -kind k8s|prometheus|git|xingshu -endpoint URL [-secret-env VAR] [-config '{...}']
 `
 
@@ -111,6 +112,8 @@ func main() {
 		err = runConnection(ctx, os.Args[2:])
 	case "model-config":
 		err = runModelConfig(ctx, os.Args[2:], os.Stdout)
+	case "release-evidence":
+		err = runReleaseEvidence(os.Args[2:], os.Stdout)
 	default:
 		fmt.Print(usage)
 		os.Exit(2)

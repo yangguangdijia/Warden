@@ -214,6 +214,9 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		if errors.Is(err, modelgw.ErrConfigKeyRequired) || errors.Is(err, modelgw.ErrConfigKeyInvalid) || errors.Is(err, modelgw.ErrConfigKeyMissing) {
 			return httpx.Errf(http.StatusConflict, "model_config_key_required", "服务端未正确配置 WARDEN_MODEL_CONFIG_KEY，拒绝以明文保存模型 API Key；请管理员配置 base64 编码的 32 字节密钥后重试")
 		}
+		if releaseDenial(err) != nil {
+			return err
+		}
 		if err != nil {
 			return httpx.Errf(http.StatusInternalServerError, "internal", "保存模型配置失败")
 		}

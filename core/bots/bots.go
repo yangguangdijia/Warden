@@ -424,6 +424,9 @@ func (s *Service) createBot(ctx context.Context, tx pgx.Tx, appID string, approv
 	if err != nil {
 		return "", err
 	}
+	if err := requireVersionRelease(ctx, tx, "application:"+appID, 1, nil, c, draft.Prompt, "system:core"); err != nil {
+		return "", err
+	}
 	display := orStr(form.DisplayName, form.Name)
 	var botID string
 	exp, _ := time.Parse("2006-01-02", c.Spec.Expires)
@@ -588,13 +591,26 @@ func (s *Service) Rollback(ctx context.Context, u *User, botID string, version i
 // activateVersion never transfers earned autonomy to a different executable version.
 // The caller locks the bot before changing version rows.
 func activateVersion(ctx context.Context, tx pgx.Tx, id string, oldVersion, version, trust int, actor string) error {
-	var yaml string
-	if err := tx.QueryRow(ctx, `SELECT c.yaml FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, id, version).Scan(&yaml); err != nil {
+	var yaml, prompt string
+	if err := tx.QueryRow(ctx, `SELECT c.yaml,v.prompt FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, id, version).Scan(&yaml, &prompt); err != nil {
 		return err
 	}
 	c, err := charter.Parse(yaml)
 	if err != nil {
 		return err
+	}
+	if oldVersion != version {
+		var oldYAML string
+		if err := tx.QueryRow(ctx, `SELECT c.yaml FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, id, oldVersion).Scan(&oldYAML); err != nil {
+			return err
+		}
+		previous, err := charter.Parse(oldYAML)
+		if err != nil {
+			return err
+		}
+		if err := requireVersionRelease(ctx, tx, "bot:"+id, version, previous, c, prompt, actor); err != nil {
+			return err
+		}
 	}
 	limit, err := charter.Level(c.Spec.Autonomy.MaxLevel)
 	if err != nil {
