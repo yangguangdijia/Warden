@@ -142,7 +142,7 @@ func modelGovernanceRoutes(m *http.ServeMux, store modelGovernanceStore) {
 		views := make([]map[string]any, 0, len(providers))
 		for _, p := range providers {
 			view := map[string]any{}
-			for _, key := range []string{"name", "model", "tier", "priceIn", "priceOut", "rpm", "hasApiKey", "protocol", "apiVersion", "deployment", "headers", "roles"} {
+			for _, key := range []string{"name", "model", "tier", "priceIn", "priceOut", "rpm", "hasApiKey", "protocol", "apiVersion", "deployment", "headers", "roles", "network"} {
 				if v, exists := p[key]; exists {
 					view[key] = v
 				}

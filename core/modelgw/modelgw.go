@@ -39,6 +39,7 @@ type Provider struct {
 	Deployment string            `json:"deployment,omitempty"` // azure deployment name (required for azure)
 	Headers    map[string]string `json:"headers,omitempty"`    // extra non-credential request headers
 	Roles      []ModelRole       `json:"roles,omitempty"`      // array order of providers defines each role's primary/backups
+	Network    string            `json:"network,omitempty"`    // private requires explicit approval and a private literal address
 }
 
 // Message is a chat message.
@@ -51,7 +52,8 @@ type Message struct {
 type Request struct {
 	BotID, TaskID, Purpose, Tier string
 	Role                         ModelRole
-	BudgetCNY                    float64 // monthly budget for the Bot (0 = unlimited)
+	DataClass                    DataClass // server-derived; never populate from a customer payload
+	BudgetCNY                    float64   // monthly budget for the Bot (0 = unlimited)
 	Messages                     []Message
 	JSON                         bool
 	MaxTokens                    int
@@ -75,19 +77,20 @@ var ErrBudget = errors.New("模型预算已用尽")
 
 // Gateway routes requests.
 type Gateway struct {
-	pool      *pgxpool.Pool
-	providers []Provider
-	version   string
-	configMu  sync.RWMutex
-	http      *http.Client
-	mu        sync.Mutex
-	cache     map[string]Response
-	window    map[string][]time.Time
+	pool        *pgxpool.Pool
+	providers   []Provider
+	version     string
+	configMu    sync.RWMutex
+	http        *http.Client
+	privateHTTP *http.Client
+	mu          sync.Mutex
+	cache       map[string]Response
+	window      map[string][]time.Time
 }
 
 // New creates a gateway; with no providers it runs in offline (deterministic) mode.
 func New(pool *pgxpool.Pool, providers []Provider) *Gateway {
-	return &Gateway{pool: pool, providers: append([]Provider(nil), providers...), version: initialVersion(providers), http: newHTTPClient(120 * time.Second),
+	return &Gateway{pool: pool, providers: append([]Provider(nil), providers...), version: initialVersion(providers), http: newHTTPClient(120 * time.Second), privateHTTP: privateHTTPClient(120 * time.Second),
 		cache: map[string]Response{}, window: map[string][]time.Time{}}
 }
 
@@ -117,6 +120,9 @@ func ParseProviders(s string) ([]Provider, error) {
 	if err := validateRoles(ps); err != nil {
 		return nil, err
 	}
+	if err := validateNetworks(ps); err != nil {
+		return nil, err
+	}
 	return ps, nil
 }
 
@@ -142,7 +148,7 @@ func publicProviders(providers []Provider) []map[string]any {
 			headers[k] = v
 		}
 		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM, "hasApiKey": p.APIKey != "",
-			"protocol": p.ProtocolName(), "apiVersion": p.APIVersion, "deployment": p.Deployment, "headers": headers, "roles": append([]ModelRole(nil), p.Roles...)})
+			"protocol": p.ProtocolName(), "apiVersion": p.APIVersion, "deployment": p.Deployment, "headers": headers, "roles": append([]ModelRole(nil), p.Roles...), "network": p.Network})
 	}
 	if len(providers) == 0 {
 		out = append(out, map[string]any{"name": "offline", "model": "warden-offline", "tier": "all", "baseURL": "", "priceIn": 0, "priceOut": 0})
@@ -238,6 +244,10 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 	if err != nil {
 		return nil, err
 	}
+	class, err := dataClass(req)
+	if err != nil {
+		return nil, err
+	}
 	snapshot, err := g.snapshot(ctx, req.TaskID)
 	if err != nil {
 		return nil, err
@@ -260,7 +270,14 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 		return nil, ErrBudget
 	}
 	enabled := state != budgetUnlimited
-	providers, degraded, err := prioritizeBudget(req, role, roleProviders(snapshot.Providers, req.Tier, role), state == budgetLow)
+	eligible := roleProviders(snapshot.Providers, req.Tier, role)
+	if class == DataInternal {
+		eligible = privateProviders(eligible)
+		if len(eligible) == 0 {
+			return nil, ErrModelEgress
+		}
+	}
+	providers, degraded, err := prioritizeBudget(req, role, eligible, state == budgetLow)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +292,12 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 				return nil, err
 			}
 		}
-		cacheInput, _ := json.Marshal([]any{snapshot.Version, req.BotID, role, req.Tier, p.Name, degraded, req.JSON, req.MaxTokens, req.Messages})
+		if class == DataInternal || p.Network == NetworkPrivate {
+			if err := g.authorizePrivate(ctx, p, role); err != nil {
+				return nil, err
+			}
+		}
+		cacheInput, _ := json.Marshal([]any{snapshot.Version, req.BotID, req.TaskID, class, role, req.Tier, p.Name, degraded, req.JSON, req.MaxTokens, req.Messages})
 		key := ids.SHA256(string(cacheInput))
 		g.mu.Lock()
 		cached, hit := g.cache[key]
@@ -307,6 +329,17 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 				return nil, fmt.Errorf("reserve budget: %w", err)
 			}
 		}
+		if p.Network == NetworkPrivate {
+			if err := g.authorizePrivate(attemptCtx, p, role); err != nil {
+				cancel()
+				if enabled {
+					if releaseErr := g.releaseFailedAttempt(reservationID); releaseErr != nil {
+						return nil, fmt.Errorf("%w: release budget: %v", err, releaseErr)
+					}
+				}
+				return nil, err
+			}
+		}
 		start := time.Now()
 		// A reservation covers retries only if unsuccessful 429/5xx attempts are not billed by the provider.
 		r, callErr := g.call(attemptCtx, p, req)
@@ -314,10 +347,7 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 		latency := time.Since(start)
 		if callErr != nil {
 			if enabled {
-				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-				err = g.ReleaseBudget(cleanupCtx, reservationID)
-				cleanupCancel()
-				if err != nil {
+				if err := g.releaseFailedAttempt(reservationID); err != nil {
 					return nil, fmt.Errorf("模型失败（%s），释放预算失败: %w", failureClass(callErr), err)
 				}
 			}
@@ -367,7 +397,16 @@ func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) 
 	return nil, errors.New("没有配置适用于该角色的模型")
 }
 
+func (g *Gateway) releaseFailedAttempt(id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return g.ReleaseBudget(ctx, id)
+}
+
 func (g *Gateway) call(ctx context.Context, p Provider, req Request) (*Response, error) {
+	if p.Network == NetworkPrivate {
+		return callProvider(ctx, g.privateHTTP, p, req, 1)
+	}
 	return callProvider(ctx, g.http, p, req, 2)
 }
 

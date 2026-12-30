@@ -66,6 +66,9 @@ func validateProviders(ps []Provider) ([]Provider, error) {
 	if err := validateRoles(out); err != nil {
 		return nil, err
 	}
+	if err := validateNetworks(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
