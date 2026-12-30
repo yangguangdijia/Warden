@@ -154,6 +154,10 @@ func (h *Harness) finalize(ctx context.Context, t *task, steps []Step, failure s
 		var err error
 		if r, conf, err = h.modelReport(ctx, t); err != nil {
 			r, conf = h.offlineReport(t), 0.5
+			var modelErr *modelgw.CompletionError
+			if failure == "" && errors.As(err, &modelErr) {
+				failure = "模型报告已停止: " + err.Error()
+			}
 		}
 	} else {
 		r = h.offlineReport(t)

@@ -544,6 +544,10 @@ func send(ctx context.Context, client *http.Client, p Provider, method, endpoint
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		var timeout interface{ Timeout() bool }
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, errors.New("provider transport error")
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -557,7 +561,7 @@ func send(ctx context.Context, client *http.Client, p Provider, method, endpoint
 	return data, nil
 }
 
-// callProvider sends a chat request, retrying once on 429/5xx/transport errors when attempts > 1.
+// callProvider retries only known retryable failures, not ambiguous transport outcomes.
 func callProvider(ctx context.Context, client *http.Client, p Provider, req Request, attempts int) (*Response, error) {
 	b, err := json.Marshal(chatBody(p, req))
 	if err != nil {
@@ -574,11 +578,7 @@ func callProvider(ctx context.Context, client *http.Client, p Provider, req Requ
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			var pe *ProviderError
-			if errors.As(err, &pe) && pe.Status != 429 && pe.Status < 500 {
-				return nil, err
-			}
-			if !errors.As(err, &pe) && err.Error() != "provider transport error" {
+			if !canFailover(failureClass(err)) {
 				return nil, err
 			}
 			lastErr = err
@@ -617,13 +617,20 @@ type TestResult struct {
 // TestTimeout bounds TestProvider and ListModels.
 const TestTimeout = 15 * time.Second
 
+func probeClient(p Provider) *http.Client {
+	if p.Network == NetworkPrivate {
+		return privateHTTPClient(TestTimeout)
+	}
+	return newHTTPClient(TestTimeout)
+}
+
 // TestProvider sends one very short chat request (single attempt, 15s timeout).
 func TestProvider(ctx context.Context, p Provider) TestResult {
 	res := TestResult{Protocol: p.ProtocolName(), Model: p.Model}
 	ctx, cancel := context.WithTimeout(ctx, TestTimeout)
 	defer cancel()
 	start := time.Now()
-	r, err := callProvider(ctx, newHTTPClient(TestTimeout), p, Request{MaxTokens: 16, Messages: []Message{{Role: "user", Content: "ping, reply with: ok"}}}, 1)
+	r, err := callProvider(ctx, probeClient(p), p, Request{MaxTokens: 16, Messages: []Message{{Role: "user", Content: "ping, reply with: ok"}}}, 1)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -647,7 +654,7 @@ func TestProvider(ctx context.Context, p Provider) TestResult {
 func ListModels(ctx context.Context, p Provider) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, TestTimeout)
 	defer cancel()
-	data, err := send(ctx, newHTTPClient(TestTimeout), p, http.MethodGet, listEndpoint(p), nil)
+	data, err := send(ctx, probeClient(p), p, http.MethodGet, listEndpoint(p), nil)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errors.New("请求超时（15 秒）")
