@@ -3,6 +3,7 @@ package roles
 import (
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 const TemplateSchema = "warden.role-template/v2"
 
 var templateID = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`)
+var templateVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 var exactTool = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+)+$`)
 var resourceID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 var previewTools = []string{"k8s.read.pods", "k8s.read.deployments", "k8s.read.events"}
@@ -102,11 +104,24 @@ func (t Template) BindParams(input map[string]string, trigger string) error {
 
 func (t Template) ValidatePreview() error {
 	r := t.Role
-	if t.SchemaVersion != TemplateSchema || !templateID.MatchString(r.Name) || r.Version == "" || r.Title == "" || len(r.Playbook) == 0 ||
+	if t.SchemaVersion != TemplateSchema || !templateID.MatchString(r.Name) || (len(r.Version) > 32 || !templateVersion.MatchString(r.Version)) || r.Title == "" || len(r.Playbook) == 0 ||
 		t.Risk.MaxRisk != policy.RiskRead || t.Risk.AllowChange || t.Risk.HumanBoundary == "" || len(r.Capabilities.Change) > 0 || len(r.AutoApprove) > 0 || r.Sandbox.MaxLevel != "S0" || len(r.DelegateWhen) > 0 {
 		return errors.New("模板不符合只读预览契约")
 	}
+	for _, amount := range []float64{r.Budget.MonthlyTokensCNY, r.Budget.MaxMonthlyTokensCNY, r.Budget.SandboxHours, r.Budget.MaxSandboxHours} {
+		if math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
+			return errors.New("模板预算无效")
+		}
+	}
+	if r.Budget.MonthlyTokensCNY > r.Budget.MaxMonthlyTokensCNY || r.Budget.SandboxHours != 0 || r.Budget.MaxSandboxHours != 0 {
+		return errors.New("模板预算超出只读预览边界")
+	}
+	tools := map[string]bool{}
 	for _, tool := range r.Capabilities.Readonly {
+		if tools[tool] {
+			return errors.New("模板工具重复")
+		}
+		tools[tool] = true
 		if _, denied := policy.RedLine(policy.Tool{Name: tool, Risk: policy.RiskChange}); denied {
 			return errors.New("模板命中工具红线")
 		}

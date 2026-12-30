@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 
@@ -18,6 +22,8 @@ func (s *Server) roleTemplateRoutes(m *http.ServeMux) {
 		return ok(w, map[string]any{"templates": roles.PreviewTemplates(), "mode": "preview_only"})
 	}))
 	m.Handle("POST /api/role-templates/{name}/preview", h(s.previewRoleTemplate))
+	m.Handle("POST /api/role-templates/bundles/verify", h(s.verifyRoleTemplate))
+	m.Handle("POST /api/role-templates/{name}/compare", h(s.compareRoleTemplate))
 }
 
 type roleTemplateInput struct {
@@ -30,8 +36,12 @@ type roleTemplateInput struct {
 
 func (s *Server) previewRoleTemplate(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 	var in roleTemplateInput
-	if err := httpx.Decode(r, 16<<10, &in); err != nil {
+	body, err := httpx.ReadBody(w, r, 16<<10)
+	if err != nil {
 		return err
+	}
+	if err := roles.DecodeTemplateJSON(body, &in); err != nil {
+		return httpx.Errf(http.StatusBadRequest, "invalid_template_params", "预览请求格式无效")
 	}
 	all := roles.PreviewTemplates()
 	i := slices.IndexFunc(all, func(t roles.Template) bool { return t.Role.Name == r.PathValue("name") })
@@ -59,7 +69,13 @@ func (s *Server) previewRoleTemplate(w http.ResponseWriter, r *http.Request, u *
 	if err != nil {
 		return err
 	}
-	expected := t.Params[slices.IndexFunc(t.Params, func(p roles.Parameter) bool { return p.Name == "resource" })].ResourceKind
+	expected := ""
+	for _, p := range t.Params {
+		if p.Name == "resource" && p.Type == "resource" {
+			expected = p.ResourceKind
+			break
+		}
+	}
 	if resource.Status != "confirmed" || resource.Type != expected || resource.Target == nil {
 		return httpx.Errf(http.StatusConflict, "template_resource_unavailable", "模板需要已确认且可限定范围的相应类型资源")
 	}
@@ -100,4 +116,92 @@ func (s *Server) previewRoleTemplate(w http.ResponseWriter, r *http.Request, u *
 		return httpx.Errf(http.StatusBadRequest, "invalid_template_charter", "%v", err)
 	}
 	return ok(w, map[string]any{"mode": "preview_only", "derivedFrom": subject, "charterYaml": c.YAML(), "resourceId": resource.ID, "trigger": in.Trigger, "selectedMode": in.Params["mode"], "activatable": false, "status": "requires_release_and_approval", "shadow": "not_started"})
+}
+
+func templateKeys() (map[string]ed25519.PublicKey, error) {
+	var configured map[string]string
+	raw := os.Getenv("WARDEN_TEMPLATE_TRUSTED_KEYS")
+	if len(raw) > 16<<10 || roles.DecodeTemplateJSON([]byte(raw), &configured) != nil || len(configured) == 0 || len(configured) > 64 {
+		return nil, httpx.Errf(http.StatusConflict, "template_keys_unavailable", "未配置有效的岗位模板验证公钥")
+	}
+	keys := make(map[string]ed25519.PublicKey, len(configured))
+	for id, encoded := range configured {
+		b, err := base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(b) != ed25519.PublicKeySize {
+			return nil, httpx.Errf(http.StatusConflict, "template_keys_unavailable", "未配置有效的岗位模板验证公钥")
+		}
+		keys[id] = ed25519.PublicKey(b)
+	}
+	return keys, nil
+}
+
+func readRoleBundle(w http.ResponseWriter, r *http.Request, u *bots.User) (roles.VerifiedTemplate, error) {
+	if !u.Has("admin") && !u.Has("security") {
+		return roles.VerifiedTemplate{}, httpx.Errf(http.StatusForbidden, "forbidden", "需要管理员或安全角色")
+	}
+	keys, err := templateKeys()
+	if err != nil {
+		return roles.VerifiedTemplate{}, err
+	}
+	body, err := httpx.ReadBody(w, r, roles.MaxTemplateBundle)
+	if err != nil {
+		return roles.VerifiedTemplate{}, err
+	}
+	bundle, err := roles.VerifyTemplateBundle(bytes.NewReader(body), keys)
+	if err != nil {
+		return roles.VerifiedTemplate{}, httpx.Errf(http.StatusBadRequest, "template_bundle_rejected", "%v", err)
+	}
+	return bundle, nil
+}
+
+func (s *Server) verifyRoleTemplate(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+	bundle, err := readRoleBundle(w, r, u)
+	if err != nil {
+		return err
+	}
+	t := bundle.Template
+	subject, err := releasegate.Bind(releasegate.Template, t.Role.Name, t.Role.Version, t)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"mode": "verification_only", "manifest": bundle.Manifest, "subject": subject, "activatable": false})
+}
+
+func (s *Server) compareRoleTemplate(w http.ResponseWriter, r *http.Request, u *bots.User) error {
+	bundle, err := readRoleBundle(w, r, u)
+	if err != nil {
+		return err
+	}
+	all := roles.PreviewTemplates()
+	i := slices.IndexFunc(all, func(t roles.Template) bool { return t.Role.Name == r.PathValue("name") })
+	if i < 0 {
+		return httpx.Errf(http.StatusNotFound, "template_not_found", "岗位模板不存在")
+	}
+	from, to := all[i], bundle.Template
+	diff, err := roles.DiffTemplates(from, to)
+	if err != nil {
+		return httpx.Errf(http.StatusConflict, "template_diff_rejected", "%v", err)
+	}
+	var current any
+	if id := r.URL.Query().Get("bot"); id != "" {
+		ctx := r.Context()
+		b, err := s.bots.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := s.canSeeBot(ctx, u, b.ID); err != nil {
+			return err
+		}
+		if b.Role != from.Role.Name {
+			return httpx.Errf(http.StatusConflict, "template_role_mismatch", "Bot 岗位与模板不匹配")
+		}
+		period, err := shadowStatus(ctx, s.pool, b.ID)
+		if err != nil {
+			return err
+		}
+		if period != nil {
+			current = period
+		}
+	}
+	return ok(w, map[string]any{"mode": "preview_only", "from": from.Role.Version, "to": to.Role.Version, "diff": diff, "currentShadow": current, "candidateShadow": "not_started", "activatable": false})
 }

@@ -224,6 +224,10 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 拓扑页点选节点查看详情、关系和变化记录，可调整邻居层数，按名称高亮，滚轮缩放、拖动平移。
 
+## 岗位模板预览
+
+值班、巡检、发布和 DBA 四岗位提供类型化参数和只收窄的 Charter 草稿。管理员和安全角色可验证受信签名包、比较候选版本和查看已有影子状态。预览不安装、调度或启用模板，不调用工具或外部模型；DBA 仅生成无工具提案。详见[岗位模板预览契约](docs/role-template-preview.md)。
+
 ## 版本启用门禁
 
 新模板、Bot 的 Charter 与提示词版本，以及模型路由配置变更，启用前需要匹配的合成评测记录。门禁只读取由运维方配置的 `WARDEN_RELEASE_EVIDENCE_FILE`，不运行评测、不调用模型，也不代替现有的人审和执行授权。`warden release-evidence inspect` 只解释已有记录，不激活候选版本。详见[合成评测与启用契约](docs/release-evidence.md)。
