@@ -102,22 +102,6 @@ func (g *Gateway) ReserveBudget(ctx context.Context, r BudgetReservation, fallba
 	return tx.Commit(ctx)
 }
 
-// budgetEnabled checks for a managed limit when the request supplies no fallback.
-func (g *Gateway) budgetEnabled(ctx context.Context, req Request) (bool, error) {
-	if req.BotID == "" {
-		return false, nil
-	}
-	if req.BudgetCNY > 0 {
-		return true, nil
-	}
-	if g.pool == nil {
-		return false, errors.New("budget database unavailable")
-	}
-	var exists bool
-	err := g.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM model_budgets WHERE bot_id=$1::uuid AND month=date_trunc('month',now())::date)`, req.BotID).Scan(&exists)
-	return exists, err
-}
-
 // lockReservation always acquires the bot lock before the budget and reservation locks.
 func lockReservation(ctx context.Context, tx pgx.Tx, id string) (string, time.Time, string, int64, *int64, error) {
 	bot, month, status, _, amount, actual, err := lockReservationReason(ctx, tx, id)

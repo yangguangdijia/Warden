@@ -544,6 +544,10 @@ func send(ctx context.Context, client *http.Client, p Provider, method, endpoint
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		var timeout interface{ Timeout() bool }
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, errors.New("provider transport error")
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -557,7 +561,7 @@ func send(ctx context.Context, client *http.Client, p Provider, method, endpoint
 	return data, nil
 }
 
-// callProvider sends a chat request, retrying once on 429/5xx/transport errors when attempts > 1.
+// callProvider retries only known retryable failures, not ambiguous transport outcomes.
 func callProvider(ctx context.Context, client *http.Client, p Provider, req Request, attempts int) (*Response, error) {
 	b, err := json.Marshal(chatBody(p, req))
 	if err != nil {
@@ -574,11 +578,7 @@ func callProvider(ctx context.Context, client *http.Client, p Provider, req Requ
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			var pe *ProviderError
-			if errors.As(err, &pe) && pe.Status != 429 && pe.Status < 500 {
-				return nil, err
-			}
-			if !errors.As(err, &pe) && err.Error() != "provider transport error" {
+			if !canFailover(failureClass(err)) {
 				return nil, err
 			}
 			lastErr = err

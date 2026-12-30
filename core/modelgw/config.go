@@ -63,6 +63,9 @@ func validateProviders(ps []Provider) ([]Provider, error) {
 			return nil, fmt.Errorf("provider %d: invalid price or rpm", i)
 		}
 	}
+	if err := validateRoles(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

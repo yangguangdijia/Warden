@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/yangguangdijia/warden/internal/db"
 	"github.com/yangguangdijia/warden/internal/ids"
 )
 
@@ -37,6 +38,7 @@ type Provider struct {
 	APIVersion string            `json:"apiVersion,omitempty"` // azure: api-version (required); anthropic: anthropic-version override
 	Deployment string            `json:"deployment,omitempty"` // azure deployment name (required for azure)
 	Headers    map[string]string `json:"headers,omitempty"`    // extra non-credential request headers
+	Roles      []ModelRole       `json:"roles,omitempty"`      // array order of providers defines each role's primary/backups
 }
 
 // Message is a chat message.
@@ -48,6 +50,7 @@ type Message struct {
 // Request to the gateway.
 type Request struct {
 	BotID, TaskID, Purpose, Tier string
+	Role                         ModelRole
 	BudgetCNY                    float64 // monthly budget for the Bot (0 = unlimited)
 	Messages                     []Message
 	JSON                         bool
@@ -111,6 +114,9 @@ func ParseProviders(s string) ([]Provider, error) {
 			ps[i].Name = p.Model
 		}
 	}
+	if err := validateRoles(ps); err != nil {
+		return nil, err
+	}
 	return ps, nil
 }
 
@@ -136,7 +142,7 @@ func publicProviders(providers []Provider) []map[string]any {
 			headers[k] = v
 		}
 		out = append(out, map[string]any{"name": p.Name, "model": p.Model, "tier": p.Tier, "baseURL": p.BaseURL, "priceIn": p.PriceIn, "priceOut": p.PriceOut, "rpm": p.RPM, "hasApiKey": p.APIKey != "",
-			"protocol": p.ProtocolName(), "apiVersion": p.APIVersion, "deployment": p.Deployment, "headers": headers})
+			"protocol": p.ProtocolName(), "apiVersion": p.APIVersion, "deployment": p.Deployment, "headers": headers, "roles": append([]ModelRole(nil), p.Roles...)})
 	}
 	if len(providers) == 0 {
 		out = append(out, map[string]any{"name": "offline", "model": "warden-offline", "tier": "all", "baseURL": "", "priceIn": 0, "priceOut": 0})
@@ -220,6 +226,18 @@ func (g *Gateway) record(ctx context.Context, req Request, r Response, ok bool, 
 
 // Complete sends the request to the best available provider for its tier.
 func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) {
+	r, err := g.complete(ctx, req)
+	if err != nil {
+		return nil, &CompletionError{cause: err}
+	}
+	return r, nil
+}
+
+func (g *Gateway) complete(ctx context.Context, req Request) (*Response, error) {
+	role, err := requestRole(req)
+	if err != nil {
+		return nil, err
+	}
 	snapshot, err := g.snapshot(ctx, req.TaskID)
 	if err != nil {
 		return nil, err
@@ -230,27 +248,48 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 	if req.MaxTokens <= 0 {
 		req.MaxTokens = defaultBudgetMaxTokens
 	}
-	cacheInput, _ := json.Marshal([]any{snapshot.Version, req.Tier, req.JSON, req.MaxTokens, req.Messages})
-	key := ids.SHA256(string(cacheInput))
-	g.mu.Lock()
-	if r, ok := g.cache[key]; ok {
-		g.mu.Unlock()
-		r.Cached = true
-		if err := g.record(ctx, req, r, true, 0, 0); err != nil {
-			return nil, fmt.Errorf("record cached usage: %w", err)
-		}
-		return &r, nil
+	var q db.Querier
+	if g.pool != nil {
+		q = g.pool
 	}
-	g.mu.Unlock()
-	enabled, err := g.budgetEnabled(ctx, req)
+	state, err := budgetStatus(ctx, q, req.BotID, req.BudgetCNY)
 	if err != nil {
 		return nil, fmt.Errorf("check budget: %w", err)
 	}
-	var errs []string
-	var budgetDenied bool
-	for _, p := range candidates(snapshot.Providers, req.Tier) {
+	if state == budgetExhausted {
+		return nil, ErrBudget
+	}
+	enabled := state != budgetUnlimited
+	providers, degraded, err := prioritizeBudget(req, role, roleProviders(snapshot.Providers, req.Tier, role), state == budgetLow)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	var previous, reason string
+	for i, p := range providers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			if err := g.recordFailover(ctx, req, role, previous, p.Name, reason, i); err != nil {
+				return nil, err
+			}
+		}
+		cacheInput, _ := json.Marshal([]any{snapshot.Version, req.BotID, role, req.Tier, p.Name, degraded, req.JSON, req.MaxTokens, req.Messages})
+		key := ids.SHA256(string(cacheInput))
+		g.mu.Lock()
+		cached, hit := g.cache[key]
+		g.mu.Unlock()
+		if hit {
+			cached.Cached = true
+			if err := g.record(ctx, req, cached, true, 0, 0); err != nil {
+				return nil, fmt.Errorf("record cached usage: %w", err)
+			}
+			return &cached, nil
+		}
 		if !g.allow(p) {
-			errs = append(errs, p.Name+": 限流")
+			lastErr = &ProviderError{Status: http.StatusTooManyRequests}
+			previous, reason = p.Name, failureClass(lastErr)
 			continue
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
@@ -263,12 +302,6 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 			}
 			reservationID = ids.UUID()
 			err = g.ReserveBudget(attemptCtx, BudgetReservation{ID: reservationID, BotID: req.BotID, TaskID: req.TaskID, AmountMicro: amount}, req.BudgetCNY)
-			if errors.Is(err, ErrBudget) {
-				cancel()
-				budgetDenied = true
-				errs = append(errs, p.Name+": budget exhausted")
-				continue
-			}
 			if err != nil {
 				cancel()
 				return nil, fmt.Errorf("reserve budget: %w", err)
@@ -285,7 +318,7 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 				err = g.ReleaseBudget(cleanupCtx, reservationID)
 				cleanupCancel()
 				if err != nil {
-					return nil, fmt.Errorf("provider failed (%v); release budget: %w", callErr, err)
+					return nil, fmt.Errorf("模型失败（%s），释放预算失败: %w", failureClass(callErr), err)
 				}
 			}
 			if err := g.record(context.WithoutCancel(ctx), req, Response{Provider: p.Name, Model: p.Model, Tier: p.Tier}, false, latency, 0); err != nil {
@@ -294,7 +327,12 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			errs = append(errs, p.Name+": "+callErr.Error())
+			class := failureClass(callErr)
+			if !canFailover(class) {
+				return nil, fmt.Errorf("模型请求失败（%s）", class)
+			}
+			lastErr = fmt.Errorf("模型请求失败（%s）", class)
+			previous, reason = p.Name, class
 			continue
 		}
 		if r.TokensIn == 0 && r.TokensOut == 0 {
@@ -323,10 +361,10 @@ func (g *Gateway) Complete(ctx context.Context, req Request) (*Response, error) 
 		g.mu.Unlock()
 		return r, nil
 	}
-	if budgetDenied {
-		return nil, fmt.Errorf("%w: %s", ErrBudget, strings.Join(errs, "; "))
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	return nil, fmt.Errorf("所有模型均不可用: %s", strings.Join(errs, "; "))
+	return nil, errors.New("没有配置适用于该角色的模型")
 }
 
 func (g *Gateway) call(ctx context.Context, p Provider, req Request) (*Response, error) {

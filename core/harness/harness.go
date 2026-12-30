@@ -362,7 +362,12 @@ func (h *Harness) process(ctx context.Context, id string) {
 	}
 	if !t.HasPlan {
 		if err := h.plan(ctx, t); err != nil {
-			h.setStatus(ctx, t, "failed", "规划失败: "+err.Error())
+			var modelErr *modelgw.CompletionError
+			if errors.As(err, &modelErr) {
+				h.setStatus(ctx, t, "needs_human", "模型规划已停止: "+err.Error())
+			} else {
+				h.setStatus(ctx, t, "failed", "规划失败: "+err.Error())
+			}
 			return
 		}
 	}
@@ -389,6 +394,13 @@ func (h *Harness) process(ctx context.Context, id string) {
 			h.setStatus(ctx, t, "stopped", "执行授权校验未通过: "+reason)
 			return
 		}
+		// Resume an already-issued operation before pausing for the next step.
+		if s.Status != "waiting" && s.Status != "busy" {
+			if err := modelgw.BudgetAvailable(ctx, h.pool, t.BotID, t.Charter.Spec.Budget.MonthlyTokensCNY); err != nil {
+				h.setStatus(ctx, t, "needs_human", "模型预算不可用，未启动下一步骤")
+				return
+			}
+		}
 		outcome := h.runStep(ctx, t, s)
 		h.saveStep(ctx, t.ID, s)
 		h.saveNotes(ctx, t)
@@ -400,6 +412,9 @@ func (h *Harness) process(ctx context.Context, id string) {
 			return
 		case "waiting":
 			h.setStatus(ctx, t, "waiting_approval", "")
+			return
+		case "model_blocked":
+			h.setStatus(ctx, t, "needs_human", "模型请求已停止，未继续执行本步骤")
 			return
 		case "failed":
 			h.finalize(ctx, t, steps, fmt.Sprintf("步骤「%s」未通过判据", s.Title))
@@ -540,6 +555,10 @@ func (h *Harness) plan(ctx context.Context, t *task) error {
 		if s, err := h.modelPlan(ctx, t); err == nil {
 			steps, source = s, "model"
 		} else {
+			var modelErr *modelgw.CompletionError
+			if errors.As(err, &modelErr) {
+				return err
+			}
 			Event(ctx, h.pool, t.ID, "plan.fallback", nil, map[string]any{"error": err.Error()})
 		}
 	} else {
@@ -793,7 +812,12 @@ func (h *Harness) runStep(ctx context.Context, t *task, s *Step) string {
 			var err error
 			calls, err = h.modelStep(ctx, t, s, feedback, tier)
 			if err != nil {
-				s.Entries = append(s.Entries, Entry{Kind: "feedback", Text: "模型输出无效: " + err.Error()})
+				s.Entries = append(s.Entries, Entry{Kind: "feedback", Text: "模型请求或输出无效: " + err.Error()})
+				var modelErr *modelgw.CompletionError
+				if errors.As(err, &modelErr) {
+					s.Status = "pending"
+					return "model_blocked"
+				}
 				feedback = err.Error()
 				if s.Attempts >= 2 {
 					tier = "large"

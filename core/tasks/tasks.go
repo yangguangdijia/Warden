@@ -15,6 +15,7 @@ import (
 
 	"github.com/yangguangdijia/warden/core/charter"
 	"github.com/yangguangdijia/warden/core/grants"
+	"github.com/yangguangdijia/warden/core/modelgw"
 	"github.com/yangguangdijia/warden/internal/audit"
 	"github.com/yangguangdijia/warden/internal/httpx"
 	"github.com/yangguangdijia/warden/internal/ids"
@@ -152,6 +153,16 @@ func Insert(ctx context.Context, tx pgx.Tx, s Spec) (string, error) {
 	version := s.BotVersion
 	if version == 0 {
 		version = current
+	}
+	var modelLimit float64
+	if err := tx.QueryRow(ctx, `SELECT coalesce((c.spec->'budget'->>'monthlyTokensCNY')::float8,0) FROM bot_versions v JOIN charters c ON c.id=v.charter_id WHERE v.bot_id=$1 AND v.version=$2`, s.BotID, version).Scan(&modelLimit); err != nil {
+		return "", err
+	}
+	if err := modelgw.BudgetAvailable(ctx, tx, s.BotID, modelLimit); err != nil {
+		if errors.Is(err, modelgw.ErrBudget) {
+			return "", httpx.Errf(http.StatusConflict, "model_budget_exhausted", "模型预算已用尽，暂不能创建任务")
+		}
+		return "", err
 	}
 	// Claim the grant for the new task in one statement: the conditional UPDATE locks the
 	// grant row and binds it, so two concurrent inserts can never both pass a pre-check.
