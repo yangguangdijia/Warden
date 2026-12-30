@@ -182,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	s.userRoutes(api)
 	s.ssoAdminRoutes(api)
 	api.Handle("GET /api/overview", h(s.overview))
+	s.roleTemplateRoutes(api)
 	api.Handle("GET /api/roles", h(func(w http.ResponseWriter, r *http.Request, u *bots.User) error {
 		list, err := roles.List(r.Context(), s.pool)
 		if err != nil {
