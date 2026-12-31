@@ -70,6 +70,8 @@ wcompose exec -T broker warden connection add -name lab-prometheus -kind prometh
 
 S1 沙箱需要在专用 Linux 主机上运行 `sandboxd`：填写 `DOCKER_GID`（`stat -c %g /var/run/docker.sock`），执行 `wcompose --profile build build` 后 `wcompose up -d --wait`。sandboxd 可访问 Docker 套接字，等同宿主机权限；连接同一 Docker Engine 的所有 sandboxd 必须共享同一个 `WARDEN_SANDBOX_LOCK_PATH` 锁文件。
 
+合规复核（未发布）：仅对合成最小台账元数据裁剪，并独立复核申请人与复核人权限。可核验预先提供的 Ed25519 签名与可信的合成投影链头，单独投影已记录的授权撤销。不使用诊断包或调查证据，不签发或实际导出。
+
 体检与诊断：`warden doctor [-json] [-probe-models]` 检查数据库、迁移、审计链、Broker 密钥、Docker 套接字和模型配置，失败时返回非零。`warden support-bundle -out support.tar.gz` 生成脱敏诊断包（只记录环境变量是否设置，不含值；分享前仍应检查）。
 
 ## 架构
