@@ -148,6 +148,10 @@ Web / REST / MCP → core → 工具网关 → 凭据代理 → 目标系统
 
 `list_bots`、`match_bots`、`get_mission`、`get_task`、`list_approvals` 仅按当前用户权限观察。`dispatch_mission` 和 `delegate_task` 保留兼容名称，但始终返回 `direct_dispatch_blocked`；审批决策及命令执行不通过 MCP 暴露。协议版本由官方 SDK 协商，未启用 SSE 事件重放。依赖固定为 `github.com/modelcontextprotocol/go-sdk v1.9.1`，许可处于 MIT 向 Apache-2.0 过渡期，详见[未发布说明](docs/releases/unreleased-p1-mcp-sdk.md)。
 
+## 外部 MCP 工具元数据（离线）
+
+开发包 `core/externaltools` 只接收已注入的合成 MCP 元数据，不连接外部来源。目录项默认禁用，管理员仅能批准明确分级的只读元数据及有限目标；计划绑定版本、摘要和目录修订，元数据变更或撤销后需重新审核和绑定。合格结果只允许离线预览，不能执行工具。详见[未发布说明](docs/releases/unreleased-offline-tool-catalog.md)。
+
 ## 开发验证
 
 用 Go 1.26 运行 `go build ./...` 和 `go test ./...`。设置 `WARDEN_TEST_DATABASE_URL` 后执行数据库用例，地址必须指向支持创建 schema 的可丢弃实例。

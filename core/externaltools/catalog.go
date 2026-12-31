@@ -61,8 +61,9 @@ type property struct {
 }
 
 type record struct {
-	entry Entry
-	shape schema
+	entry    Entry
+	shape    schema
+	approval *previewApproval
 }
 
 // Catalog is a local snapshot, not a source registration or persistent approval store.
@@ -84,17 +85,20 @@ func NewCatalog(epoch string) (*Catalog, error) {
 // Replace swaps a whole injected listing after validating every row. A changed,
 // removed, or reintroduced tool gets a fresh revision and no approval.
 func (c *Catalog) Replace(f Fixture) error {
-	if !sourceID.MatchString(f.Source) || len(f.Tools) > maxTools || f.Tools == nil {
-		return errors.New("invalid synthetic tool listing")
+	if !sourceID.MatchString(f.Source) {
+		return errors.New("invalid synthetic tool source")
+	}
+	if len(f.Tools) > maxTools || f.Tools == nil {
+		return c.rejectSource(f.Source, errors.New("invalid synthetic tool listing"))
 	}
 	next := make(map[string]record, len(f.Tools))
 	for _, tool := range f.Tools {
 		r, err := normalize(f.Source, tool)
 		if err != nil {
-			return err
+			return c.rejectSource(f.Source, err)
 		}
 		if _, duplicate := next[r.entry.Name]; duplicate {
-			return errors.New("duplicate synthetic tool name")
+			return c.rejectSource(f.Source, errors.New("duplicate synthetic tool name"))
 		}
 		next[r.entry.Name] = r
 	}
@@ -110,6 +114,7 @@ func (c *Catalog) Replace(f Fixture) error {
 		}
 	}
 	if retained+len(next) > maxTools {
+		c.removeSourceLocked(f.Source)
 		return errors.New("synthetic tool catalog capacity exceeded")
 	}
 	for name, old := range c.entries {
@@ -136,6 +141,21 @@ func (c *Catalog) Replace(f Fixture) error {
 		c.entries[name] = r
 	}
 	return nil
+}
+
+func (c *Catalog) rejectSource(source string, err error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeSourceLocked(source)
+	return err
+}
+
+func (c *Catalog) removeSourceLocked(source string) {
+	for name, r := range c.entries {
+		if r.entry.Source == source {
+			delete(c.entries, name)
+		}
+	}
 }
 
 func (c *Catalog) Entries() []Entry {
@@ -165,7 +185,7 @@ func normalize(source string, t FixtureTool) (record, error) {
 	if err != nil || len(encoded) > maxSchemaBytes || parseShape(encoded, &r.shape) != nil {
 		return r, errors.New("unsupported synthetic input schema")
 	}
-	// A pristine word list is defense-in-depth; it does not infer that any other external tool is safe.
+	// Keyword matches only restrict; their absence is not a read-only classification.
 	restricted := false
 	for _, alias := range []string{name, t.Tool.Name} {
 		if _, hit := policy.RedLine(policy.Tool{Name: alias, Risk: policy.RiskChange}); hit {
