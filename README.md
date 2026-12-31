@@ -224,6 +224,10 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 拓扑页点选节点查看详情、关系和变化记录，可调整邻居层数，按名称高亮，滚轮缩放、拖动平移。
 
+## 离线环境地图预览
+
+`core/envmap` 可用预先提供的合成观察判断接入姿态，在查看人、Charter、负责人、发起人和方案范围的交集内给出一跳上下文。所有目标都只用于展示，不产生执行权。合成重扫沿用部分结果保护，差异可由受信管理员或安全人员复核；缺失不等于删除，复核回执不写地图。详见[离线环境地图契约](docs/offline-envmap.md)。
+
 ## 文档
 
 [架构](docs/architecture.md) · [安全边界](docs/security.md) · [影子期与审批前检查](docs/shadow-critic.md) · [技能](docs/skills.md) · [运行与运维](docs/operations.md) · [运行手册](deploy/RUNBOOK.md) · [设计文档](docs/design/warden-design-v2.md) · [更新日志](CHANGELOG.md)
