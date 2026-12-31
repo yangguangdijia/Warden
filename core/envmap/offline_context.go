@@ -112,6 +112,9 @@ func OfflineOneHop(snapshot OfflineSnapshot, root string, b OfflineBoundary, now
 			sources[p.Name] = p.Kind
 		}
 	}
+	if b.Plan == nil {
+		return OneHopContext{}, denied
+	}
 	effective := grants.EffectiveScope(b.Charter, b.Owner, b.Requester, b.Plan)
 	visible := map[string]ContextNode{}
 	ids := map[string]bool{}
