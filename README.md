@@ -232,6 +232,10 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 `core/knowledge` 只给出当前主体有权查看的预审合成摘要及最小出处：先授权再评分，返回前复核，授权变化不发放旧结果。敏感或未知类别不入检索，不接模型、文档连接或在线工具。详见[离线知识契约](docs/offline-knowledge.md)。
 
+## 离线访谈与复盘草稿
+
+已授权的合成缺项可生成固定访谈问题及最小引用。复盘预审摘要只生成待审草稿；由独立复核人核对当前来源、版本、范围和有效期后，才返回确认回执，不写记忆或检索库。详见[离线访谈与复盘契约](docs/offline-knowledge-review.md)。
+
 ## 文档
 
 [架构](docs/architecture.md) · [安全边界](docs/security.md) · [影子期与审批前检查](docs/shadow-critic.md) · [技能](docs/skills.md) · [运行与运维](docs/operations.md) · [运行手册](deploy/RUNBOOK.md) · [设计文档](docs/design/warden-design-v2.md) · [更新日志](CHANGELOG.md)
