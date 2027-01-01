@@ -117,6 +117,12 @@ Web / REST / Webhook / MCP
 
 通知始终发到站内；个人可在通知偏好里选择额外推送到管理员配置的渠道（通用 Webhook、企业微信群机器人、邮件）。渠道只能指向管理员白名单中的主机。Webhook 请求带 `X-Warden-Timestamp` 和 `X-Warden-Signature: sha256=<hex>`，签名为渠道密钥对 `时间戳.请求体` 的 HMAC-SHA256，接收方应校验签名并拒绝过旧的时间戳。启用飞书时，计划就绪卡片发给全部评审人。
 
+### 人工请求交接与收件核对（未合并、未发布）
+
+使用 `NewManualHandoffService` 注入当前授权来源和离线收件方，通过 `LookupLocal` 核对本地请求。`DeliverManual` 只处理已经登记的请求，先记下一次尝试，再交给收件方。查询、交接和核对都按当前投影逐项复核用途、受众与证据绑定。
+
+只有与该请求匹配的收件记录才能确认收件。结果缺失或对方未找到时，保留未知状态，仅用 `ReconcileManual` 只读核对，不再次投递。依赖请求表迁移 `028` 和交接迁移 `029`。没有网络适配、自动重试、审批或执行入口。
+
 ## 配置
 
 主要环境变量（完整示例见 [deploy/.env.example](deploy/.env.example)、[systemd 示例](deploy/systemd/warden.env.example)）：
