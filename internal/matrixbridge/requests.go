@@ -117,37 +117,47 @@ type ManualRequestReceipt struct {
 	LocalState string
 }
 
-// RecordManual stores a handoff locally, never enqueues a task or contacts Matrix.
-// Its receipt is neither acceptance by Matrix nor permission to resolve anything.
-func (s *Service) RecordManual(ctx context.Context, p Projection, request ManualRequest) (ManualRequestReceipt, error) {
+type manualPayload struct {
+	ProjectionID      string        `json:"projection_id"`
+	ProjectionVersion string        `json:"projection_version"`
+	PermissionVersion string        `json:"permission_version"`
+	ScopeID           string        `json:"scope_id"`
+	Reason            ReviewReason  `json:"reason"`
+	Evidence          []EvidenceRef `json:"evidence"`
+}
+
+func (request ManualRequest) validatedEvidence(p Projection) ([]EvidenceRef, error) {
 	switch request.Reason {
 	case UncertainEvidence, ConflictingEvidence, UnconfirmedResult:
 	default:
-		return ManualRequestReceipt{}, ErrInvalid
+		return nil, ErrInvalid
 	}
 	if !validRefs(request.ID, request.ScopeID) {
-		return ManualRequestReceipt{}, ErrInvalid
+		return nil, ErrInvalid
 	}
 	evidence, err := validatedEvidence(p, request.Evidence)
 	if err != nil {
-		return ManualRequestReceipt{}, err
+		return nil, err
 	}
 	for _, item := range evidence {
 		if item.ScopeID != request.ScopeID {
-			return ManualRequestReceipt{}, ErrInvalid
+			return nil, ErrInvalid
 		}
+	}
+	return evidence, nil
+}
+
+// RecordManual stores a handoff locally, never enqueues a task or contacts Matrix.
+// Its receipt is neither acceptance by Matrix nor permission to resolve anything.
+func (s *Service) RecordManual(ctx context.Context, p Projection, request ManualRequest) (ManualRequestReceipt, error) {
+	evidence, err := request.validatedEvidence(p)
+	if err != nil {
+		return ManualRequestReceipt{}, err
 	}
 	if err := s.authorize(ctx, p, RecordManualRequest, string(request.Reason), evidence); err != nil {
 		return ManualRequestReceipt{}, err
 	}
-	payload, err := json.Marshal(struct {
-		ProjectionID      string        `json:"projection_id"`
-		ProjectionVersion string        `json:"projection_version"`
-		PermissionVersion string        `json:"permission_version"`
-		ScopeID           string        `json:"scope_id"`
-		Reason            ReviewReason  `json:"reason"`
-		Evidence          []EvidenceRef `json:"evidence"`
-	}{p.ID, p.Version, p.PermissionVersion, request.ScopeID, request.Reason, evidence})
+	payload, err := json.Marshal(manualPayload{p.ID, p.Version, p.PermissionVersion, request.ScopeID, request.Reason, evidence})
 	if err != nil {
 		return ManualRequestReceipt{}, err
 	}
@@ -200,17 +210,24 @@ func (s *Service) authorize(ctx context.Context, p Projection, purpose Purpose, 
 		return ErrUnauthorized
 	}
 	granted, err := s.authority.AuthorizedItems(ctx, p, purpose, code, append([]EvidenceRef(nil), evidence...))
-	if err != nil || len(granted) != len(evidence) {
+	if err != nil || !sameEvidence(evidence, granted) {
 		return ErrUnauthorized
+	}
+	return nil
+}
+
+func sameEvidence(want, granted []EvidenceRef) bool {
+	if len(want) != len(granted) {
+		return false
 	}
 	set := make(map[EvidenceRef]bool, len(granted))
 	for _, item := range granted {
 		set[item] = true
 	}
-	for _, item := range evidence {
+	for _, item := range want {
 		if !set[item] {
-			return ErrUnauthorized
+			return false
 		}
 	}
-	return nil
+	return true
 }
