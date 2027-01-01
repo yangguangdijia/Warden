@@ -48,6 +48,9 @@ type OfflineProjectMemoryCandidate struct {
 	ID, Summary            string
 	// Class is established by the trusted fixture loader, not inferred from text.
 	Class string
+	// Conclusion is affirmative, negative, or none for a trusted canonical
+	// topic. This is structured metadata, not a conclusion inferred from text.
+	Conclusion string
 }
 
 // OfflineProjectMemoryBatch represents the already-prequalified synthetic
@@ -108,6 +111,7 @@ func projectOfflineMemory(q OfflineProjectMemoryQuery, revision string, batch Of
 	}
 	seen := make(map[string]bool)
 	var visible []OfflineProjectMemoryCandidate
+	var affirmative, negative bool
 	for _, row := range batch.Candidates {
 		if row.Tenant != q.Tenant || row.Project != q.Project || row.Scope != q.Scope || row.Kind != q.Kind || row.Topic != q.Topic || row.Class != "approved_synthetic_memory" {
 			continue
@@ -115,8 +119,20 @@ func projectOfflineMemory(q OfflineProjectMemoryQuery, revision string, batch Of
 		if !offlineMemoryID.MatchString(row.ID) || seen[row.ID] || len(seen) >= offlineMemoryMaxMatches || !validOfflineMemorySummary(row.Summary) {
 			return unavailable
 		}
+		switch row.Conclusion {
+		case "affirmative":
+			affirmative = true
+		case "negative":
+			negative = true
+		case "none":
+		default:
+			return unavailable
+		}
 		seen[row.ID] = true
 		visible = append(visible, row)
+	}
+	if affirmative && negative {
+		return OfflineProjectMemoryResult{State: "conflict"}
 	}
 	if len(visible) == 0 {
 		return OfflineProjectMemoryResult{State: "missing"}
