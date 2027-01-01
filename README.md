@@ -228,6 +228,14 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 [架构](docs/architecture.md) · [安全边界](docs/security.md) · [影子期与审批前检查](docs/shadow-critic.md) · [技能](docs/skills.md) · [运行与运维](docs/operations.md) · [运行手册](deploy/RUNBOOK.md) · [设计文档](docs/design/warden-design-v2.md) · [更新日志](CHANGELOG.md)
 
+### Matrix 回执与人工请求（未合并、未发布）
+
+在 `internal/matrixbridge` 中用 `NewReceiptSink` 绑定稳定动作与本次尝试。作为 `tasks.DeliverySink` 使用时，`Deliver` 在调用方事务内核对持久事件并登记终态。非绑定任务跳过。可用 `Lookup` 查询记录；任务结束不代表外部动作成功，结果不明时只核对，不自动重试。
+
+为 `NewService` 提供当前授权来源。`PreviewAdvice` 只处理允许类别和版本化证据；`RecordManual` 在登记和本地提交前复核单一范围权限。`recorded_locally` 仅表示本地已记账，不能当作对方已收件或已执行。
+
+依赖迁移 `028_matrix_bridge_records`，没有默认授权来源，不注册全局接收方，不启动跨系统调用、通知、模型或生产执行。
+
 ## 开发
 
 需要 Go 1.26。
