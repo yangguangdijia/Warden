@@ -224,6 +224,10 @@ Warden 支持标准 OpenID Connect（授权码 + PKCE）。管理员在「系统
 
 拓扑页点选节点查看详情、关系和变化记录，可调整邻居层数，按名称高亮，滚轮缩放、拖动平移。
 
+## 合成多入口需求预览
+
+`core/intake` 在离线环境统一处理预先提供的合成周期、值守、Webhook 与飞书事件。校验当前来源、目标版本和范围后，只返回待人工复核或待补充的草稿；同一来源重复事件不再出草稿。它不连接或开启任何渠道，不提交方案，也不派工。详见[离线入口契约](docs/offline-request-intake.md)。
+
 ## 文档
 
 [架构](docs/architecture.md) · [安全边界](docs/security.md) · [影子期与审批前检查](docs/shadow-critic.md) · [技能](docs/skills.md) · [运行与运维](docs/operations.md) · [运行手册](deploy/RUNBOOK.md) · [设计文档](docs/design/warden-design-v2.md) · [更新日志](CHANGELOG.md)
