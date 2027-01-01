@@ -68,6 +68,9 @@ func AssessOfflineContinuity(access OfflineContinuityAccess, f OfflineContinuity
 	if f.Bound != f.Current {
 		return OfflineContinuityDecision{OfflinePlanHistorical, "reviewed_revision_or_digest_changed"}, nil
 	}
+	if g.Status == grants.StatusConsumed {
+		return OfflineContinuityDecision{OfflinePlanHistorical, "authorization_consumed"}, nil
+	}
 	if f.NeedsHuman || !f.ParameterComparisonKnown || !f.ParametersMatch {
 		return OfflineContinuityDecision{OfflinePlanNeedsHuman, "parameters_unconfirmed_changed_or_human_required"}, nil
 	}
